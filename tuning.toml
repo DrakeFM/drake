@@ -1,0 +1,146 @@
+# Build-time tuning — Drake's internal knobs, fixed into the binary.
+#
+# The settings a user changes at runtime live in drake.toml (see the template
+# resources/drake.toml). These are the rest: values a packager or developer may
+# want to adjust for their hardware, but not mid-session. build.rs reads this
+# file plus an optional, untracked `tuning.local.toml` (same layout, only the
+# keys you override), checks the couplings below, and generates
+# `crate::tuning::<section>::<KEY>` constants. Change one, rebuild
+# (`make install` always re-runs build.rs).
+#
+# Each entry: { type = "...", value = ..., doc = "..." }
+#   types: usize | u32 | u64 | i32 | f64 | ms (→ Duration) | [f64] | str
+#   (a str entry may list `allowed` values; build.rs rejects anything else)
+#
+# NOT here, on purpose (fixed constants in the code): wire opcodes and framing,
+# journal/cache format versions, NAME_MAX, the decode safety caps
+# (MAX_THUMB_PIXELS, MAX_PAGE_PX) and the thumbnail size, which is tied to the
+# freedesktop thumbnail-cache bucket names.
+
+[scheduler]
+nav_slots = { type = "usize", value = 2, doc = "Navigation probes running at once (one action at a time, plus a spare)." }
+visible_slots = { type = "usize", value = 4, doc = "Per-row stat batches running at once." }
+interactive_slots = { type = "usize", value = 4, doc = "Interactive reads (clash checks, dialogs) running at once." }
+background_slots = { type = "usize", value = 4, doc = "Background reads (Info column, thumbnails, previews) running at once." }
+bulk_slots = { type = "usize", value = 2, doc = "Bulk reads running at once." }
+
+[jobs]
+max_workers = { type = "usize", value = 12, doc = "Most copy/move/delete jobs running at once; the disk saturates well before." }
+copy_chunk_kib = { type = "usize", value = 256, doc = "Bytes per write in the cancellable copy loop (cancel is polled between chunks)." }
+sync_every_mib = { type = "u64", value = 8, doc = "fdatasync cadence of a copy: bounds how much a cancel waits for on a slow mount." }
+cancel_grace = { type = "ms", value = 4000, doc = "Time a cancelled transfer child gets to stop before it is killed." }
+compensation_idle = { type = "ms", value = 10000, doc = "Time a cancelled undo/redo may restore without measurable progress before it is killed." }
+shutdown_reap_grace = { type = "ms", value = 1000, doc = "After a shutdown kill, how long Drake waits for the undo/redo child to exit before it stops waiting; its journal stays locked until the child is gone." }
+progress_tick = { type = "ms", value = 120, doc = "How often a transfer child reports progress." }
+
+[listing]
+stat_batch_debounce = { type = "ms", value = 30, doc = "Collects per-row stat requests into one helper batch." }
+stat_batch_max = { type = "usize", value = 512, doc = "Most paths one stat helper child handles." }
+walk_flush_every = { type = "usize", value = 256, doc = "Records the walk child buffers before writing." }
+walk_queue_dirs = { type = "usize", value = 1000000, doc = "Most folders the walk child holds in its breadth-first queue; one more ends the walk as capped." }
+walk_queue_bytes = { type = "usize", value = 67108864, doc = "Computed budget of the walk child's breadth-first queue (path bytes plus a fixed per-entry overhead); one byte more ends the walk as capped. A budget, not a guaranteed RSS limit." }
+walk_batch_interval = { type = "ms", value = 50, doc = "How often the flat view takes in walked records." }
+walk_batch_max = { type = "usize", value = 1000, doc = "Most walked records taken in at once." }
+walk_ui_rows = { type = "usize", value = 1024, doc = "Most flat-view rows published to GTK per main-loop turn (halves while a turn runs over 8 ms)." }
+folder_watch_debounce = { type = "ms", value = 150, doc = "A folder's change events within this window become one refresh." }
+git_watch_debounce = { type = "ms", value = 200, doc = "Git index changes within this window become one git status run." }
+git_deadline = { type = "ms", value = 10000, doc = "One git call (repo dir, branch label, per-file status) before it is killed; a hung mount costs this, never the UI." }
+sort_delta_runs = { type = "usize", value = 32, doc = "Most separate row runs one list change publishes one by one; beyond it the list is republished whole and re-sorted." }
+sort_delta_rows = { type = "usize", value = 512, doc = "Most new rows placed into a sorted list one by one (binary search); beyond it they are appended and the list re-sorted." }
+sort_revalidate_rows = { type = "usize", value = 64, doc = "Most rows of one in-place change re-checked against their neighbours (a changed key moves the row)." }
+sort_update_rows = { type = "usize", value = 32, doc = "Most stat results of one batch moved into place row by row while sorted by size/date; a larger batch re-sorts once." }
+sort_probe_drift = { type = "u32", value = 256, doc = "How far path lookups probe around a stale position hint before the list re-indexes on idle." }
+resort_gap = { type = "ms", value = 150, doc = "Least time between re-sorts while sizes/dates arrive." }
+
+[info]
+max_dir_items = { type = "usize", value = 10000, doc = "Most entries counted for a folder's Info cell." }
+max_text_mib = { type = "usize", value = 50, doc = "Most of a text file read to count its lines." }
+
+[columns]
+name_px = { type = "i32", value = 320, doc = "Name column starting width." }
+size_px = { type = "i32", value = 90, doc = "Size column starting width." }
+mtime_px = { type = "i32", value = 160, doc = "Modified column starting width." }
+type_px = { type = "i32", value = 180, doc = "Type column starting width." }
+info_px = { type = "i32", value = 180, doc = "Info column starting width (Drake's signature column gets more of the budget)." }
+folder_px = { type = "i32", value = 200, doc = "Folder column (flat view) starting width." }
+autofit_rows = { type = "usize", value = 2000, doc = "Most rows measured when fitting column widths." }
+glide = { type = "ms", value = 150, doc = "Column-width animation." }
+name_soft_chars = { type = "i32", value = 12, doc = "Name column's soft minimum in digit widths (plus icon and padding): a name like Documents fits. Name is the last column to go below it." }
+
+[sidebar]
+min_px = { type = "i32", value = 150, doc = "Narrowest the sidebar fits itself to." }
+max_px = { type = "i32", value = 360, doc = "Widest the sidebar fits itself to." }
+fit_slack_px = { type = "i32", value = 16, doc = "Room added to the widest entry when fitting." }
+slide = { type = "ms", value = 180, doc = "Sidebar open/shut animation." }
+bookmark_edit = { type = "ms", value = 3000, doc = "One bookmark edit in its helper (lock, read, write) before the helper is killed; the next edit waits until it is reaped." }
+bookmark_lock_wait = { type = "ms", value = 2000, doc = "How long a bookmark helper retries the bookmark file lock held by another Drake process before it gives up." }
+
+[preview]
+office_timeout = { type = "ms", value = 60000, doc = "LibreOffice conversion of one document." }
+pdf_page_timeout = { type = "ms", value = 10000, doc = "One PDF page render before the renderer counts as hung." }
+max_image_edge_px = { type = "u32", value = 2560, doc = "Longest edge an image preview is decoded to." }
+csv_max_rows = { type = "usize", value = 500, doc = "Rows a CSV preview shows." }
+csv_max_cols = { type = "usize", value = 50, doc = "Columns a CSV preview shows." }
+csv_max_cell_chars = { type = "usize", value = 200, doc = "Characters per CSV cell before it is cut." }
+pdf_pages_in_flight = { type = "usize", value = 3, doc = "PDF pages rendered at once." }
+pdf_runway = { type = "f64", value = 2.0, doc = "Viewports of PDF pages rendered ahead of the scroll position." }
+pdf_resize_debounce = { type = "ms", value = 200, doc = "Settle time after a resize before sharper PDF re-renders." }
+scrub_debounce = { type = "ms", value = 50, doc = "Coalesces seeks while dragging the video scrubber." }
+
+[display]
+renderer = { type = "str", value = "auto", allowed = ["auto", "vulkan", "ngl", "gl", "cairo"], doc = "GTK renderer: \"auto\" leaves GTK's choice; vulkan/ngl/gl draw on the GPU, cairo on the CPU only. A GSK_RENDERER in the environment always wins." }
+
+[layout]
+preview_share = { type = "f64", value = 0.3, doc = "Preview width share before the user drags one." }
+notches = { type = "[f64]", value = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9], doc = "Preview width steps of F3 + Left/Right." }
+shelf_px = { type = "i32", value = 180, doc = "Open shelf height before the user drags one." }
+save_debounce = { type = "ms", value = 400, doc = "A dragged divider is saved once it settles this long." }
+picker_rows = { type = "usize", value = 8, doc = "Visible rows of a picker popup (Open with…)." }
+path_completions = { type = "usize", value = 20, doc = "Most path-bar completion candidates." }
+link_target_check_gap = { type = "ms", value = 200, doc = "Wait after the last key in the link form's Target before asking whether the target exists." }
+
+[theme]
+line_mix = { type = "f64", value = 0.06, doc = "Foreground mix on raised surfaces for a low-contrast chrome border." }
+line_contrast = { type = "f64", value = 1.15, doc = "Minimum authored chrome border contrast against each adjoining surface." }
+
+[motion]
+gutter_hover_delay = { type = "ms", value = 220, doc = "Pointer dwell before a resize gutter lights up." }
+gutter_hover = { type = "ms", value = 160, doc = "Resize gutter accent fade-in after the dwell." }
+confirm = { type = "ms", value = 700, doc = "The Drake dim (click-to-copy confirmation)." }
+region_ring = { type = "ms", value = 600, doc = "The focus ring fade when cycling regions." }
+jobs_pulse = { type = "ms", value = 200, doc = "Jobs bar pulse and counter refresh." }
+shelf_hover = { type = "ms", value = 120, doc = "Shelf row hover fade." }
+
+[desktop]
+file_manager1_idle = { type = "ms", value = 10000, doc = "How long the FileManager1 service waits for a call after its last window closes before it exits (D-Bus starts it again on the next call)." }
+
+[clipboard]
+copy_contents_mib = { type = "usize", value = 16, doc = "Largest file Copy Contents puts on the clipboard." }
+
+[perf]
+span_report_ms = { type = "f64", value = 1.0, doc = "Spans/effects at least this long are logged under drake::perf (DRAKE_PERF_MIN_MS overrides at runtime)." }
+ring_len = { type = "usize", value = 256, doc = "Closed spans kept per thread for the main-loop watchdog's attribution." }
+stall_tick = { type = "ms", value = 2, doc = "Watchdog tick while drake::perf is on: a late tick is a long main-loop turn." }
+stall_report = { type = "ms", value = 16, doc = "Main-loop gaps at least this long are logged (with the spans that ran) while drake::perf is on." }
+
+[recursive]
+candidate_bytes = { type = "usize", value = 67108864, doc = "Computed budget of one recursive-search session's stored candidates (path bytes plus the per-candidate struct); one more candidate ends the walk as capped. A budget, not a guaranteed RSS limit." }
+match_budget = { type = "u32", value = 4096, doc = "Segment comparisons a recursive-search matching pass makes before it yields; also inside one hard candidate." }
+hit_batch = { type = "usize", value = 256, doc = "Hits a recursive-search matching pass collects before it sends a batch." }
+pass_deadline = { type = "ms", value = 30000, doc = "One recursive-search matching pass before it is abandoned (reported, never restarted for the same query)." }
+max_term_bytes = { type = "usize", value = 1024, doc = "Longest search term (search and recursive); longer is an invalid term with a message." }
+max_alternatives = { type = "usize", value = 16, doc = "Most `|` alternatives in one search term; more is an invalid term." }
+max_segments = { type = "usize", value = 32, doc = "Most path segments in one recursive-search alternative; more is an invalid term." }
+
+[zoxide]
+query_deadline = { type = "ms", value = 400, doc = "The recursive search's zoxide phase, from the session's start: waiting for a slot, zoxide's run and its own check of each folder. On expiry the walk's hits show without zoxide's." }
+query_bytes = { type = "usize", value = 1048576, doc = "Most bytes of `zoxide query --list` read; more ends the phase as capped, keeping the folders read." }
+query_entries = { type = "usize", value = 10000, doc = "Most folders taken from zoxide for one recursive-search session; more ends the phase as capped." }
+add_deadline = { type = "ms", value = 2000, doc = "One `zoxide add` call ([zoxide] add) before it is killed; a failure is only logged." }
+add_pending = { type = "usize", value = 64, doc = "Most distinct entered folders waiting for the next `zoxide add` while one runs; one more drops the oldest (logged)." }
+
+[daemon]
+ipc = { type = "ms", value = 2000, doc = "One exchange with draked (hello, register, unregister) before it is abandoned." }
+route_send = { type = "ms", value = 2000, doc = "Connecting to a window socket and sending a routed command; the reply keeps the window's own deadlines." }
+request_read = { type = "ms", value = 10000, doc = "Time a client of a window socket has to send its one request line." }
+request_bytes = { type = "usize", value = 65536, doc = "Longest request line a window socket accepts." }

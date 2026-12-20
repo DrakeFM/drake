@@ -1,0 +1,79 @@
+# Drake
+
+A keyboard-first file manager for Linux, written in Rust and GTK4.
+
+Every hotkey can be rebound. Copies, moves, renames and moves to the trash can
+be undone and redone, and an operation interrupted by a crash is offered for
+recovery on the next start; permanent deletion asks first and has no undo.
+Previews cover images, video, audio, PDF, Markdown, HTML, CSV, office
+documents and syntax-highlighted source code. A flat view walks a folder tree
+recursively, and git status shows in the status bar and the detail view.
+
+Licensed under either of the [MIT license](LICENSE-MIT) or the
+[Apache License 2.0](LICENSE-APACHE), at your option. A binary built with the
+default `preview-rich` feature links poppler, which is licensed under the GPL,
+so such a binary is distributed under the GPL's terms.
+
+## Before you use it
+
+- Developed and tested on Arch Linux under Wayland. Other distributions and
+  compositors are untested.
+- Version 0.1: configuration, keymaps and the automation protocol may still
+  change between releases.
+
+## Usage
+
+```sh
+drake                       # opens your home folder
+drake ~/Documents           # opens a folder
+drake ~/Documents/notes.md  # opens its folder with the file selected
+```
+
+`drake --help` lists all options. `drake --debug` stays in the foreground and
+mirrors the log to the terminal.
+
+The optional `draked` service coordinates windows and lets other programs drive
+them. `drake-mcp` is an MCP server on stdio for AI assistants; it needs
+`draked` running.
+
+## Install
+
+Needs a Rust toolchain and GTK4.
+
+```sh
+sudo pacman -S --needed gtk4 glib2 wayland gstreamer gst-plugins-base dav1d \
+                        rust pkgconf base-devel
+make install            # drake, drake-fsio, desktop file and themes into ~/.local
+make install-daemon     # optional: draked, drake-mcp and the user service
+```
+
+Rich previews and the rest of the integrations use these, each detected at
+runtime:
+
+```sh
+sudo pacman -S --needed webkitgtk-6.0 poppler-glib \
+                        gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav \
+                        pandoc libreoffice-fresh git ffmpeg ffmpegthumbnailer poppler \
+                        xdg-utils zoxide adwaita-icon-theme
+```
+
+Without `webkitgtk-6.0` and `poppler-glib`, build with
+`cargo build --release --no-default-features --features gui,git`.
+
+## Uninstall
+
+```sh
+make uninstall
+```
+
+## Test
+
+```sh
+make test           # unit and integration tests
+make test-crash     # real helper processes with fault injection
+make test-wayland   # real windows in a private headless Sway
+```
+
+`make test-wayland` needs `sway` installed, but not as your desktop: it starts
+its own headless instance, so no window appears on your screen. It also needs
+`/dev/fuse` for its hung-mount scenarios.
