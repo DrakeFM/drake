@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 
 use crate::{cargo_all, run};
 
+/// Where the suites live, one file per suite.
+const SUITES: &str = "crates/drake-wayland-tests/tests";
+
 /// Programs the suites run besides the binaries they build.
 const TOOLS: &[(&str, &str)] = &[
     ("sway", "sway"),
@@ -21,6 +24,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("grim", "grim"),
     ("gdbus", "glib2"),
     ("fusermount3", "fuse3"),
+    ("wl-paste", "wl-clipboard"),
 ];
 
 /// A private Sway with a held virtual keyboard; dropping it stops both and
@@ -178,7 +182,7 @@ pub(crate) fn test_wayland(filter: &[String]) -> bool {
             "drake",
             "--no-default-features",
             "--features",
-            "gui,test-hooks",
+            "gui,preview-rich,test-hooks",
             "--bin",
             "drake",
         ]),
@@ -195,11 +199,17 @@ pub(crate) fn test_wayland(filter: &[String]) -> bool {
             return false;
         }
     };
+    // An argument naming a suite file selects that suite; any other filters test names.
+    let (suites, names): (Vec<&String>, Vec<&String>) = filter
+        .iter()
+        .partition(|a| Path::new(SUITES).join(format!("{a}.rs")).is_file());
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let status = Command::new(cargo)
-        .args(["test", "--locked", "-p", "drake-wayland-tests", "--"])
+        .args(["test", "--locked", "-p", "drake-wayland-tests"])
+        .args(suites.iter().flat_map(|s| ["--test", s.as_str()]))
+        .arg("--")
         .args(["--ignored", "--test-threads=1", "--nocapture"])
-        .args(filter)
+        .args(names)
         .env("XDG_RUNTIME_DIR", &compositor.runtime)
         .env("WLR_BACKENDS", "headless")
         .env("WLR_LIBINPUT_NO_DEVICES", "1")

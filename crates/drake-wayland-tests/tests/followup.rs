@@ -1,6 +1,6 @@
 //! Real-Wayland checks of navigation races, held reversals and blocked
 //! transfers; each test is one session with its own fixtures. Run them with
-//! `cargo xtask test-wayland` (filter: `cargo xtask test-wayland followup`).
+//! `cargo xtask test-wayland` (this suite alone: `cargo xtask test-wayland followup`).
 //! Evidence (records, logs, screenshots) is kept at the printed path.
 
 use std::collections::BTreeMap;
