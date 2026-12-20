@@ -1,0 +1,602 @@
+use std::{path::PathBuf, sync::Arc};
+
+use tokio::sync::Mutex;
+
+use drake_core::ipc::{
+    ensure_socket_dir, sock_path, DaemonReply, Request, WindowInfo, WireCmd, DAEMON_PROTOCOL,
+};
+
+#[derive(Debug, Clone)]
+pub struct WindowEntry {
+    pub id: u32,
+    pub pid: u32,
+    pub local_id: u32,
+    pub sock: PathBuf,
+}
+
+fn fresh_window_id(live: &[WindowEntry]) -> u32 {
+    loop {
+        let bytes = uuid::Uuid::new_v4().into_bytes();
+        let id = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if id != 0 && !live.iter().any(|w| w.id == id) {
+            return id;
+        }
+    }
+}
+
+pub struct DaemonState {
+    windows: Mutex<Vec<WindowEntry>>,
+    opened: Mutex<std::collections::HashMap<String, u32>>,
+    window_registered: tokio::sync::Notify,
+}
+
+impl Default for DaemonState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DaemonState {
+    pub fn new() -> Self {
+        Self {
+            windows: Mutex::new(vec![]),
+            opened: Mutex::new(std::collections::HashMap::new()),
+            window_registered: tokio::sync::Notify::new(),
+        }
+    }
+
+    pub async fn register(
+        &self,
+        pid: u32,
+        local_id: u32,
+        sock: PathBuf,
+        open_token: Option<String>,
+    ) -> u32 {
+        let id = {
+            let mut wins = self.windows.lock().await;
+            wins.retain(|w| w.sock != sock);
+            let id = fresh_window_id(&wins);
+            wins.push(WindowEntry {
+                id,
+                pid,
+                local_id,
+                sock,
+            });
+            id
+        };
+        if let Some(token) = open_token {
+            self.opened.lock().await.insert(token, id);
+        }
+        self.window_registered.notify_waiters();
+        id
+    }
+
+    pub async fn unregister(&self, sock: &std::path::Path) {
+        self.windows.lock().await.retain(|w| w.sock != sock);
+    }
+
+    pub async fn list(&self) -> Vec<WindowInfo> {
+        self.windows
+            .lock()
+            .await
+            .iter()
+            .map(|w| WindowInfo { id: w.id })
+            .collect()
+    }
+
+    pub async fn find_window(&self, window_id: Option<u32>) -> Option<WindowEntry> {
+        let wins = self.windows.lock().await;
+        match window_id {
+            Some(id) => wins.iter().find(|w| w.id == id).cloned(),
+            None => wins.last().cloned(),
+        }
+    }
+
+    pub async fn dispatch_to_window(
+        &self,
+        window_id: Option<u32>,
+        mut cmd: drake_core::command::Command,
+    ) -> drake_core::command::CommandResult {
+        use drake_core::command::CommandResult;
+        let Some(w) = self.find_window(window_id).await else {
+            return match window_id {
+                Some(id) => CommandResult::error(format!("no drake window with id {id}")),
+                None => CommandResult::error("no active drake window; call open_window first"),
+            };
+        };
+        cmd.set_window_id(w.local_id);
+        match send_window_cmd(&w.sock, &cmd).await {
+            Ok(CommandResult::State { mut snapshot }) => {
+                snapshot.window_id = w.id;
+                CommandResult::State { snapshot }
+            }
+            Ok(result) => result,
+            Err(WindowSendError::Unreachable(e)) => {
+                tracing::debug!(id = w.id, sock = %w.sock.display(), error = %e, "window unreachable; dropping its registration");
+                self.unregister(&w.sock).await;
+                CommandResult::error("window not reachable")
+            }
+            Err(WindowSendError::NoReply) => CommandResult::error("window did not reply"),
+        }
+    }
+
+    pub async fn close(&self, window_id: u32) -> drake_core::command::CommandResult {
+        self.dispatch_to_window(
+            Some(window_id),
+            drake_core::command::Command::CloseWindow { window_id },
+        )
+        .await
+    }
+
+    pub async fn open(&self, path: Option<PathBuf>) -> drake_core::command::CommandResult {
+        use drake_core::command::CommandResult;
+
+        let drake = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("drake")));
+
+        let Some(exe) = drake.filter(|p| p.exists()) else {
+            return CommandResult::error("drake binary not found");
+        };
+        if let Err(message) = check_sibling_protocol(&exe).await {
+            return CommandResult::error(message);
+        }
+
+        // A terminal launch can detach through setsid and change PID.
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let mut cmd = tokio::process::Command::new(&exe);
+        cmd.arg("--open-token").arg(&token);
+        if let Some(p) = &path {
+            cmd.arg("--").arg(p);
+        }
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => return CommandResult::error(format!("failed to spawn drake: {e}")),
+        };
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+
+        match self
+            .wait_for_open(&token, std::time::Duration::from_secs(3))
+            .await
+        {
+            Some(id) => CommandResult::WindowId { id },
+            None => CommandResult::error("timeout: window did not register"),
+        }
+    }
+
+    async fn wait_for_open(&self, token: &str, limit: std::time::Duration) -> Option<u32> {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            // Arm before checking to avoid missing a registration before waiting.
+            let notified = self.window_registered.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(id) = self.opened.lock().await.remove(token) {
+                return Some(id);
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                // Check once more for registration at the deadline.
+                return self.opened.lock().await.remove(token);
+            }
+        }
+    }
+}
+
+pub async fn serve_socket(state: Arc<DaemonState>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    let path = sock_path();
+    if let Some(parent) = path.parent() {
+        ensure_socket_dir(parent).await;
+    }
+    let _ = tokio::fs::remove_file(&path).await;
+
+    let listener = match UnixListener::bind(&path) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!("daemon socket bind error: {e}");
+            return;
+        }
+    };
+
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            break;
+        };
+        let state = state.clone();
+
+        tokio::spawn(async move {
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+
+            if reader.read_line(&mut line).await.is_err() {
+                return;
+            }
+
+            let reply = reply_for(line.trim(), &state).await;
+
+            let s = serde_json::to_string(&reply).unwrap_or_default();
+            let _ = write_half.write_all(format!("{s}\n").as_bytes()).await;
+        });
+    }
+}
+
+async fn sibling_protocol(exe: &std::path::Path) -> Result<u32, String> {
+    let probe = tokio::process::Command::new(exe)
+        .arg("--daemon-protocol")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(drake_core::tuning::daemon::IPC, probe)
+        .await
+        .map_err(|_| "it did not answer in time".to_string())?
+        .map_err(|e| format!("it could not be started: {e}"))?;
+    if !output.status.success() {
+        return Err("it does not know --daemon-protocol".into());
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .map_err(|_| "it printed no protocol version".into())
+}
+
+async fn check_sibling_protocol(exe: &std::path::Path) -> Result<(), String> {
+    match sibling_protocol(exe).await {
+        Ok(protocol) if protocol == DAEMON_PROTOCOL => Ok(()),
+        Ok(protocol) => Err(format!(
+            "draked is outdated: {} speaks protocol {protocol}, draked speaks {DAEMON_PROTOCOL}; restart draked",
+            exe.display()
+        )),
+        Err(reason) => Err(format!(
+            "draked cannot use {}: {reason}; install matching builds and restart draked",
+            exe.display()
+        )),
+    }
+}
+
+async fn reply_for(line: &str, state: &DaemonState) -> DaemonReply {
+    match serde_json::from_str::<Request>(line) {
+        Err(e) => DaemonReply::err(format!("parse error: {e}")),
+        Ok(Request {
+            cmd: WireCmd::Hello,
+            ..
+        }) => dispatch(WireCmd::Hello, state).await,
+        Ok(Request { protocol, .. }) if protocol != DAEMON_PROTOCOL => DaemonReply::err(format!(
+            "protocol mismatch: client speaks {protocol}, draked speaks {DAEMON_PROTOCOL}; \
+             install matching builds (`cargo xtask install-daemon`)"
+        )),
+        Ok(Request { cmd, .. }) => dispatch(cmd, state).await,
+    }
+}
+
+async fn dispatch(cmd: WireCmd, state: &DaemonState) -> DaemonReply {
+    use drake_core::command::Command;
+    match cmd {
+        WireCmd::Hello => DaemonReply::Hello {
+            git_sha: drake_core::version::GIT_SHA.to_string(),
+            semver: drake_core::version::SEMVER.to_string(),
+            protocol: DAEMON_PROTOCOL,
+        },
+
+        WireCmd::ListWindows => DaemonReply::Windows {
+            windows: state.list().await,
+        },
+
+        WireCmd::RegisterWindow {
+            pid,
+            local_id,
+            sock,
+            open_token,
+        } => {
+            state.register(pid, local_id, sock, open_token).await;
+            DaemonReply::Ack
+        }
+        WireCmd::UnregisterWindow { sock } => {
+            state.unregister(&sock).await;
+            DaemonReply::Ack
+        }
+
+        WireCmd::Mutating { .. } | WireCmd::Done { .. } => DaemonReply::Ack,
+
+        WireCmd::Cmd {
+            command: Command::OpenWindow { path },
+        } => DaemonReply::Cmd {
+            result: state.open(path).await,
+        },
+        WireCmd::Cmd {
+            command: Command::CloseWindow { window_id },
+        } => DaemonReply::Cmd {
+            result: state.close(window_id).await,
+        },
+
+        WireCmd::Cmd { command } => {
+            let id = command.window_id();
+            DaemonReply::Cmd {
+                result: state.dispatch_to_window(id, command).await,
+            }
+        }
+    }
+}
+
+pub enum WindowSendError {
+    Unreachable(std::io::Error),
+    NoReply,
+}
+
+pub async fn send_window_cmd(
+    sock: &std::path::Path,
+    cmd: &drake_core::command::Command,
+) -> Result<drake_core::command::CommandResult, WindowSendError> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let send = async {
+        let mut stream = UnixStream::connect(sock)
+            .await
+            .map_err(WindowSendError::Unreachable)?;
+        let line = serde_json::to_string(cmd).map_err(|_| WindowSendError::NoReply)?;
+        stream
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .map_err(|_| WindowSendError::NoReply)?;
+        Ok(stream)
+    };
+    let mut stream = tokio::time::timeout(drake_core::tuning::daemon::ROUTE_SEND, send)
+        .await
+        .map_err(|_| WindowSendError::NoReply)??;
+    let mut buf = String::new();
+    BufReader::new(&mut stream)
+        .read_line(&mut buf)
+        .await
+        .map_err(|_| WindowSendError::NoReply)?;
+    serde_json::from_str(buf.trim()).map_err(|_| WindowSendError::NoReply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use drake_core::command::{Command, CommandResult};
+
+    fn block<F: std::future::Future>(f: F) -> F::Output {
+        drake_core::TOKIO.block_on(f)
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("drake-daemon-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    fn stand_in(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn the_sibling_must_speak_the_daemons_protocol() {
+        let dir = scratch("sibling-probe");
+        let same = stand_in(&dir, "same", &format!("echo {DAEMON_PROTOCOL}"));
+        assert_eq!(block(check_sibling_protocol(&same)), Ok(()));
+        let newer = stand_in(&dir, "newer", &format!("echo {}", DAEMON_PROTOCOL + 1));
+        let message = block(check_sibling_protocol(&newer)).unwrap_err();
+        assert!(message.contains("draked is outdated"), "{message}");
+        let old = stand_in(
+            &dir,
+            "old",
+            "echo 'drake: unknown option: --daemon-protocol' >&2; exit 1",
+        );
+        let message = block(check_sibling_protocol(&old)).unwrap_err();
+        assert!(
+            message.contains("does not know --daemon-protocol"),
+            "{message}"
+        );
+        let silent = stand_in(&dir, "silent", "exit 0");
+        assert!(block(check_sibling_protocol(&silent))
+            .unwrap_err()
+            .contains("no protocol version"));
+    }
+    #[test]
+    fn requests_are_answered_only_in_the_same_protocol() {
+        let state = DaemonState::new();
+        let current = format!(r#"{{"protocol":{DAEMON_PROTOCOL},"cmd":"ListWindows"}}"#);
+        assert!(matches!(
+            block(reply_for(&current, &state)),
+            DaemonReply::Windows { .. }
+        ));
+        let unversioned = r#"{"cmd":"ListWindows"}"#;
+        let DaemonReply::Error { message } = block(reply_for(unversioned, &state)) else {
+            panic!()
+        };
+        assert!(
+            message.contains("protocol mismatch: client speaks 0"),
+            "{message}"
+        );
+        let future = format!(
+            r#"{{"protocol":{},"cmd":"ListWindows"}}"#,
+            DAEMON_PROTOCOL + 1
+        );
+        assert!(matches!(
+            block(reply_for(&future, &state)),
+            DaemonReply::Error { .. }
+        ));
+    }
+
+    #[test]
+    fn hello_answers_any_protocol_and_reports_its_own() {
+        let state = DaemonState::new();
+        let DaemonReply::Hello { protocol, .. } = block(reply_for(r#"{"cmd":"Hello"}"#, &state))
+        else {
+            panic!()
+        };
+        assert_eq!(protocol, DAEMON_PROTOCOL);
+    }
+    #[test]
+    fn a_window_registers_once_per_socket_and_reregistering_gets_a_fresh_id() {
+        let state = DaemonState::new();
+        let first = block(state.register(10, 1, "/s/a".into(), None));
+        let again = block(state.register(10, 1, "/s/a".into(), None));
+        assert_ne!(first, again, "a re-registration must not keep the old id");
+        let ids: Vec<u32> = block(state.list()).into_iter().map(|w| w.id).collect();
+        assert_eq!(ids, vec![again]);
+        assert!(block(state.find_window(Some(first))).is_none());
+    }
+
+    #[test]
+    fn unregister_removes_only_that_window_of_a_process() {
+        let state = DaemonState::new();
+        let a = block(state.register(10, 1, "/s/a".into(), None));
+        let b = block(state.register(10, 2, "/s/b".into(), None));
+        block(state.unregister(std::path::Path::new("/s/a")));
+        let ids: Vec<u32> = block(state.list()).into_iter().map(|w| w.id).collect();
+        assert_eq!(ids, vec![b]);
+        assert!(block(state.find_window(Some(a))).is_none());
+    }
+
+    #[test]
+    fn fresh_ids_are_never_zero_or_live() {
+        let live: Vec<WindowEntry> = (1..=50)
+            .map(|i| WindowEntry {
+                id: i,
+                pid: 1,
+                local_id: i,
+                sock: format!("/s/{i}").into(),
+            })
+            .collect();
+        for _ in 0..1000 {
+            let id = fresh_window_id(&live);
+            assert!(id != 0 && !live.iter().any(|w| w.id == id));
+        }
+    }
+
+    #[test]
+    fn an_unreachable_window_is_dropped() {
+        let dir = scratch("unreachable");
+        let state = DaemonState::new();
+        let id = block(state.register(10, 1, dir.join("gone.sock"), None));
+        let result = block(state.dispatch_to_window(
+            Some(id),
+            Command::Refresh {
+                window_id: Some(id),
+            },
+        ));
+        assert!(matches!(result, CommandResult::Error { .. }));
+        assert!(block(state.list()).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unknown_id_is_an_error_not_the_active_window() {
+        let state = DaemonState::new();
+        let id = block(state.register(10, 1, "/s/a".into(), None));
+        let result = block(state.close(id.wrapping_add(1)));
+        assert!(matches!(result, CommandResult::Error { .. }), "{result:?}");
+    }
+
+    fn fake_window(
+        sock: &std::path::Path,
+        local: u32,
+        cwd: PathBuf,
+    ) -> std::thread::JoinHandle<Option<Command>> {
+        let listener = std::os::unix::net::UnixListener::bind(sock).expect("bind fake window");
+        let snapshot = drake_core::state::StateView {
+            window_id: local,
+            cwd,
+            view: drake_core::command::ViewKind::Detail,
+            flat: false,
+            selection: Vec::new(),
+            undo_depth: 0,
+            clipboard: None,
+            shelf: Vec::new(),
+            mode: "shallow".into(),
+        };
+        std::thread::spawn(move || {
+            use std::io::{BufRead, Write};
+            let (stream, _) = listener.accept().ok()?;
+            let mut line = String::new();
+            std::io::BufReader::new(&stream).read_line(&mut line).ok()?;
+            let cmd: Command = serde_json::from_str(line.trim()).ok()?;
+            let reply = match &cmd {
+                Command::Snapshot { .. } => CommandResult::State { snapshot },
+                other => CommandResult::Text {
+                    text: format!("{:?}", other.window_id()),
+                },
+            };
+            let mut stream = stream;
+            writeln!(stream, "{}", serde_json::to_string(&reply).ok()?).ok()?;
+            Some(cmd)
+        })
+    }
+
+    #[test]
+    fn routed_commands_reach_the_window_with_its_local_id() {
+        let dir = scratch("rewrite");
+        let state = DaemonState::new();
+        let sock = dir.join("w.sock");
+        let server = fake_window(&sock, 7, dir.clone());
+        let public = block(state.register(10, 7, sock, None));
+        let result = block(state.close(public));
+        let got = server.join().expect("fake window").expect("a command");
+        assert!(
+            matches!(got, Command::CloseWindow { window_id: 7 }),
+            "{got:?}"
+        );
+        assert!(matches!(result, CommandResult::Text { .. }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_snapshot_reports_the_public_id() {
+        let dir = scratch("snapshot");
+        let state = DaemonState::new();
+        let sock = dir.join("w.sock");
+        let server = fake_window(&sock, 7, dir.clone());
+        let public = block(state.register(10, 7, sock, None));
+        let result = block(state.dispatch_to_window(None, Command::Snapshot { window_id: None }));
+        let _ = server.join();
+        match result {
+            CommandResult::State { snapshot } => assert_eq!(snapshot.window_id, public),
+            other => panic!("expected a snapshot, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_waits_for_its_own_token() {
+        let state = std::sync::Arc::new(DaemonState::new());
+        let waiter = {
+            let state = state.clone();
+            drake_core::TOKIO.spawn(async move {
+                state
+                    .wait_for_open("mine", std::time::Duration::from_secs(2))
+                    .await
+            })
+        };
+        block(async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            state
+                .register(11, 1, "/s/other".into(), Some("theirs".into()))
+                .await;
+            state.register(12, 1, "/s/plain".into(), None).await;
+        });
+        let mine = block(state.register(13, 1, "/s/mine".into(), Some("mine".into())));
+        let got = block(waiter).expect("waiter task");
+        assert_eq!(got, Some(mine));
+    }
+
+    #[test]
+    fn open_gives_up_after_its_limit() {
+        let state = DaemonState::new();
+        let got = block(state.wait_for_open("never", std::time::Duration::from_millis(50)));
+        assert_eq!(got, None);
+    }
+}

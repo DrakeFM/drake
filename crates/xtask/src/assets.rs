@@ -40,3 +40,19 @@ pub(crate) const ICON_SVG: &str = r##"<?xml version="1.0" encoding="UTF-8"?>
   </g>
 </svg>
 "##;
+
+/// The per-user service that keeps `draked` running for the graphical session.
+pub(crate) const DRAKED_SERVICE: &str = "[Unit]
+Description=Drake file manager daemon
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/draked
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
+";

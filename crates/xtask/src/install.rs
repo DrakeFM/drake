@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::assets::{APP_ID, DESKTOP_ENTRY, FILE_MANAGER1_SERVICE, ICON_SVG};
+use crate::assets::{APP_ID, DESKTOP_ENTRY, DRAKED_SERVICE, FILE_MANAGER1_SERVICE, ICON_SVG};
 
 struct Dirs {
     bin: PathBuf,
@@ -14,6 +14,7 @@ struct Dirs {
     apps: PathBuf,
     dbus: PathBuf,
     config: PathBuf,
+    units: PathBuf,
 }
 
 impl Dirs {
@@ -32,6 +33,10 @@ impl Dirs {
             icons: share.join("icons/hicolor/scalable/apps"),
             apps: share.join("applications"),
             dbus: share.join("dbus-1/services"),
+            units: std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|c| !c.is_empty())
+                .map_or_else(|| home.join(".config"), PathBuf::from)
+                .join("systemd/user"),
             config,
         })
     }
@@ -179,4 +184,62 @@ fn staging_name(dest: &Path) -> PathBuf {
 /// leaves the cache stale until the desktop refreshes it.
 fn best_effort(program: &str, args: &[&str]) {
     let _ = Command::new(program).args(args).status();
+}
+
+const SERVICE: &str = "draked.service";
+
+/// Installs `draked` and `drake-mcp`, enables the user service and restarts it, so the
+/// running daemon is the one just built. `install` must have run first.
+pub(crate) fn install_daemon() -> io::Result<()> {
+    let dirs = Dirs::of_user()?;
+    for name in ["draked", "drake-mcp"] {
+        replace_file(
+            &Path::new("target/release").join(name),
+            &dirs.bin.join(name),
+            0o755,
+        )?;
+    }
+    println!("Installed draked, drake-mcp into {}", dirs.bin.display());
+    write_file(&dirs.units.join(SERVICE), DRAKED_SERVICE)?;
+    systemctl(&["daemon-reload"])?;
+    systemctl(&["enable", SERVICE])?;
+    systemctl(&["restart", SERVICE])?;
+    println!("Installed and restarted {SERVICE}");
+    Ok(())
+}
+
+/// Stops and removes the daemon, its service and `drake-mcp`; `drake` then runs
+/// standalone. Parts that are already gone are skipped.
+pub(crate) fn uninstall_daemon() -> io::Result<()> {
+    let dirs = Dirs::of_user()?;
+    let _ = systemctl(&["disable", "--now", SERVICE]);
+    for path in [
+        dirs.units.join(SERVICE),
+        dirs.bin.join("draked"),
+        dirs.bin.join("drake-mcp"),
+    ] {
+        match fs::remove_file(&path) {
+            Ok(()) => println!("  removed {}", path.display()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+        }
+    }
+    let _ = systemctl(&["daemon-reload"]);
+    println!("The daemon is uninstalled; drake runs standalone");
+    Ok(())
+}
+
+fn systemctl(args: &[&str]) -> io::Result<()> {
+    let status = Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "systemctl --user {} failed: {status}",
+            args.join(" ")
+        )))
+    }
 }

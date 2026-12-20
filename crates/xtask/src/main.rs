@@ -23,7 +23,7 @@ const TASKS: &[(&str, &str)] = &[
     ("fmt", "format every crate"),
     (
         "build",
-        "release drake and drake-fsio; fails if drake-fsio links a GUI library",
+        "release binaries; fails if drake-fsio, draked or drake-mcp links a GUI library",
     ),
     (
         "install",
@@ -32,6 +32,14 @@ const TASKS: &[(&str, &str)] = &[
     (
         "uninstall",
         "remove what install put in place; configuration and themes stay",
+    ),
+    (
+        "install-daemon",
+        "install, then draked, drake-mcp and the user service; restarts draked",
+    ),
+    (
+        "uninstall-daemon",
+        "stop the user service and remove draked and drake-mcp",
     ),
     (
         "config",
@@ -43,7 +51,8 @@ const TASKS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Shared-library name fragments that mean a GUI toolkit; `drake-fsio` must link none.
+/// Shared-library name fragments that mean a GUI toolkit; every binary but `drake` must
+/// link none.
 const GUI_LIBRARIES: &[&str] = &[
     "gtk", "gdk", "gst", "poppler", "webkit", "adwaita", "pango", "cairo",
 ];
@@ -226,6 +235,10 @@ fn main() -> ExitCode {
         Some("build") => build(),
         Some("install") => build() && report(install::install()),
         Some("uninstall") => report(install::uninstall()),
+        Some("install-daemon") => {
+            build() && report(install::install()) && report(install::install_daemon())
+        }
+        Some("uninstall-daemon") => report(install::uninstall_daemon()),
         Some("config") => report(install::config()),
         Some("deny") => cargo_all(&[run(&[
             "deny",
@@ -241,7 +254,7 @@ fn main() -> ExitCode {
             }
             eprintln!("usage: cargo xtask <task>\n");
             for (name, what) in TASKS {
-                eprintln!("  {name:<10} {what}");
+                eprintln!("  {name:<16} {what}");
             }
             false
         }
@@ -262,11 +275,13 @@ fn build() -> bool {
         "drake",
         "-p",
         "drake-fsio",
-        "--bin",
-        "drake",
-        "--bin",
-        "drake-fsio",
-    ])]) && gui_free(Path::new("target/release/drake-fsio"))
+        "-p",
+        "drake-daemon",
+        "-p",
+        "drake-mcp",
+    ])]) && ["drake-fsio", "draked", "drake-mcp"]
+        .iter()
+        .all(|name| gui_free(&Path::new("target/release").join(name)))
 }
 
 fn report(result: std::io::Result<()>) -> bool {
