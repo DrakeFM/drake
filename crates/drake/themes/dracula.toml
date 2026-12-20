@@ -1,0 +1,13 @@
+# Drake built-in theme: dracula
+# https://draculatheme.com/contribute#color-palette
+
+bg           = "#282a36"
+bg-raised    = "#21222c"
+bg-selected  = "#44475a"
+fg           = "#f8f8f2"
+fg-dim       = "#6272a4"
+fg-on-accent = "#282a36"
+accent       = "#bd93f9"
+danger       = "#ff5555"
+warn         = "#f1fa8c"
+border       = "#44475a"

@@ -1,0 +1,14 @@
+# Drake built-in theme: kanagawa
+# https://github.com/rebelot/kanagawa.nvim — Wave variant.
+# Raised uses sumiInk0; selected is the waveBlue2 visual tone.
+
+bg           = "#1f1f28"   # sumiInk3
+bg-raised    = "#16161d"   # sumiInk0
+bg-selected  = "#2d4f67"   # waveBlue2 (selection)
+fg           = "#dcd7ba"   # fujiWhite
+fg-dim       = "#727169"   # fujiGray
+fg-on-accent = "#1f1f28"
+accent       = "#7e9cd8"   # crystalBlue
+danger       = "#e82424"   # samuraiRed
+warn         = "#e6c384"   # carpYellow
+border       = "#2a2a37"   # sumiInk4

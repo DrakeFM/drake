@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/drake-core", "crates/drake-fsio", "crates/xtask"]
+members = ["crates/drake", "crates/drake-core", "crates/drake-fsio", "crates/xtask"]
 resolver = "2"
 
 [workspace.package]
@@ -11,6 +11,7 @@ publish = false
 
 [workspace.dependencies]
 drake-core = { path = "crates/drake-core" }
+drake-fsio = { path = "crates/drake-fsio" }
 gio = "0.22"
 async-channel = "2"
 rustix = { version = "1", features = ["fs", "process"] }

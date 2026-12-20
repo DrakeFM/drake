@@ -1,5 +1,9 @@
 //! Repository tasks: `cargo xtask <task>`.
 
+mod assets;
+mod install;
+
+use std::path::Path;
 use std::process::{Command, ExitCode};
 
 const TASKS: &[(&str, &str)] = &[
@@ -7,16 +11,31 @@ const TASKS: &[(&str, &str)] = &[
         "check",
         "compile every crate, target and supported feature boundary",
     ),
-    ("test", "run the unit and integration tests"),
+    (
+        "test",
+        "unit and integration tests; file fixtures stay under target/",
+    ),
     (
         "test-crash",
-        "fault-injection tests with real helper children",
+        "fault-injection suites with real helper children",
     ),
     ("lint", "rustfmt check, then clippy with warnings as errors"),
     ("fmt", "format every crate"),
     (
         "build",
-        "release build; fails if drake-fsio links a GUI library",
+        "release drake and drake-fsio; fails if drake-fsio links a GUI library",
+    ),
+    (
+        "install",
+        "build, then install drake, drake-fsio, desktop files and themes into ~/.local",
+    ),
+    (
+        "uninstall",
+        "remove what install put in place; configuration and themes stay",
+    ),
+    (
+        "config",
+        "write the documented drake.toml template unless a configuration exists",
     ),
     (
         "deny",
@@ -29,12 +48,83 @@ const GUI_LIBRARIES: &[&str] = &[
     "gtk", "gdk", "gst", "poppler", "webkit", "adwaita", "pango", "cairo",
 ];
 
+/// The crash suites of the `drake` crate; each starts real helper children.
+const CRASH_SUITES: &[&str] = &[
+    "review_followup",
+    "reversal_shutdown",
+    "reversal_abandon",
+    "trash_batch",
+    "queued_cancel",
+    "child_signals",
+    "shutdown_mark",
+    "helper_parity",
+    "trash_undo_timing",
+];
+
+struct Step {
+    args: Vec<String>,
+    /// Keeps fixtures, journals and trash data inside `target/`.
+    contained: bool,
+}
+
+fn run(args: &[&str]) -> Step {
+    Step {
+        args: args.iter().map(|a| (*a).to_owned()).collect(),
+        contained: false,
+    }
+}
+
+fn contained(args: &[&str]) -> Step {
+    Step {
+        contained: true,
+        ..run(args)
+    }
+}
+
 fn main() -> ExitCode {
     let task = std::env::args().nth(1);
     let ok = match task.as_deref() {
         Some("check") => cargo_all(&[
-            &["check", "--locked", "--workspace", "--all-targets"],
-            &[
+            run(&["check", "--locked", "--workspace", "--all-targets"]),
+            run(&[
+                "check",
+                "--locked",
+                "-p",
+                "drake",
+                "--no-default-features",
+                "--features",
+                "gui",
+                "--all-targets",
+            ]),
+            run(&[
+                "check",
+                "--locked",
+                "-p",
+                "drake",
+                "--no-default-features",
+                "--features",
+                "gui,git",
+                "--all-targets",
+            ]),
+            run(&[
+                "check",
+                "--locked",
+                "-p",
+                "drake",
+                "--no-default-features",
+                "--features",
+                "gui,preview-rich",
+                "--all-targets",
+            ]),
+            run(&[
+                "check",
+                "--locked",
+                "-p",
+                "drake",
+                "--no-default-features",
+                "--lib",
+            ]),
+            run(&[
                 "check",
                 "--locked",
                 "-p",
@@ -42,34 +132,63 @@ fn main() -> ExitCode {
                 "--all-targets",
                 "--features",
                 "test-hooks,testing",
-            ],
+            ]),
         ]),
-        Some("test") => cargo_all(&[&["test", "--locked", "--workspace"]]),
-        Some("test-crash") => cargo_all(&[
-            &[
-                "build",
-                "--locked",
-                "-p",
-                "drake-fsio",
-                "--features",
-                "test-hooks,testing",
-                "--bin",
-                "drake-fsio",
-            ],
-            &[
+        Some("test") => cargo_all(&[
+            contained(&["test", "--locked", "--workspace", "--exclude", "drake"]),
+            contained(&[
                 "test",
                 "--locked",
                 "-p",
-                "drake-fsio",
-                "--features",
-                "test-hooks",
+                "drake",
+                "--no-default-features",
+                "--lib",
                 "--test",
-                "helper_requests",
-            ],
+                "review",
+                "--test",
+                "review_followup",
+            ]),
         ]),
+        Some("test-crash") => {
+            let mut drake = vec![
+                "test",
+                "--locked",
+                "-p",
+                "drake",
+                "--no-default-features",
+                "--features",
+                "gui,test-hooks",
+            ];
+            for suite in CRASH_SUITES {
+                drake.extend(["--test", suite]);
+            }
+            cargo_all(&[
+                run(&[
+                    "build",
+                    "--locked",
+                    "-p",
+                    "drake-fsio",
+                    "--features",
+                    "test-hooks,testing",
+                    "--bin",
+                    "drake-fsio",
+                ]),
+                contained(&drake),
+                contained(&[
+                    "test",
+                    "--locked",
+                    "-p",
+                    "drake-fsio",
+                    "--features",
+                    "test-hooks",
+                    "--test",
+                    "helper_requests",
+                ]),
+            ])
+        }
         Some("lint") => cargo_all(&[
-            &["fmt", "--all", "--check"],
-            &[
+            run(&["fmt", "--all", "--check"]),
+            run(&[
                 "clippy",
                 "--locked",
                 "--workspace",
@@ -77,8 +196,20 @@ fn main() -> ExitCode {
                 "--",
                 "-D",
                 "warnings",
-            ],
-            &[
+            ]),
+            run(&[
+                "clippy",
+                "--locked",
+                "-p",
+                "drake",
+                "--all-targets",
+                "--features",
+                "test-hooks",
+                "--",
+                "-D",
+                "warnings",
+            ]),
+            run(&[
                 "clippy",
                 "--locked",
                 "-p",
@@ -89,23 +220,21 @@ fn main() -> ExitCode {
                 "--",
                 "-D",
                 "warnings",
-            ],
+            ]),
         ]),
-        Some("fmt") => cargo_all(&[&["fmt", "--all"]]),
-        Some("build") => {
-            cargo_all(&[&[
-                "build",
-                "--locked",
-                "--release",
-                "-p",
-                "drake-fsio",
-                "--bin",
-                "drake-fsio",
-            ]]) && gui_free("target/release/drake-fsio")
-        }
-        Some("deny") => {
-            cargo_all(&[&["deny", "check", "advisories", "bans", "licenses", "sources"]])
-        }
+        Some("fmt") => cargo_all(&[run(&["fmt", "--all"])]),
+        Some("build") => build(),
+        Some("install") => build() && report(install::install()),
+        Some("uninstall") => report(install::uninstall()),
+        Some("config") => report(install::config()),
+        Some("deny") => cargo_all(&[run(&[
+            "deny",
+            "check",
+            "advisories",
+            "bans",
+            "licenses",
+            "sources",
+        ])]),
         other => {
             if let Some(unknown) = other {
                 eprintln!("xtask: unknown task {unknown:?}");
@@ -124,27 +253,62 @@ fn main() -> ExitCode {
     }
 }
 
+fn build() -> bool {
+    cargo_all(&[run(&[
+        "build",
+        "--locked",
+        "--release",
+        "-p",
+        "drake",
+        "-p",
+        "drake-fsio",
+        "--bin",
+        "drake",
+        "--bin",
+        "drake-fsio",
+    ])]) && gui_free(Path::new("target/release/drake-fsio"))
+}
+
+fn report(result: std::io::Result<()>) -> bool {
+    result.map_err(|e| eprintln!("xtask: {e}")).is_ok()
+}
+
 /// Runs cargo invocations in order with inherited stdio; stops at the first failure.
-fn cargo_all(steps: &[&[&str]]) -> bool {
+fn cargo_all(steps: &[Step]) -> bool {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    steps
-        .iter()
-        .all(|args| match Command::new(&cargo).args(*args).status() {
+    let runtime = Path::new("target/tmp/test-runtime");
+    steps.iter().all(|step| {
+        let mut cmd = Command::new(&cargo);
+        cmd.args(&step.args);
+        if step.contained {
+            let data = runtime.join("data");
+            if let Err(e) = std::fs::create_dir_all(&data) {
+                eprintln!("xtask: cannot create {}: {e}", data.display());
+                return false;
+            }
+            let abs =
+                |p: &Path| std::env::current_dir().map_or_else(|_| p.to_path_buf(), |d| d.join(p));
+            cmd.env("TMPDIR", abs(runtime))
+                .env("XDG_DATA_HOME", abs(&data));
+        }
+        match cmd.status() {
             Ok(status) => status.success(),
             Err(e) => {
-                eprintln!("xtask: cannot run cargo {}: {e}", args.join(" "));
+                eprintln!("xtask: cannot run cargo {}: {e}", step.args.join(" "));
                 false
             }
-        })
+        }
+    })
 }
 
 /// Lists the binary's shared libraries with `ldd` and refuses any GUI toolkit.
-fn gui_free(binary: &str) -> bool {
+fn gui_free(binary: &Path) -> bool {
     let out = match Command::new("ldd").arg(binary).output() {
         Ok(out) if out.status.success() => out,
         Ok(out) => {
             eprintln!(
-                "xtask: ldd {binary} failed: {}",
+                "xtask: ldd {} failed: {}",
+                binary.display(),
                 String::from_utf8_lossy(&out.stderr).trim()
             );
             return false;
@@ -164,12 +328,16 @@ fn gui_free(binary: &str) -> bool {
         .collect();
     if gui.is_empty() {
         println!(
-            "{binary}: {} shared libraries, no GUI library",
+            "{}: {} shared libraries, no GUI library",
+            binary.display(),
             listing.lines().count()
         );
         true
     } else {
-        eprintln!("{binary} links GUI libraries; it must stay GTK-free:");
+        eprintln!(
+            "{} links GUI libraries; it must stay GTK-free:",
+            binary.display()
+        );
         for line in gui {
             eprintln!("  {}", line.trim());
         }

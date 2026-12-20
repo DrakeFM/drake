@@ -1,0 +1,210 @@
+use std::cell::RefCell;
+use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::Arc;
+
+use gtk4::glib;
+use gtk4::subclass::prelude::*;
+
+use super::sidebar::{BookmarkEdit, SidebarData};
+use super::DrakeWindow;
+use crate::core::path::Probe;
+use crate::ops::bookmarks::{Edit, EditError};
+use crate::strings;
+
+#[derive(Default)]
+struct Runner {
+    queue: VecDeque<(BookmarkEdit, glib::WeakRef<DrakeWindow>)>,
+    busy: bool,
+    stuck: Arc<AtomicBool>,
+}
+
+thread_local! {
+    static RUNNER: RefCell<Runner> = RefCell::new(Runner::default());
+}
+
+const PROBES_AT_ONCE: usize = 8;
+
+pub(super) fn request(win: &DrakeWindow, edit: BookmarkEdit) {
+    let refused = RUNNER.with(|r| {
+        let mut r = r.borrow_mut();
+        if r.busy && r.stuck.load(SeqCst) {
+            return true;
+        }
+        r.queue
+            .push_back((edit, glib::prelude::ObjectExt::downgrade(win)));
+        false
+    });
+    if refused {
+        win.show_status_message(strings::MSG_BOOKMARKS_UNAVAILABLE, tracing::Level::WARN);
+        return;
+    }
+    run_next();
+}
+
+fn run_next() {
+    let next = RUNNER.with(|r| {
+        let mut r = r.borrow_mut();
+        if r.busy {
+            return None;
+        }
+        let (edit, win) = r.queue.pop_front()?;
+        r.busy = true;
+        Some((edit, win, r.stuck.clone()))
+    });
+    let Some((edit, requester, stuck)) = next else {
+        return;
+    };
+    let was_load = matches!(edit, BookmarkEdit::Load);
+    let fail_msg: fn(String) -> String = match edit {
+        BookmarkEdit::Remove(_) => |e| strings::msg_bookmark_remove_failed(e),
+        BookmarkEdit::Move { .. } => |e| strings::msg_bookmark_move_failed(e),
+        _ => |e| strings::msg_bookmark_add_failed(e),
+    };
+    let (tx, rx) = async_channel::bounded(1);
+    let id = crate::SCHEDULER.next_id();
+    crate::SCHEDULER.submit(
+        crate::core::effect::EffectMeta {
+            id,
+            class: crate::core::effect::EffectClass::Read,
+            priority: crate::core::effect::Priority::Interactive,
+            deadline: None, // the helper and every probe carry their own deadline
+            label: strings::LBL_LOADING_SIDEBAR.into(),
+            window: None,
+        },
+        async move {
+            let _ = tx.send(run_edit(edit, &stuck).await).await;
+            crate::core::effect::EffectState::Done(crate::core::effect::EffectOutcome::Unit)
+        },
+    );
+    glib::spawn_future_local(async move {
+        let result = rx.recv().await;
+        deliver(&requester, result, fail_msg, was_load);
+        RUNNER.with(|r| r.borrow_mut().busy = false);
+        run_next();
+    });
+}
+
+type Outcome = Result<(Vec<(String, PathBuf)>, HashSet<PathBuf>, Vec<PathBuf>), EditError>;
+
+async fn run_edit(edit: BookmarkEdit, stuck: &AtomicBool) -> Outcome {
+    let mut not_pinned = Vec::new();
+    let edit = match edit {
+        BookmarkEdit::Load => Edit::Load,
+        BookmarkEdit::Add(p) => Edit::Add(p),
+        BookmarkEdit::Remove(p) => Edit::Remove(p),
+        BookmarkEdit::Move { path, before } => Edit::Move { path, before },
+        BookmarkEdit::Pin { paths, before } => {
+            let probes = probe_all(paths.clone()).await;
+            let mut folders = Vec::new();
+            for (path, probe) in paths.into_iter().zip(probes) {
+                if matches!(probe, Probe::DirOk | Probe::DirNoPerm) {
+                    folders.push(path);
+                } else {
+                    not_pinned.push(path);
+                }
+            }
+            Edit::Pin {
+                paths: folders,
+                before,
+            }
+        }
+    };
+    let entries =
+        crate::ops::bookmarks::edit(&crate::ops::bookmarks::bookmarks_file(), &edit, stuck).await?;
+    let mut checked: Vec<PathBuf> = entries.iter().map(|(_, p)| p.clone()).collect();
+    checked.extend(super::sidebar::xdg_entries().into_iter().map(|(_, _, p)| p));
+    let probes = probe_all(checked.clone()).await;
+    let missing = checked
+        .into_iter()
+        .zip(probes)
+        .filter(|(_, probe)| matches!(probe, Probe::NotFound))
+        .map(|(p, _)| p)
+        .collect();
+    Ok((entries, missing, not_pinned))
+}
+
+async fn probe_all(paths: Vec<PathBuf>) -> Vec<Probe> {
+    let slots = Arc::new(tokio::sync::Semaphore::new(PROBES_AT_ONCE));
+    let mut set = tokio::task::JoinSet::new();
+    for (i, path) in paths.into_iter().enumerate() {
+        let slots = slots.clone();
+        set.spawn(async move {
+            let _slot = slots.acquire_owned().await;
+            (i, crate::model::stat_helper::probe_via_helper(&path).await)
+        });
+    }
+    let mut out = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok(pair) = joined {
+            out.push(pair);
+        }
+    }
+    out.sort_by_key(|(i, _)| *i);
+    let mut probes = vec![Probe::Timeout; out.len().max(out.last().map_or(0, |(i, _)| i + 1))];
+    for (i, probe) in out {
+        if let Some(slot) = probes.get_mut(i) {
+            *slot = probe;
+        }
+    }
+    probes
+}
+
+fn deliver(
+    requester: &glib::WeakRef<DrakeWindow>,
+    result: Result<Outcome, async_channel::RecvError>,
+    fail_msg: fn(String) -> String,
+    was_load: bool,
+) {
+    let Some(win) = requester.upgrade().filter(|w| !w.imp().closed.get()) else {
+        return;
+    };
+    match result {
+        Ok(Ok((entries, missing, not_pinned))) => {
+            let data = SidebarData::new(entries, &missing, not_pinned);
+            let skipped = data.not_pinned().len();
+            if skipped > 0 {
+                tracing::debug!(
+                    window_id = win.window_id(),
+                    not_pinned = skipped,
+                    "sidebar: pin skipped non-folders"
+                );
+                win.show_status_message(&strings::msg_not_pinned(skipped), tracing::Level::WARN);
+            }
+            if let Some(sb) = win.imp().sidebar.borrow().as_ref() {
+                sb.replace(data);
+            }
+            let w = glib::prelude::ObjectExt::downgrade(&win);
+            glib::idle_add_local_once(move || {
+                if let Some(win) = w.upgrade() {
+                    win.update_shelf_ceiling();
+                }
+            });
+            win.fit_sidebar_width();
+            win.imp().sidebar_fitted.set(true);
+        }
+        Ok(Err(EditError::Failed(message))) => {
+            win.show_status_message(&fail_msg(message), tracing::Level::WARN);
+        }
+        Ok(Err(EditError::TimedOut)) => {
+            win.show_status_message(strings::MSG_BOOKMARKS_TIMED_OUT, tracing::Level::WARN);
+            if !was_load {
+                RUNNER.with(|r| {
+                    r.borrow_mut()
+                        .queue
+                        .push_front((BookmarkEdit::Load, requester.clone()));
+                });
+            }
+        }
+        Err(_) => {
+            if !was_load {
+                RUNNER.with(|r| {
+                    r.borrow_mut()
+                        .queue
+                        .push_front((BookmarkEdit::Load, requester.clone()));
+                });
+            }
+        }
+    }
+}

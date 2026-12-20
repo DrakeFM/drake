@@ -1,0 +1,1250 @@
+/* Drake — custom stylesheet.
+ *
+ * Colors come exclusively from CSS custom properties set by the theme
+ * pipeline (src/theme.rs emits a :root block from the active theme before
+ * this file). Ten authored roles + derived shades — no hex values in
+ * here.
+ *
+ * Authored: --bg --bg-raised --bg-selected --fg --fg-dim --fg-on-accent
+ *           --accent --danger --warn --border
+ * Derived:  --bg-hover --bg-raised-hover --bg-popover --bg-popover-hover
+ *           --bg-text-selection --bg-faint --accent-rubber --fg-muted
+ *           --fg-disabled --accent-hover --danger-hover --on-danger
+ *           --focus-ring --line
+ */
+
+window,
+window:backdrop {
+    background-color: var(--bg);
+    color: var(--fg);
+}
+
+.drake-header {
+    background-color: var(--bg-raised);
+    color: var(--fg);
+    border-bottom: 1px solid var(--line);
+    padding: 0 4px;
+    min-height: 42px;
+}
+
+.drake-header button.flat {
+    color: var(--fg);
+}
+
+.drake-header button.flat:hover {
+    background-color: var(--bg-raised-hover);
+}
+
+/* Path bar */
+.path-bar {
+    background: transparent;
+}
+
+.path-btn {
+    background: transparent;
+    border: none;
+    padding: 2px 4px;
+    color: var(--accent);
+    font-size: 0.9em;
+}
+
+.path-btn:hover {
+    background-color: var(--bg-raised-hover);
+    border-radius: 4px;
+}
+
+.path-btn:focus,
+.path-btn:focus-visible {
+    box-shadow: none;
+    outline: none;
+}
+
+.path-btn:backdrop {
+    color: var(--accent);
+    opacity: 1;
+}
+
+.path-btn-current:backdrop {
+    color: var(--fg);
+}
+
+.path-sep:backdrop {
+    color: var(--fg-dim);
+}
+
+.path-btn-current {
+    color: var(--fg);
+    font-weight: 500;
+}
+
+.path-sep {
+    color: var(--fg-dim);
+    font-size: 0.9em;
+}
+
+/* Sidebar */
+.sidebar {
+    background-color: var(--bg-raised);
+}
+
+.sidebar row {
+    color: var(--fg);
+}
+
+.sidebar row:hover {
+    background-color: var(--bg-raised-hover);
+}
+
+.sidebar row:selected,
+.sidebar row:selected:focus,
+.sidebar row:selected:focus-visible {
+    background-color: var(--bg-selected);
+    color: var(--fg);
+}
+
+/* The handle alone owns each region edge. Wide handles keep the
+   grab zone at 5px without stealing clicks from the first file column. */
+paned.horizontal > separator {
+    min-width: 5px;
+    background: var(--bg);
+    border: none;
+    box-shadow: inset 1px 0 0 var(--line);
+    transition: none;
+}
+paned.horizontal > separator:hover {
+    box-shadow: inset 3px 0 0 var(--accent);
+    transition: box-shadow @GUTTER_HOVER_MS@ms ease-out @GUTTER_HOVER_DELAY_MS@ms;
+}
+/* Continue the raised sidebar through the grab zone, including beside the
+   bottom strips. The trailing stripe is the sole edge against the file area. */
+paned.sidebar-split > separator {
+    background: var(--bg-raised);
+    box-shadow: inset -1px 0 0 var(--line);
+}
+paned.sidebar-split > separator:hover {
+    box-shadow: inset -3px 0 0 var(--accent);
+}
+/* The preview grab zone also joins raised bottom bars. Keep its leading
+   divider, but do not leave a bg-coloured slot between their surfaces. */
+paned.preview-split > separator {
+    background: var(--bg-raised);
+}
+paned.shelf-split > separator {
+    min-height: 5px;
+    background: var(--bg-raised);
+    border: none;
+    box-shadow: inset 0 1px 0 var(--line);
+    transition: none;
+}
+paned.shelf-split > separator:hover {
+    box-shadow: inset 0 3px 0 var(--accent);
+    transition: box-shadow @GUTTER_HOVER_MS@ms ease-out @GUTTER_HOVER_DELAY_MS@ms;
+}
+/* Empty shelves have no resizable content. Their strip owns the only line. */
+paned.shelf-split.shelf-empty > separator,
+paned.shelf-split.shelf-empty > separator:hover {
+    min-height: 0;
+    padding: 0;
+    margin: 0;
+    border: none;
+    background: none;
+    box-shadow: none;
+    transition: none;
+}
+.shelf {
+    background-color: var(--bg-raised);
+}
+/* Drop feedback in the sidebar is Drake's own (the row's .drop-hover, the
+   reorder line); GTK's default :drop(active) ring would outline the whole
+   list, places included, as if anything could land anywhere. */
+.sidebar:drop(active) {
+    box-shadow: none;
+}
+/* Reordering a favourite by drag. The favourites get a 1px accent ring (the
+   area a favourite can land in; places excluded), drawn per row: sides on
+   every row, top on the first, bottom on the last. A 2px line marks the slot
+   it will land in; the dragged row dims where it sits now. Each slot rule
+   repeats the ring layers because box-shadow doesn't merge across rules. */
+.sidebar row.drag-origin {
+    opacity: 0.45;
+}
+/* No favourites yet: the pin slot is the top edge of the first place row. */
+.sidebar row.drop-before {
+    box-shadow: inset 0 2px 0 var(--accent);
+}
+.sidebar row.reorder-zone {
+    box-shadow: inset 1px 0 0 var(--accent), inset -1px 0 0 var(--accent);
+}
+.sidebar row.reorder-zone.zone-first {
+    box-shadow: inset 1px 0 0 var(--accent), inset -1px 0 0 var(--accent),
+                inset 0 1px 0 var(--accent);
+}
+.sidebar row.reorder-zone.zone-last {
+    box-shadow: inset 1px 0 0 var(--accent), inset -1px 0 0 var(--accent),
+                inset 0 -1px 0 var(--accent);
+}
+.sidebar row.reorder-zone.zone-first.zone-last {
+    box-shadow: inset 1px 0 0 var(--accent), inset -1px 0 0 var(--accent),
+                inset 0 1px 0 var(--accent), inset 0 -1px 0 var(--accent);
+}
+.sidebar row.reorder-zone.drop-before {
+    box-shadow: inset 1px 0 0 var(--accent), inset -1px 0 0 var(--accent),
+                inset 0 2px 0 var(--accent);
+}
+.sidebar row.reorder-zone.zone-last.drop-before {
+    box-shadow: inset 1px 0 0 var(--accent), inset -1px 0 0 var(--accent),
+                inset 0 2px 0 var(--accent), inset 0 -1px 0 var(--accent);
+}
+.sidebar row.reorder-zone.drop-after {
+    box-shadow: inset 1px 0 0 var(--accent), inset -1px 0 0 var(--accent),
+                inset 0 -2px 0 var(--accent);
+}
+.sidebar row.reorder-zone.zone-first.drop-after {
+    box-shadow: inset 1px 0 0 var(--accent), inset -1px 0 0 var(--accent),
+                inset 0 1px 0 var(--accent), inset 0 -2px 0 var(--accent);
+}
+.sidebar-group-header {
+    border-top: 1px solid var(--line);
+    margin: 4px 0;
+}
+.shelf-strip-label {
+    color: var(--fg);
+}
+.shelf-count {
+    color: var(--fg-dim);
+}
+.shelf-bar {
+    padding: 2px 4px;
+}
+.shelf-button {
+    padding: 4px 6px;
+    min-height: 0;
+    min-width: 0;
+    color: var(--fg);
+}
+.shelf-clear {
+    color: var(--fg-dim);
+}
+.shelf-clear:hover {
+    color: var(--danger);
+}
+.shelf-list {
+    background-color: transparent;
+}
+.shelf-row {
+    padding: 2px 8px;
+    color: var(--fg);
+    transition: background-color @SHELF_HOVER_MS@ms ease-out;
+}
+/* Hover: the row dims, the name blurs away, the entry's own actions fade in. */
+.shelf-row:hover {
+    background-color: var(--bg);
+}
+.shelf-row-content {
+    transition: opacity @SHELF_HOVER_MS@ms ease-out, filter @SHELF_HOVER_MS@ms ease-out;
+}
+.shelf-row:hover .shelf-row-content {
+    opacity: 0.25;
+    filter: blur(2px);
+}
+.shelf-row-actions {
+    opacity: 0;
+    transition: opacity @SHELF_HOVER_MS@ms ease-out;
+}
+.shelf-row:hover .shelf-row-actions {
+    opacity: 1;
+}
+.shelf-row-actions .shelf-button {
+    padding: 0 6px;
+}
+
+/* Drag-and-drop: the folder row/cell currently under the pointer during a
+   drag. Only folders (valid drop targets) get this — files never do, because
+   you drop *into* a folder, not onto a file. */
+.drop-hover {
+    background-color: var(--bg-selected);
+    box-shadow: inset 0 0 0 2px var(--accent);
+    border-radius: 4px;
+}
+
+/* File view */
+.file-view {
+    background-color: var(--bg);
+}
+
+columnview > listview {
+    background-color: var(--bg);
+}
+
+scrolledwindow.file-scroll > viewport {
+    background-color: var(--bg);
+}
+
+/* Region marker: `focus::mark_region` toggles `.region-focused` from GTK's
+   contains-focus, but it is intentionally NOT painted — a resting focus ring on
+   the file view would be on almost always. Region cycling shows itself through
+   the transient `#region-ring` flash below instead. */
+
+columnview > listview > row {
+    background-color: var(--bg);
+    color: var(--fg);
+    border-bottom: 1px solid var(--bg-faint);
+    padding: 2px 0;
+}
+
+columnview > listview > row:hover {
+    background-color: var(--bg-hover);
+}
+
+columnview > listview > row:selected {
+    background-color: var(--bg-selected);
+}
+
+/* Detail view: one `detailrow` per list row draws the cells; rows and header look like the
+   column view's. */
+listview.file-view {
+    background-color: var(--bg);
+}
+listview.file-view > row {
+    background-color: var(--bg);
+    color: var(--fg);
+    border-bottom: 1px solid var(--bg-faint);
+    padding: 2px 0;
+}
+listview.file-view > row:hover {
+    background-color: var(--bg-hover);
+}
+listview.file-view > row:selected {
+    background-color: var(--bg-selected);
+}
+.detail-header {
+    background-color: var(--bg);
+    border-bottom: 1px solid var(--line);
+}
+
+/* The drawn row has no real name widget; a rename floats a DrakeNameCell over
+   the name rect. The row under it is custom-drawn (no widget background), so the
+   editable needs its own opaque surface and colours to read as an edit field. */
+.rows-rename,
+.rows-rename editablelabel,
+.rows-rename text {
+    background-color: var(--bg);
+    color: var(--fg);
+}
+.rows-rename text selection {
+    background-color: var(--accent);
+    color: var(--bg);
+}
+
+/* `[view] density` in drake.toml: the file list's row padding. "normal" uses
+   the row rules above. The font size stays the theme's: fractional scales
+   (0.92em) render this font with flattened glyph tops. A custom stylesheet
+   that sets `font-size` should put it on the list (`listview.file-view`,
+   `columnview`) — rows inherit it and autofit measures with the list's font. */
+scrolledwindow.file-scroll.density-compact listview > row {
+    padding: 0;
+}
+scrolledwindow.file-scroll.density-wide listview > row {
+    padding: 4px 0;
+}
+.detail-header button.detail-title {
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    background-image: none;
+    background-color: var(--bg);
+    color: var(--fg-muted);
+    border-bottom: 1px solid var(--line);
+    border-right: 1px solid var(--line);
+    padding: 4px 8px;
+    min-width: 0;
+    min-height: 0;
+}
+.detail-header button.detail-title:hover {
+    background-color: var(--bg-raised-hover);
+}
+
+columnview > header > button {
+    background-color: var(--bg-raised);
+    color: var(--fg-muted);
+    border-bottom: 1px solid var(--border);
+    border-right: 1px solid var(--border);
+    padding: 4px 8px;
+}
+
+/* The default theme's border/shadow chrome draws a stray vertical line at the
+   header's left edge, overhanging the header height. No left-edge chrome —
+   the paned separator owns the divider there. */
+columnview > header,
+columnview > header > button:first-child {
+    border-left: none;
+    box-shadow: none;
+}
+
+/* 2px forgiving grab ring inside the row containers (detail hbox, icon vbox):
+   padding counts toward a widget's input region — unlike margin — so a drag or
+   click can start just beside the icon/filename instead of pixel-perfect. */
+.drag-pad {
+    padding: 2px;
+}
+
+columnview > header > button:hover {
+    background-color: var(--bg-raised-hover);
+}
+
+.size-cell {
+    color: var(--fg-muted);
+    font-size: 0.9em;
+}
+
+.mtime-cell {
+    color: var(--fg-muted);
+    font-size: 0.9em;
+}
+
+.info-cell {
+    color: var(--fg-muted);
+    font-size: 0.9em;
+}
+
+/* Each region owns one border shell. Jobs grow inside the file shell only.
+   Inner strips share height, typography and padding, excluding those borders. */
+.bottom-bar,
+.shelf-bottom-bar,
+.preview-bottom-bar {
+    background-color: var(--bg-raised);
+    border-top: 1px solid var(--line);
+}
+.bottom-strip {
+    min-height: 20px;
+    font-size: 0.85em;
+    color: var(--fg);
+    padding: 7px 8px;
+}
+.status-bar {
+    color: var(--fg);
+}
+.status-bar.status-warn {
+    color: var(--warn);
+    font-weight: 500;
+}
+.status-bar.status-error {
+    color: var(--danger);
+    font-weight: 500;
+}
+/* The mode indicator: accent, in front of every
+   message. */
+.mode-indicator {
+    color: var(--accent);
+    font-weight: 600;
+}
+/* The command line (the search line): its own row below the status text. */
+.command-line {
+    padding: 0 8px 6px 8px;
+    font-size: 0.85em;
+}
+.command-line-prompt {
+    color: var(--accent);
+    font-weight: 600;
+}
+.command-line-text {
+    min-height: 0;
+    padding: 0;
+    color: var(--fg);
+}
+.command-line-text.no-match {
+    color: var(--danger);
+}
+/* The search's current match in the grid, outlined like the cursor. */
+gridview.thumbnail-view > child > box.search-current {
+    box-shadow: inset 0 0 0 2px var(--accent);
+}
+/* A status message's action: link-sized so the row (and the shelf strip
+   sized with it) never grows. */
+.status-action {
+    font-size: 1em;
+    padding: 0 8px;
+    min-height: 0;
+    color: var(--accent);
+}
+/* Drake's signature confirmation motion — a quiet opacity dim-and-return, no bouncy
+   chrome (GTK4 CSS animates opacity reliably; a vertical "ghost rise" it does not).
+   The "drake dim": the click-to-copy confirmation (below). The handler toggles the
+   class on for the animation's length. Durations written as at-sign placeholders
+   are filled from tuning.toml (motion.*) by theme::apply. */
+@keyframes drake-confirm {
+    0%   { opacity: 1; }
+    30%  { opacity: 0.15; }
+    100% { opacity: 1; }
+}
+.drake-copied {
+    animation: drake-confirm @CONFIRM_MS@ms ease-out;
+}
+
+/* The pinned preview's file in the list: a thin accent bar at the start of its
+   name cell, an accent outline around its grid tile. */
+columnview .drake-pinned {
+    box-shadow: inset 3px 0 0 var(--accent);
+}
+gridview .drake-pinned {
+    box-shadow: inset 0 0 0 2px var(--accent);
+    border-radius: 6px;
+}
+
+/* Region focus-cycle confirmation. The ring is a dedicated overlay child
+   (`focus::ring_wrap`) drawn ON TOP of the region's content, so it renders consistently
+   on every region — a region's own inset box-shadow is hidden by opaque children.
+   The ring carries the accent inset border; the fade
+   is an `opacity` animation on this ring widget ALONE (opacity animates reliably in GTK4,
+   and content is untouched because only the ring fades). No resting border — opacity ends
+   at 0 and the animation is only present while `.region-ring-flash` is set. */
+#region-ring {
+    box-shadow: inset 0 0 0 2px var(--accent);
+    opacity: 0;
+}
+@keyframes region-ring-fade {
+    0%   { opacity: 1; }
+    60%  { opacity: 1; }
+    100% { opacity: 0; }
+}
+#region-ring.region-ring-flash {
+    animation: region-ring-fade @REGION_RING_MS@ms ease-out;
+}
+/* ── Bottom-bar job rows (copy/move/delete progress) ──────────────────────
+   One row per running job, stacked above the status label: a verb chip, a bar
+   that fills when the total is known and pulses otherwise, and live counters.
+   All colours are theme roles — no hex. */
+/* Floating job/effect stack: a bottom-anchored overlay over the file view, so a
+   growing queue obscures a sliver of the list transiently instead of reflowing
+   it upward. Carries its own raised backdrop + top border (the rows do not sit
+   on the bottom bar) and a soft lift shadow so it reads as floating. */
+.jobs-overlay {
+    background-color: var(--bg-raised);
+    border-top: 1px solid var(--line);
+    box-shadow: 0 -4px 12px rgba(0, 0, 0, 0.18);
+}
+.job-row {
+    font-size: 0.85em;
+    color: var(--fg);
+}
+/* Verb chip — a small monospace tag: [copy], [move], [trash]. */
+.job-verb {
+    font-family: monospace;
+    font-size: 0.8em;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background-color: var(--bg-raised-hover);
+    color: var(--fg-muted);
+}
+.job-verb-copy   { color: var(--accent); }
+.job-verb-move   { color: var(--accent); }
+.job-verb-delete { color: var(--danger); }
+.job-verb-effect { color: var(--fg-muted); }
+.job-counter {
+    font-size: 0.85em;
+    color: var(--fg);
+}
+.job-progress {
+    min-height: 6px;
+}
+.job-progress progress,
+.job-progress trough {
+    min-height: 6px;
+    border-radius: 3px;
+}
+.job-progress progress {
+    background-color: var(--accent);
+}
+/* Cancel ✕ — compact, in the row's text colour; it turns danger-red on hover. */
+.job-cancel {
+    min-height: 20px;
+    min-width: 20px;
+    padding: 0;
+    color: var(--fg);
+}
+.job-cancel:hover {
+    color: var(--danger);
+}
+
+/* Git branch label at the right of the bottom bar (`[!master]`). Monospace so
+   the PS1-style bits line up; the same colour as the status text it sits beside. */
+.git-label {
+    font-family: monospace;
+    color: var(--fg);
+}
+/* Per-file git status symbol in the detail view. Accent so the marker reads
+   as a distinct signal against the file text. */
+.git-cell {
+    color: var(--accent);
+    font-family: monospace;
+    font-weight: bold;
+}
+/* Preview panel toolbar — a thin strip of toggles above the content. */
+.preview-toolbar {
+    padding: 2px 6px;
+    background-color: var(--bg);
+    border-bottom: 1px solid var(--line);
+}
+.preview-toolbar button {
+    padding: 1px 8px;
+    font-family: monospace;
+    color: var(--fg);
+}
+/* `#`/`±` are plain Buttons whose on/off truth lives in app state, not the
+   widget; the pressed look is this `.active` class set by sync_toggle_buttons. */
+.preview-toolbar button.active,
+.drake-header button.drake-flat-toggle.active {
+    background-color: var(--accent);
+    color: var(--fg-on-accent);
+}
+/* The previewed file's name, left-aligned after the toolbar buttons — the
+   panel's caption for the file. Full fg colour, slightly smaller. */
+.preview-toolbar .preview-filename {
+    color: var(--fg);
+    font-size: 0.85em;
+    padding: 0 4px;
+}
+/* Find in the preview (Ctrl+F): a strip under the toolbar, same surface. */
+.preview-find {
+    padding: 2px 6px;
+    background-color: var(--bg);
+    border-bottom: 1px solid var(--line);
+}
+.preview-find entry {
+    min-height: 0;
+    padding-top: 1px;
+    padding-bottom: 1px;
+}
+.preview-find .preview-find-count {
+    color: var(--fg-dim);
+    font-size: 0.85em;
+    padding: 0 6px;
+}
+/* A PDF without text: a label in place of the entry says so. */
+.preview-find .preview-find-notice {
+    color: var(--fg-dim);
+    padding: 0 6px;
+}
+/* Icon buttons on the find bar and the window's own controls: only hover
+   paints a background, never focus or the theme's resting tint, and the icon
+   keeps its colour while the window is in the backdrop, like the toolbar's
+   buttons beside them. */
+.preview-find button,
+.preview-find button:focus,
+.preview-find button:backdrop,
+windowcontrols button,
+windowcontrols button:focus,
+windowcontrols button:backdrop {
+    background-color: transparent;
+    background-image: none;
+    color: var(--fg);
+    box-shadow: none;
+}
+windowcontrols button > image,
+windowcontrols button:hover > image,
+windowcontrols button:backdrop > image {
+    background-color: transparent;
+    box-shadow: none;
+}
+.preview-find button:hover {
+    background-color: var(--bg-hover);
+}
+windowcontrols button:hover {
+    background-color: var(--bg-raised-hover);
+}
+.preview-find button:disabled {
+    color: var(--fg-disabled);
+}
+/* Ghost completion label (shown next to path entry) */
+.path-ghost {
+    color: var(--fg-dim);
+    font-size: 0.9em;
+    padding-left: 2px;
+}
+
+/* Path entry (edit mode, Ctrl+L) */
+.path-entry {
+    background-color: var(--bg-hover);
+    color: var(--fg);
+    border: 1px solid var(--accent);
+    border-radius: 4px;
+    padding: 2px 8px;
+    font-size: 0.9em;
+}
+
+.path-entry:focus {
+    border-color: var(--accent-hover);
+}
+
+.path-entry > text > selection {
+    background-color: var(--bg-text-selection);
+    color: var(--fg);
+}
+
+/* Popovers, each kind named: Drake's anchored surfaces (menus, pickers,
+ * forms — `popover.drake-surface`), the inline rename (`popover.drake-rename`)
+ * and GTK's own menus such as an entry's right-click menu (`popover.menu`).
+ * The visible bubble is the `contents` subnode; it is ONE surface — everything
+ * scrollable/listy inside is transparent so neither Adwaita nor our view rules
+ * add a second layer. The surface colour is a whisper above --bg so the
+ * --bg-hover / --bg-selected family reads on it like in the file view. */
+popover.drake-surface > contents,
+popover.drake-rename > contents,
+popover.menu > contents {
+    background-color: var(--bg-popover);
+    color: var(--fg);
+    border: 1px solid var(--bg-selected);
+    border-radius: 6px;
+    padding: 4px;
+}
+
+popover.drake-surface > arrow,
+popover.drake-rename > arrow,
+popover.menu > arrow {
+    background-color: var(--bg-popover);
+}
+
+popover.drake-surface scrolledwindow,
+popover.drake-surface viewport,
+popover.drake-surface stack,
+popover.drake-surface list,
+popover.drake-surface listview,
+popover.menu scrolledwindow,
+popover.menu viewport,
+popover.menu stack {
+    background: transparent;
+    color: var(--fg);
+}
+
+popover.menu modelbutton {
+    color: var(--fg);
+    border-radius: 4px;
+    padding: 4px 8px;
+    min-height: 28px;
+}
+
+/* :selected is the keyboard cursor inside a menu — GTK puts it on the
+ * first entry when the menu opens. Without this override Adwaita's own
+ * (theme-independent) highlight shows through. */
+popover.menu modelbutton:hover,
+popover.menu modelbutton:selected,
+popover.menu modelbutton:focus,
+popover.menu modelbutton:focus-visible,
+popover.menu modelbutton:active {
+    background-color: var(--bg-popover-hover);
+    color: var(--fg);
+    outline: none;
+}
+
+popover.menu modelbutton:disabled {
+    color: var(--fg-disabled);
+}
+
+/* Keyboard shortcut hints next to menu entries */
+popover.menu modelbutton accelerator {
+    color: var(--fg-dim);
+}
+
+popover.menu > contents separator {
+    background-color: var(--border);
+    margin: 4px 0;
+    min-height: 1px;
+}
+
+button.suggested-action {
+    background-color: var(--accent);
+    color: var(--fg-on-accent);
+}
+
+button.suggested-action:hover {
+    background-color: var(--accent-hover);
+}
+
+
+scrollbar {
+    background-color: transparent;
+}
+
+scrollbar slider {
+    background-color: var(--bg-selected);
+    border-radius: 4px;
+    min-width: 6px;
+    min-height: 6px;
+}
+
+scrollbar slider:hover {
+    background-color: var(--fg-disabled);
+}
+
+/* Preview panel */
+.preview-panel {
+    background-color: var(--bg);
+    min-width: 200px;
+}
+
+/* Plain-text fallback preview: theme the GtkTextView and its inner `text`
+   node so it sits on the panel background instead of GTK's default white. */
+.preview-text,
+.preview-text text {
+    background-color: var(--bg);
+    color: var(--fg);
+}
+
+.preview-error {
+    color: var(--danger);
+}
+
+/* CSV/TSV table preview: the theme background behind and beside the columns
+   (GTK's default is white there), and a muted note below the table. */
+.preview-table,
+.preview-table scrolledwindow,
+.preview-table columnview {
+    background-color: var(--bg);
+}
+.preview-table-note {
+    color: var(--fg-muted);
+}
+
+/* A PDF page before (or instead of) its pixels: blank paper, never a theme
+   colour — PDFs assume white. */
+.pdf-page {
+    background-color: white;
+}
+
+/* The text selected on a PDF page: its colour, drawn translucent over the page. */
+.pdf-selection {
+    color: var(--accent);
+}
+
+/* Find matches on a PDF page: their colour, drawn translucent over the page;
+   the shown match stronger and outlined. */
+.pdf-find {
+    color: var(--warn);
+}
+
+/* Audio preview: centred icon + name over the transport controls. */
+.preview-audio-icon {
+    color: var(--fg-dim);
+}
+
+.preview-audio-name {
+    font-weight: bold;
+}
+
+/* Transport buttons: flat by default, background only on hover.
+ * Note: GTK's CSS engine does not reset background-color via the `background`
+ * shorthand — the longhand is required, or the theme's raised background shows
+ * through in every state. */
+.preview-audio button {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    /* Colour the symbolic play/pause icon explicitly. Without this the glyph
+       inherits an ambiguous colour: it reads as a filled square, or vanishes
+       against the button chrome while the window is active. */
+    color: var(--fg);
+}
+
+/* Only hover paints a background — never focus/active/backdrop, so the icon is
+   always legible. Keyboard focus shows as an accent ring instead. */
+.preview-audio button:hover {
+    background-color: var(--bg-raised-hover);
+}
+
+.preview-audio button:focus,
+.preview-audio button:active,
+.preview-audio button:checked,
+.preview-audio button:backdrop {
+    background-color: transparent;
+    color: var(--fg);
+    box-shadow: none;
+    outline: none;
+}
+
+.preview-audio button:focus-visible,
+.preview-audio scale:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+}
+
+/* Play next, when on: the glyph in the accent colour. */
+.preview-audio button.play-next:checked {
+    color: var(--accent);
+}
+
+/* Thumbnail view — GtkGridView.
+ * Node reality: GtkGridView is `gridview` and its cells are `child` —
+ * `.thumbnail-view > listview > gridcell`-style selectors would match
+ * nothing. The class is set on the GridView widget itself. */
+gridview.thumbnail-view {
+    background-color: var(--bg);
+}
+
+/* The cell node spans the full grid slot; the inner box is the item TILE
+   (icon + label + gap, at natural size). Hover/selected paint the TILE, not
+   the cell — so the highlight is exactly the clickable area (the GridView's
+   sel_guard claims presses outside the tile). Explorer semantics: tile = one
+   rectangular hit target, slot padding around it = empty space.
+   Padding explicit 0: Adwaita ships `gridview > child { padding: 3px; }`. */
+gridview.thumbnail-view > child {
+    background-color: var(--bg);
+    color: var(--fg);
+    padding: 0;
+}
+
+gridview.thumbnail-view > child > box {
+    border-radius: 6px;
+}
+
+gridview.thumbnail-view > child > box:hover {
+    background-color: var(--bg-hover);
+}
+
+gridview.thumbnail-view > child:selected > box {
+    background-color: var(--bg-selected);
+}
+
+/* The file cursor: always outlined while the file
+ * list has focus, keyboard or not — marks are the fill, the cursor is the
+ * outline, so the file an operation acts on with nothing marked is visible.
+ * Focus sits in exactly one row, so a recycled row never shows it. (A row's
+ * `:focus` does not match here and its outline is not drawn; `:focus-within`
+ * and an inset shadow are.) Only where the mode's policy asks for it
+ * (`cursor-frame` on the window). */
+window.cursor-frame listview.file-view:focus-within > row:focus-within {
+    box-shadow: inset 0 0 0 2px var(--accent);
+}
+window.cursor-frame gridview.thumbnail-view:focus-within > child:focus-within > box {
+    box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+/* Focus ring — Adwaita's is a static blue regardless of theme. One broad
+ * rule retints it everywhere; our provider outranks the theme, so the
+ * low specificity is fine. */
+*:focus-visible {
+    outline-color: var(--accent);
+}
+
+/* Text selection inside entries and labels (rename field, dialogs) —
+ * Adwaita's is a static grey. */
+text > selection,
+label > selection {
+    background-color: var(--bg-text-selection);
+    color: var(--fg);
+}
+
+/* Rubberband (GTK's drag-select band) — Adwaita's is static blue. */
+rubberband,
+columnview.view > rubberband,
+gridview > rubberband {
+    border: 1px solid var(--accent);
+    background-color: var(--accent-rubber);
+}
+
+/* ── Popup substrate (DrakeSurface / List / Stack / Actions) ──────────────────
+ * The one popup design; all colours are palette variables (no hex). The classes
+ * render standalone, independent of the widget tree `present()` builds. */
+
+/* The centred panel: a box on the window's popup overlay: raised header and
+   action row around a body on the window ground. Its 480px width is requested
+   in code. */
+box.drake-surface.centred {
+    background-color: var(--bg-raised);
+    border: 1px solid var(--border);       /* the border role, like the panel's rules */
+    border-radius: 8px;
+    padding: 0;
+    min-width: 380px;
+}
+.drake-surface.centred > .drake-surface-header {
+    padding: 13px 14px;
+    font-weight: 700;
+}
+.drake-surface-body {                      /* body + note, on the window ground */
+    background-color: var(--bg);
+    padding: 16px;
+}
+.drake-surface-body .drake-stack { padding: 0; }
+.drake-surface-body .drake-surface-note { padding: 0; }
+.drake-surface-header {
+    padding: 10px 8px 6px;                 /* header/prose gap tighter than prose/fields */
+    color: var(--fg);
+    font-weight: 500;
+}
+.drake-surface-header .status {           /* right-aligned atom: step / count */
+    font-family: monospace;
+    color: var(--fg-muted);
+}
+/* Dividers inset 2px so the 8px rounded corner is never cut by a full-bleed line
+   (a full-bleed rule makes the panel read as a table). */
+.drake-surface-rule {
+    background-color: var(--border);
+    min-height: 1px;
+    margin: 6px 2px;
+}
+.drake-surface-note {                     /* Drake's voice, above the actions */
+    padding: 4px 8px 6px;
+    font-weight: 500;
+}
+.drake-surface-note.info   { color: var(--fg-dim); font-weight: normal; }  /* informs, never blocks */
+.drake-surface-note.warn   { color: var(--warn); }
+.drake-surface-note.danger { color: var(--danger); }
+.drake-secure-badge {                     /* SECURE mode marker in the header */
+    font-family: monospace;
+    font-size: 0.85em;
+    color: var(--warn);
+    border: 1px solid var(--bg-selected);
+    border-radius: 4px;
+    padding: 1px 5px;
+}
+
+/* List — menu (filter off) / picker (filter on). Cursor == hover paint. */
+.drake-list { padding: 1px; }
+.drake-list-filter {                      /* the fuzzy filter entry (picker only) */
+    background-color: var(--bg);
+    border: 1px solid var(--accent);
+    border-radius: 4px;
+    margin-bottom: 4px;
+    padding: 0 8px;
+    min-height: 28px;
+}
+/* The picker's row area: transparent (the surface paints the bg). Row count is
+   capped in code (tuning layout.picker_rows) so the page never out-grows the
+   popover surface — an over-tall page tears an anchored GTK4 popover down. */
+.drake-list-rows { background: transparent; }
+/* Rows: 26px, a muted icon column, key
+   hints and the submenu chevron muted on the right; hover lifts the row on the
+   popover surface (--bg-popover-hover), a danger row warms toward --danger. */
+.drake-list-row {
+    min-height: 26px;
+    padding: 0 8px;
+    border-radius: 4px;
+    color: var(--fg);
+}
+.drake-list-row .icon { color: var(--fg-muted); }
+/* Group divider: a hairline starting a new section (e.g. "all apps" under the
+   recommended block in "Open with"). Only applied on the unfiltered picker. */
+.drake-list-row.drake-list-sep-top {
+    border-top: 1px solid var(--border);
+    margin-top: 4px;
+    padding-top: 4px;
+}
+/* "Where you are" (current folder among siblings): a selected tint. Declared
+   before hover/cursor so the moving cursor still reads on top of it. */
+.drake-list-row.current { background-color: var(--bg-selected); }
+.drake-list-row:hover,
+.drake-list-row.cursor { background-color: var(--bg-popover-hover); }
+.drake-list-row:hover .icon,
+.drake-list-row.cursor .icon { color: var(--fg); }
+.drake-list-row.disabled,
+.drake-list-row.disabled .icon { color: var(--fg-disabled); }
+.drake-list-row.danger,
+.drake-list-row.danger .icon { color: var(--danger); }
+.drake-list-row.danger:hover,
+.drake-list-row.danger.cursor { background-color: var(--danger-hover); }
+.drake-list-row .accel,
+.drake-list-row .meta {
+    color: var(--fg-muted);
+    font-size: 0.9em;
+}
+.drake-list-row .submenu-arrow { color: var(--fg-muted); }
+/* The menu's title row: what it acts on, bold, with a dim detail (size). */
+.drake-list-header {
+    min-height: 26px;
+    padding: 0 8px;
+    color: var(--fg-muted);
+    font-size: 0.9em;
+}
+.drake-list-header .title {
+    color: var(--fg);
+    font-weight: 700;
+}
+
+/* Tabs — view navigation, distinct from a value-segment. Bare text labels,
+   left-aligned at the title's inset, hugging content (NOT justified full-width —
+   that reads as an app tab bar). Active takes --fg + a text-width 2px accent
+   underline; inactive is --fg-muted. No background band — the tabs sit on the
+   popup bg, the hairline below is the only separation. NOT a pill/border (that's
+   the segmented value-picker). */
+.drake-tabs {
+    padding: 2px 6px 0;                    /* left inset ≈ the header's 8px */
+    margin-bottom: 8px;                    /* breathing room before the content */
+    background: none;
+}
+.drake-tab {
+    background: none;
+    background-image: none;
+    box-shadow: none;
+    border: none;
+    border-radius: 0;
+    outline: none;
+    min-height: 0;
+    padding: 5px 0;                        /* no side padding → underline is text-width */
+    color: var(--fg-muted);
+    font-weight: 500;
+    /* reserve the underline space so selecting doesn't shift the row */
+    border-bottom: 2px solid transparent;
+}
+.drake-tab:hover { color: var(--fg); background: none; }
+.drake-tab.selected {
+    color: var(--fg);                      /* active = --fg; the underline announces */
+    border-bottom: 2px solid var(--accent);
+}
+
+/* Stack — prose / field / choice / key-value / rule. Shared label column. */
+.drake-stack { padding: 0 8px 8px; }
+.drake-stack-prose { color: var(--fg-muted); }
+.drake-stack-label { color: var(--fg-muted); }
+.drake-stack-value { color: var(--fg); }
+.drake-stack-value.mono { font-family: monospace; }
+.drake-stack-field {
+    background-color: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 0 8px;
+    min-height: 26px;
+    color: var(--fg);
+}
+.drake-stack-field:focus-within { border-color: var(--accent); }
+.drake-stack-field .suffix { color: var(--fg-disabled); }
+/* The GtkEntry's inner `text` node carries GTK's default colour (black in every
+   theme) and does NOT inherit the field box's `color`. Style the node itself so
+   typed text + caret + selection follow the palette in both light and dark. Same
+   fix for the picker's filter entry below. */
+.drake-stack-field text,
+.drake-list-filter text {
+    color: var(--fg);
+    caret-color: var(--fg);
+}
+.drake-stack-field text selection,
+.drake-list-filter text selection {
+    background-color: var(--accent);
+    color: var(--fg-on-accent);
+}
+.drake-stack-field text > placeholder,
+.drake-list-filter text > placeholder {
+    color: var(--fg-disabled);
+}
+/* Segmented choice (Stack::Choice, ≤~8 options): bare toggle segments, no outer
+   container. */
+.drake-segmented { padding: 1px; }
+/* Unselected segments carry their own `--bg` fill (recessed against the raised
+   surface, so the group reads as a control) and muted text; the selected one
+   gets the translucent accent tint (--accent-rubber), --fg text and an accent
+   edge. The box carries no `.linked`, so Adwaita's own segmented chrome can't
+   leak a competing fill/border over these. */
+.drake-segmented button {
+    padding: 3px 12px;
+    color: var(--fg-muted);
+    background-image: none;
+    background-color: var(--bg);
+    box-shadow: none;
+    border: 1px solid var(--bg-selected); /* --bg-selected, not --border: always a
+                                             visible step above the surface (like
+                                             the neutral action chip below) */
+    min-height: 0;
+    border-radius: 4px;
+}
+.drake-segmented button:hover { background-color: var(--bg-hover); }
+.drake-segmented button:checked {
+    color: var(--fg);
+    background-color: var(--accent-rubber);
+    border-color: var(--accent);          /* selected segment edged in accent */
+}
+
+/* Actions — roled button row. Role drives paint; hints ride the text baseline. */
+.drake-actions { padding: 8px 4px 4px; }
+.drake-surface.centred > .drake-actions {
+    padding: 11px 12px;
+    border-top: 1px solid var(--line);
+}
+/* Reset ALL Adwaita button chrome first (gradient background-image, box-shadow,
+   min-height, border) — these are what wash out a filled fill and leak a border
+   onto the flat cancel. Every role then opts back into exactly what it needs. */
+.drake-actions button {
+    padding: 0 14px;
+    border-radius: 4px;
+    color: var(--fg);
+    background-image: none;
+    background-color: transparent;
+    box-shadow: none;
+    border: none;
+    outline: none;
+    min-height: 30px;
+}
+/* neutral: a filled chip one step above the surface. */
+.drake-actions button.neutral { background-color: var(--bg-selected); }
+.drake-actions button.neutral:hover { background-color: var(--border); }
+/* cancel: flat, muted text; it lights up on hover. */
+.drake-actions button.cancel { color: var(--fg-muted); }
+.drake-actions button.cancel:hover {
+    background-color: var(--bg-selected);
+    color: var(--fg);
+}
+/* Filled roles: full-strength solid fill, no gradient/shadow wash-out. */
+.drake-actions button.primary {
+    background-color: var(--accent);
+    color: var(--fg-on-accent);
+    font-weight: 700;
+}
+.drake-actions button.primary:hover { background-color: var(--accent-hover); }
+/* Off: a button that cannot act right now (the link form's Create while a
+   note says why). No fill of its role, no hover. */
+.drake-actions button:disabled,
+.drake-actions button:disabled:hover {
+    background-color: var(--bg-selected);
+    color: var(--fg-disabled);
+}
+.drake-actions button.destructive,
+.drake-actions button.destructive:hover {
+    background-color: var(--danger);
+    color: var(--on-danger);              /* luminance-picked, readable on any --danger */
+    font-weight: 700;
+}
+/* Every action shows keyboard focus the same way: a 2px accent ring just
+   outside the button, so it reads on a filled button too. */
+.drake-actions button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+.drake-hint {                             /* hotkey caption, from the role table */
+    font-family: monospace;
+    font-size: 0.8em;
+    color: var(--fg-dim);
+}
+/* On a filled button the Enter hint sits on the fill's foreground at reduced
+   opacity — --fg-dim loses contrast on --accent/--danger. */
+.drake-actions button.primary .drake-hint {
+    color: var(--fg-on-accent);
+    opacity: 0.65;
+}
+.drake-actions button.destructive .drake-hint {
+    color: var(--on-danger);              /* match the label's readable-on-danger colour */
+    opacity: 0.65;
+}
+
+/* Scrim: darken the window's content while a centred popup is up, so the modal
+   reads as modal. `brightness` darkens (a scrim feel) without showing the desktop
+   behind, unlike `opacity`. Applied to the popup overlay's content while any
+   popup is open; a transparent `.drake-scrim` layer above it catches the clicks. */
+.popup-scrim-active {
+    filter: brightness(0.55);
+}
+
+/* Transport fits the permanent strip without growing the shared row height. */
+.preview-transport button {
+    min-width: 16px;
+    min-height: 16px;
+    padding: 0 2px;
+}
+.preview-transport scale {
+    min-width: 24px;
+    min-height: 16px;
+    padding: 0;
+    margin: 0;
+}
+.preview-transport scale slider {
+    min-width: 12px;
+    min-height: 12px;
+}

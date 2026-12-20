@@ -1,0 +1,15 @@
+# Drake built-in theme: tokyo-night
+# https://github.com/enkia/tokyo-night-vscode-theme — canonical "Night" values.
+# Raised/selected/border use the palette's bg_dark/bg_visual/bg_highlight,
+# which the 16-colour Alacritty export doesn't carry.
+
+bg           = "#1a1b26"   # background
+bg-raised    = "#16161e"   # bg_dark — sidebar/raised surface
+bg-selected  = "#283457"   # bg_visual
+fg           = "#a9b1d6"   # foreground
+fg-dim       = "#565f89"   # comment
+fg-on-accent = "#1a1b26"
+accent       = "#7aa2f7"   # blue
+danger       = "#f7768e"   # red
+warn         = "#e0af68"   # yellow
+border       = "#292e42"   # bg_highlight

@@ -1,0 +1,352 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::core::effect::EffectId;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use std::sync::LazyLock;
+
+use super::FileEntry;
+
+const MAX_DIR_ITEMS: usize = crate::tuning::info::MAX_DIR_ITEMS;
+const MAX_TEXT_BYTES: u64 = crate::tuning::info::MAX_TEXT_MIB as u64 * 1024 * 1024;
+
+fn content_io_deadline() -> Duration {
+    crate::config::get().timeouts.content_io()
+}
+
+fn tool_deadline() -> Duration {
+    crate::config::get().timeouts.tool()
+}
+
+static CACHE: LazyLock<Mutex<Option<rusqlite::Connection>>> =
+    LazyLock::new(|| Mutex::new(crate::db::open_info_cache().ok()));
+
+thread_local! {
+    static PENDING: RefCell<HashMap<PathBuf, (EffectId, u32)>> = RefCell::new(HashMap::new());
+}
+
+pub fn cancel_window(window_id: u32) {
+    let ids: Vec<EffectId> = PENDING.with(|p| {
+        let mut p = p.borrow_mut();
+        let ids = p
+            .values()
+            .filter(|(_, w)| *w == window_id)
+            .map(|(id, _)| *id)
+            .collect();
+        p.retain(|_, (_, w)| *w != window_id);
+        ids
+    });
+    if !ids.is_empty() {
+        tracing::debug!(
+            window_id,
+            n = ids.len(),
+            "file_info: cancelled pending extractions"
+        );
+    }
+    for id in ids {
+        crate::SCHEDULER.cancel(id);
+    }
+}
+
+pub fn release(path: &std::path::Path) {
+    let id = PENDING.with(|p| p.borrow_mut().remove(path).map(|(id, _)| id));
+    if let Some(id) = id {
+        tracing::debug!(path = %path.display(), "info: released on unbind");
+        crate::SCHEDULER.cancel(id);
+    }
+}
+
+pub fn request(entry: &FileEntry, window_id: u32) {
+    if !entry.info().is_empty() {
+        return;
+    }
+    let path = entry.path();
+    if PENDING.with(|p| p.borrow().contains_key(&path)) {
+        return;
+    }
+    let eid = crate::SCHEDULER.next_id();
+    PENDING.with(|p| p.borrow_mut().insert(path.clone(), (eid, window_id)));
+
+    let mime = entry.mime_type();
+    let is_dir = entry.is_dir();
+
+    let (tx, rx) = async_channel::bounded::<String>(1);
+    use crate::core::effect::{EffectClass, EffectMeta, EffectOutcome, EffectState, Priority};
+    crate::window::arm_effect_row(window_id, eid, crate::core::effect::EffectKind::Details);
+    let meta = EffectMeta {
+        id: eid,
+        class: EffectClass::Read,
+        priority: Priority::Background,
+        deadline: None,
+        label: crate::strings::msg_reading_info(&path),
+        window: Some(window_id),
+    };
+    crate::SCHEDULER.submit(meta, {
+        let path = path.clone();
+        async move {
+            let (mtime, size) = match super::stat_helper::stat_one(&path).await {
+                Some((size, mtime)) => (mtime, size),
+                None => (0, 0),
+            };
+            let info = cached_or_compute(&path, &mime, is_dir, mtime, size).await;
+            let _ = tx.send(info).await;
+            EffectState::Done(EffectOutcome::Unit)
+        }
+    });
+
+    let entry = entry.clone();
+    gtk4::glib::spawn_future_local(async move {
+        let result = rx.recv().await;
+        let current = PENDING.with(|p| {
+            let mut p = p.borrow_mut();
+            if p.get(&entry.path()).is_some_and(|(id, _)| *id == eid) {
+                p.remove(&entry.path());
+                true
+            } else {
+                false
+            }
+        });
+        if current {
+            if let Ok(info) = result {
+                entry.set_info(if info.is_empty() {
+                    " ".to_string()
+                } else {
+                    info
+                });
+            }
+        }
+    });
+}
+
+async fn cached_or_compute(path: &Path, mime: &str, is_dir: bool, mtime: i64, size: u64) -> String {
+    if let Some(hit) = {
+        let guard = CACHE.lock().expect("info cache lock");
+        guard
+            .as_ref()
+            .and_then(|c| crate::db::file_info_load(c, path, mtime, size))
+    } {
+        return hit;
+    }
+
+    let info = compute(path, mime, is_dir).await;
+
+    {
+        let guard = CACHE.lock().expect("info cache lock");
+        if let Some(c) = guard.as_ref() {
+            crate::db::file_info_save(c, path, mtime, size, &info);
+        }
+    }
+    info
+}
+
+async fn compute(path: &Path, mime: &str, is_dir: bool) -> String {
+    if is_dir {
+        return with_content_deadline(dir_items(path)).await;
+    }
+    if mime.starts_with("image/") {
+        return with_content_deadline(image_dimensions(path)).await;
+    }
+    if mime.starts_with("audio/") || mime.starts_with("video/") {
+        return media_duration(path).await;
+    }
+    if mime == "application/pdf" {
+        return pdf_pages(path).await;
+    }
+    if mime.starts_with("text/")
+        || matches!(
+            mime,
+            "application/json" | "application/xml" | "application/toml"
+        )
+    {
+        return with_content_deadline(text_lines(path)).await;
+    }
+    String::new()
+}
+
+async fn with_content_deadline(fut: impl std::future::Future<Output = String>) -> String {
+    if let Ok(s) = tokio::time::timeout(content_io_deadline(), fut).await {
+        s
+    } else {
+        tracing::debug!("file_info: content read hit CONTENT_IO_DEADLINE — blank");
+        String::new()
+    }
+}
+
+async fn dir_items(path: &Path) -> String {
+    let Ok(mut rd) = tokio::fs::read_dir(path).await else {
+        return String::new();
+    };
+    let mut n = 0usize;
+    while let Ok(Some(_)) = rd.next_entry().await {
+        n += 1;
+        if n >= MAX_DIR_ITEMS {
+            return crate::strings::info_items_capped(&group_thousands(MAX_DIR_ITEMS));
+        }
+    }
+    match n {
+        1 => crate::strings::INFO_ONE_ITEM.to_string(),
+        _ => crate::strings::info_items(&group_thousands(n)),
+    }
+}
+
+async fn image_dimensions(path: &Path) -> String {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || match imagesize::size(&path) {
+        Ok(d) => crate::strings::info_dimensions_px(d.width, d.height),
+        Err(_) => String::new(),
+    })
+    .await
+    .unwrap_or_default()
+}
+
+async fn text_lines(path: &Path) -> String {
+    use tokio::io::AsyncReadExt;
+    let Ok(f) = tokio::fs::File::open(path).await else {
+        return String::new();
+    };
+    let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, f);
+    // Keep the 64 KiB buffer off the deeply nested async future's stack.
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut lines = 0usize;
+    let mut total = 0u64;
+    let mut last_byte = b'\n';
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                // A plain count keeps the crate free of a bytecount dependency for 64 KiB reads.
+                #[allow(clippy::naive_bytecount)]
+                let newlines = buf[..n].iter().filter(|&&b| b == b'\n').count();
+                lines += newlines;
+                last_byte = buf[n - 1];
+                total += n as u64;
+                if total >= MAX_TEXT_BYTES {
+                    return crate::strings::info_lines_capped(&group_thousands(lines));
+                }
+            }
+            Err(_) => return String::new(),
+        }
+    }
+    if total > 0 && last_byte != b'\n' {
+        // A final line without a newline still counts.
+        lines += 1;
+    }
+    match lines {
+        1 => crate::strings::INFO_ONE_LINE.to_string(),
+        _ => crate::strings::info_lines(&group_thousands(lines)),
+    }
+}
+
+/// The command must kill its child on drop so a timeout reclaims the work.
+async fn tool_output(
+    mut cmd: tokio::process::Command,
+) -> Option<std::io::Result<std::process::Output>> {
+    if let Ok(res) = tokio::time::timeout(tool_deadline(), cmd.output()).await {
+        Some(res)
+    } else {
+        tracing::debug!("file_info: external tool hit TOOL_DEADLINE — killed");
+        None
+    }
+}
+
+async fn pdf_pages(path: &Path) -> String {
+    let mut cmd = tokio::process::Command::new("pdfinfo");
+    cmd.arg(path).kill_on_drop(true);
+    let Some(Ok(out)) = tool_output(cmd).await else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Pages:") {
+            if let Ok(n) = rest.trim().parse::<u64>() {
+                return match n {
+                    1 => crate::strings::INFO_ONE_PAGE.to_string(),
+                    _ => crate::strings::info_pages(n),
+                };
+            }
+        }
+    }
+    String::new()
+}
+
+async fn media_duration(path: &Path) -> String {
+    if let Some(secs) = ffprobe_duration(path).await {
+        return format_duration(secs);
+    }
+    if let Some(secs) = gst_discoverer_duration(path).await {
+        return format_duration(secs);
+    }
+    String::new()
+}
+
+async fn ffprobe_duration(path: &Path) -> Option<f64> {
+    let mut cmd = tokio::process::Command::new("ffprobe");
+    cmd.args(["-v", "error", "-print_format", "json", "-show_format"])
+        .arg(path)
+        .kill_on_drop(true);
+    let out = tool_output(cmd).await?.ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    v["format"]["duration"].as_str()?.parse::<f64>().ok()
+}
+
+async fn gst_discoverer_duration(path: &Path) -> Option<f64> {
+    let mut cmd = tokio::process::Command::new("gst-discoverer-1.0");
+    cmd.arg(path).kill_on_drop(true);
+    let out = tool_output(cmd).await?.ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("Duration:"))?;
+    let hms = line.split_once(':').map(|(_, r)| r.trim())?;
+    let mut parts = hms.split(':');
+    let h: f64 = parts.next()?.parse().ok()?;
+    let m: f64 = parts.next()?.parse().ok()?;
+    let s: f64 = parts.next()?.split('.').next()?.parse().ok()?;
+    Some(h * 3600.0 + m * 60.0 + s)
+}
+
+fn format_duration(secs: f64) -> String {
+    // Float-to-int `as` saturates and maps NaN and negative tool output to 0, the wanted clamp.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let total = secs.round() as u64;
+    let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
+    if h > 0 {
+        crate::strings::info_duration_hours(h, m, s)
+    } else {
+        crate::strings::info_duration_minutes(m, s)
+    }
+}
+
+fn group_thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duration_formats() {
+        assert_eq!(format_duration(225.4), "3:45 min");
+        assert_eq!(format_duration(5025.0), "1:23:45 h");
+        assert_eq!(format_duration(2.0), "0:02 min");
+    }
+
+    #[test]
+    fn thousands_grouping() {
+        assert_eq!(group_thousands(7), "7");
+        assert_eq!(group_thousands(1204), "1,204");
+        assert_eq!(group_thousands(1_234_567), "1,234,567");
+    }
+}

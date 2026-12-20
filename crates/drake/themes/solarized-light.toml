@@ -1,0 +1,13 @@
+# Drake built-in theme: solarized-light
+# https://ethanschoonover.com/solarized — the light counterpart to solarized-dark.
+
+bg           = "#fdf6e3"   # base3
+bg-raised    = "#eee8d5"   # base2
+bg-selected  = "#93a1a1"   # base1
+fg           = "#586e75"   # base01
+fg-dim       = "#93a1a1"   # base1
+fg-on-accent = "#fdf6e3"
+accent       = "#268bd2"   # blue
+danger       = "#dc322f"   # red
+warn         = "#b58900"   # yellow
+border       = "#eee8d5"   # base2

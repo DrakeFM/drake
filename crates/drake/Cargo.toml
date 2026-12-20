@@ -1,0 +1,97 @@
+[package]
+name = "drake"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# GUI adapter: GTK4 widgets, the app/window/model modules, CSS theming. Without it
+# the library builds GTK-free, which is how its file-operation tests run.
+default = ["gui", "preview-rich", "git"]
+gui = ["dep:gtk4", "dep:glib", "dep:gdk4", "dep:wl-clipboard-rs", "dep:image", "dep:png", "dep:md5", "dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video", "dep:gstreamer-pbutils", "dep:resvg"]
+# Rich preview renderers: HTML/Markdown via WebKitGTK, PDF via poppler-glib.
+# Separate feature so Drake still builds on systems without webkitgtk-6.0:
+#   cargo build --no-default-features --features gui,git
+preview-rich = ["dep:webkit6", "dep:poppler-rs", "dep:pulldown-cmark", "dep:syntect", "dep:csv"]
+# Git integration: branch/dirty in the status bar, per-file status in the
+# detail view, and a diff view in the preview panel. Part of the default GUI
+# build; still a named feature so it can be compiled out. Backed entirely by
+# the `git` CLI, probed at runtime; no in-process git library, so the feature
+# pulls in no extra dependencies.
+git = []
+# Explicit fault-injection build; never enabled by build/install targets.
+test-hooks = ["drake-fsio/test-hooks"]
+
+[[bin]]
+name = "drake"
+path = "src/main.rs"
+required-features = ["gui"]
+
+[dependencies]
+drake-core.workspace = true
+drake-fsio.workspace = true
+gtk4 = { version = "0.11", features = ["v4_16"], optional = true }
+glib = { version = "0.22", optional = true }
+gio.workspace = true
+gdk4 = { version = "0.11", optional = true }
+wl-clipboard-rs = { version = "0.9", optional = true }
+webkit6 = { version = "0.6", optional = true }
+poppler-rs = { version = "0.26", optional = true }
+pulldown-cmark = { version = "0.13", optional = true, default-features = false, features = ["html"] }
+# Syntax tokenizer for the text preview. Pure-Rust regex (fancy-regex), no
+# Oniguruma C dep. We use it only to tokenize; colors come from Drake's theme.
+syntect = { version = "5", optional = true, default-features = false, features = ["default-fancy"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "avif-native"], optional = true }
+# CSV/TSV previews as a table (pure Rust).
+csv = { version = "1.4", optional = true }
+# SVG previews: parsed and rasterised off the main loop (pure Rust).
+resvg = { version = "0.48", optional = true }
+png = { version = "0.17", optional = true }
+md5 = { version = "0.7", optional = true }
+# Audio preview playback through GStreamer's playbin. Part of the `gui`
+# feature; runtime-probed at render time so a missing GStreamer degrades to a
+# panel message rather than a crash.
+gstreamer = { version = "0.25", optional = true }
+# appsink (pull raw RGBA samples) + VideoFrame (w/h/stride) for the headless
+# `--preview-session` child, which decodes to RGBA buffers off in its own
+# killable process — no `gtk4paintablesink` GPU paintable in Drake's process.
+gstreamer-app = { version = "0.25", optional = true }
+gstreamer-video = { version = "0.25", optional = true }
+# Missing-plugin messages (which codec a file needs), so a preview names the
+# missing GStreamer plugin instead of a generic decode error.
+gstreamer-pbutils = { version = "0.25", optional = true }
+tokio.workspace = true
+rusqlite = { version = "0.31", features = ["bundled"] }
+slab = "0.4"
+# fzf-style fuzzy matcher (the algorithm nucleo/Helix use), for the one shared
+# `core::fuzzy` scorer behind path-bar completion, type-ahead, the link-dialog
+# target, and future pickers. Low-level matcher only — no UI, no pipeline.
+nucleo-matcher = "0.3"
+# fd-relative syscalls and process-group signals.
+rustix.workspace = true
+xdg = "2"
+mime_guess = "2"
+imagesize = "0.13"
+async-channel.workspace = true
+# Collision-proof job IDs. v4 (random) for new jobs; serde so a JobId round-trips
+# over the window socket and into the on-disk recovery-log filename.
+uuid.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+drake-fsio = { workspace = true, features = ["testing"] }
+
+[build-dependencies]
+toml.workspace = true
+
+[package.metadata.cargo-machete]
+# The poppler-rs package's library is named `poppler`.
+ignored = ["poppler-rs"]

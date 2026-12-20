@@ -1,0 +1,13 @@
+# Drake built-in theme: solarized-dark
+# https://ethanschoonover.com/solarized
+
+bg           = "#002b36"
+bg-raised    = "#073642"
+bg-selected  = "#586e75"
+fg           = "#93a1a1"
+fg-dim       = "#657b83"
+fg-on-accent = "#002b36"
+accent       = "#268bd2"
+danger       = "#dc322f"
+warn         = "#b58900"
+border       = "#073642"

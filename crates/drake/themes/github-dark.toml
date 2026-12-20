@@ -1,0 +1,15 @@
+# Drake built-in theme: github-dark
+# https://primer.style — GitHub's dark "default" palette.
+# fg uses the canonical UI text (#c9d1d9), brighter than the terminal export's
+# muted ANSI foreground, for readable file lists.
+
+bg           = "#0d1117"   # canvas.default
+bg-raised    = "#161b22"   # canvas.subtle
+bg-selected  = "#21262d"   # neutral surface
+fg           = "#c9d1d9"   # fg.default
+fg-dim       = "#8b949e"   # fg.muted
+fg-on-accent = "#0d1117"
+accent       = "#58a6ff"   # accent.fg (blue)
+danger       = "#ff7b72"   # danger red
+warn         = "#d29922"   # attention yellow
+border       = "#30363d"   # border.default

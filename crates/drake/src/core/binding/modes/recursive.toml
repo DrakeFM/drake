@@ -1,0 +1,24 @@
+# Built-in bindings of the recursive mode only: the body
+# of a `[bindings]` table, looked up before normal's (its parent) and the shared
+# `defaults.toml`. In `drake.toml` the same section is `[bindings.recursive]`.
+
+[search-line]
+# The recursive line's own keys; everything else there is text editing — also /,
+# which anchors a term at the root.
+# Enter: into a folder hit as the new root, the line staying open and empty;
+# on the empty line the flat view of this folder; on a file it confirms (the
+# search hit view stays, back to normal). Shift+Enter always confirms. The binding on
+# the family `mode.recursive-confirm` covers `.folder` and `.file`. Opening a file
+# hit (`mode.recursive-open.file`, `recursive.open.file`) is unbound.
+"recursive.enter" = ["Return", "KP_Enter"]
+"mode.recursive-flat" = ["Return", "KP_Enter"]
+"mode.recursive-confirm" = ["Return", "KP_Enter", "Shift+Return", "Shift+KP_Enter"]
+# BackSpace on the empty line: back to the previous root, at the first root
+# back to the plain search, then the search line's own steps; with text it
+# deletes as usual.
+"recursive.back" = "BackSpace"
+"mode.recursive-search" = "BackSpace"
+"mode.recursive-cancel" = "Escape"
+# Down / Tab: the next hit, Up / Shift+Tab the previous one.
+"search.next" = ["Down", "Tab"]
+"search.previous" = ["Up", "Shift+Tab"]

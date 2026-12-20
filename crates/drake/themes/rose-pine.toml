@@ -1,0 +1,13 @@
+# Drake built-in theme: rose-pine
+# https://rosepinetheme.com/palette — main variant.
+
+bg           = "#191724"   # base
+bg-raised    = "#1f1d2e"   # surface
+bg-selected  = "#403d52"   # highlight med
+fg           = "#e0def4"   # text
+fg-dim       = "#6e6a86"   # muted
+fg-on-accent = "#191724"
+accent       = "#c4a7e7"   # iris
+danger       = "#eb6f92"   # love
+warn         = "#f6c177"   # gold
+border       = "#26233a"   # overlay

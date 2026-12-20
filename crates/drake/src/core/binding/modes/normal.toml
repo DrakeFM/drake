@@ -1,0 +1,55 @@
+# Built-in bindings of the normal mode only: the body of a
+# `[bindings]` table, looked up before the shared `defaults.toml`. In
+# `drake.toml` the same section is `[bindings.normal]`.
+
+# Deep Drake: in the file view every move takes the cursor alone (the marks
+# stay; Space marks), Shift edits a bulk range at its edges, Ctrl+Shift shrinks
+# it, Ctrl+Arrow moves between regions, Ctrl+J/K alias Down/Up. Letters are
+# no type-ahead here: h/j/k/l are the arrows, Shift+H/J/K/L grow the bulk,
+# Ctrl+Shift+H/J/K/L shrink it, / searches (n / Shift+N: next / previous match).
+"cursor.up" = ["Up", "k"]
+"cursor.down" = ["Down", "j"]
+"cursor.left" = ["Left", "h"]
+"cursor.right" = ["Right", "l"]
+"cursor.first" = ["Home", "Ctrl+Home"]
+"cursor.last" = ["End", "Ctrl+End"]
+"cursor.page-up" = ["Page_Up", "Ctrl+Page_Up"]
+"cursor.page-down" = ["Page_Down", "Ctrl+Page_Down"]
+"select.grow.up" = ["Shift+Up", "Shift+k"]
+"select.grow.down" = ["Shift+Down", "Shift+j"]
+"select.grow.left" = ["Shift+Left", "Shift+h"]
+"select.grow.right" = ["Shift+Right", "Shift+l"]
+"select.grow.first" = "Shift+Home"
+"select.grow.last" = "Shift+End"
+"select.grow.page-up" = "Shift+Page_Up"
+"select.grow.page-down" = "Shift+Page_Down"
+"select.shrink.up" = ["Ctrl+Shift+Up", "Ctrl+Shift+k"]
+"select.shrink.down" = ["Ctrl+Shift+Down", "Ctrl+Shift+j"]
+"select.shrink.left" = ["Ctrl+Shift+Left", "Ctrl+Shift+h"]
+"select.shrink.right" = ["Ctrl+Shift+Right", "Ctrl+Shift+l"]
+"select.shrink.first" = "Ctrl+Shift+Home"
+"select.shrink.last" = "Ctrl+Shift+End"
+"select.shrink.page-up" = "Ctrl+Shift+Page_Up"
+"select.shrink.page-down" = "Ctrl+Shift+Page_Down"
+"region.up" = ["Ctrl+Up"]
+"region.down" = ["Ctrl+Down"]
+"region.left" = ["Ctrl+Left"]
+"region.right" = ["Ctrl+Right"]
+"arrow.down" = ["Ctrl+J"]
+"arrow.up" = ["Ctrl+K"]
+# Left/Right are h/l here; Ctrl+Shift+J/K shrink the bulk instead.
+"arrow.left" = []
+"arrow.right" = []
+
+[file-view]
+# The file view's arrows are `cursor.*` here; the shared `move.*` keeps the
+# arrows in the sidebar, menus and pickers.
+"move" = []
+# The search line: `/` is Shift+7 on a German
+# keyboard, which arrives as slash with Shift held.
+"mode.normal-search" = ["slash", "Shift+slash"]
+"search.next" = "n"
+"search.previous" = "Shift+n"
+# Forward pairs with BackSpace (back) — in the list only: in the path bar
+# Ctrl+BackSpace deletes a segment.
+"nav.forward" = ["Alt+Right", "Ctrl+BackSpace"]

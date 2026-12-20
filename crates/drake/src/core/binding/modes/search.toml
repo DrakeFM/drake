@@ -1,0 +1,26 @@
+# Built-in bindings of the search mode only: the
+# body of a `[bindings]` table, looked up before normal's (its parent) and the
+# shared `defaults.toml`. In `drake.toml` the same section is `[bindings.search]`.
+
+[search-line]
+# The search line's own keys; everything else there is text editing.
+# Enter: into a folder match, the line staying open and empty; on a file it
+# confirms (the cursor goes there, back to normal). Shift+Enter always
+# confirms: the cursor onto a folder without entering it. The binding on the
+# family `mode.search-confirm` covers its three members: `.folder`, `.file`
+# and the family action itself, which confirms with no match. Opening a file
+# match (`mode.search-open.file`, `search.open.file`) is unbound.
+"search.enter" = ["Return", "KP_Enter"]
+# BackSpace on the empty line: back to the folder the line last entered, the
+# line staying open; with no step left nothing (Escape closes); with text it
+# deletes as usual.
+"search.back" = "BackSpace"
+"mode.search-confirm" = ["Return", "KP_Enter", "Shift+Return", "Shift+KP_Enter"]
+"mode.search-cancel" = "Escape"
+# Down / Tab: the next match, Up / Shift+Tab the previous one (Tab never
+# leaves the line, which would end the search).
+"search.next" = ["Down", "Tab"]
+"search.previous" = ["Up", "Shift+Tab"]
+# / on the empty line: the recursive search below this folder. With text, /
+# is text (the window offers the edge only on the empty line).
+"mode.search-recursive" = ["slash", "Shift+slash"]

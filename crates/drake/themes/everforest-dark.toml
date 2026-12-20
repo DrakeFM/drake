@@ -1,0 +1,14 @@
+# Drake built-in theme: everforest-dark
+# https://github.com/sainnhe/everforest — Dark, medium contrast.
+# Raised uses bg_dim; selected/border use bg3/bg1.
+
+bg           = "#2d353b"   # bg0
+bg-raised    = "#232a2e"   # bg_dim
+bg-selected  = "#475258"   # bg3
+fg           = "#d3c6aa"   # fg
+fg-dim       = "#859289"   # grey1
+fg-on-accent = "#2d353b"
+accent       = "#7fbbb3"   # blue
+danger       = "#e67e80"   # red
+warn         = "#dbbc7f"   # yellow
+border       = "#343f44"   # bg1

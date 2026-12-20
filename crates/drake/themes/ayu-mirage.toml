@@ -1,0 +1,14 @@
+# Drake built-in theme: ayu-mirage
+# https://github.com/ayu-theme/ayu-colors — Mirage variant.
+# Accent is the entity blue; the signature amber lives in `warn`.
+
+bg           = "#1f2430"   # bg
+bg-raised    = "#191e2a"   # darker panel
+bg-selected  = "#33415e"   # selection
+fg           = "#cbccc6"   # fg
+fg-dim       = "#5c6773"   # comment
+fg-on-accent = "#1f2430"
+accent       = "#73d0ff"   # entity blue
+danger       = "#f28779"   # red
+warn         = "#ffcc66"   # amber (ayu signature)
+border       = "#232834"

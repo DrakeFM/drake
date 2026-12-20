@@ -1,0 +1,14 @@
+# Drake built-in theme: one-dark
+# Atom One Dark — canonical palette.
+# Raised/selected/border use the editor's darker chrome, gutter and visual tones.
+
+bg           = "#282c34"   # background
+bg-raised    = "#21252b"   # darker chrome (tree/sidebar)
+bg-selected  = "#3e4451"   # visual selection
+fg           = "#abb2bf"   # foreground
+fg-dim       = "#5c6370"   # comment grey
+fg-on-accent = "#282c34"
+accent       = "#61afef"   # blue
+danger       = "#e06c75"   # red
+warn         = "#d19a66"   # orange/yellow
+border       = "#3b4048"

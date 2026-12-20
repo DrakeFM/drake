@@ -1,0 +1,14 @@
+# Drake built-in theme: nord
+# https://www.nordtheme.com/docs/colors-and-palettes — canonical values.
+# Polar Night: nord0-3, Snow Storm: nord4-6, Frost: nord7-10, Aurora: nord11-15.
+
+bg           = "#2e3440"   # nord0
+bg-raised    = "#3b4252"   # nord1
+bg-selected  = "#434c5e"   # nord2
+fg           = "#d8dee9"   # nord4
+fg-dim       = "#4c566a"   # nord3 — "comments" role
+fg-on-accent = "#2e3440"   # nord0 on Frost accents
+accent       = "#88c0d0"   # nord8 — primary UI accent per the docs
+danger       = "#bf616a"   # nord11
+warn         = "#ebcb8b"   # nord13
+border       = "#3b4252"   # nord1

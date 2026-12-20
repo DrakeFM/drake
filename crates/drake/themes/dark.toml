@@ -1,0 +1,14 @@
+# Drake built-in theme: dark (the default)
+# Catppuccin Mocha's palette (the same values as catppuccin-mocha), in the ten
+# semantic roles; Drake derives its other shades from them.
+
+bg           = "#1e1e2e"
+bg-raised    = "#181825"
+bg-selected  = "#45475a"
+fg           = "#cdd6f4"
+fg-dim       = "#6c7086"
+fg-on-accent = "#1e1e2e"
+accent       = "#89b4fa"
+danger       = "#f38ba8"
+warn         = "#f9e2af"
+border       = "#313244"

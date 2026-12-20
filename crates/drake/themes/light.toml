@@ -1,0 +1,12 @@
+# Drake built-in theme: light
+
+bg           = "#eff1f5"
+bg-raised    = "#e6e9ef"
+bg-selected  = "#bcc0cc"
+fg           = "#4c4f69"
+fg-dim       = "#8c8fa1"
+fg-on-accent = "#eff1f5"
+accent       = "#1e66f5"
+danger       = "#d20f39"
+warn         = "#df8e1d"
+border       = "#ccd0da"

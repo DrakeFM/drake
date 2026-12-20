@@ -1,0 +1,149 @@
+# Drake's built-in key bindings: the body of a `[bindings]` table, read by the
+# same parser and lookup rules as the user's settings. Top-level keys bind
+# window-wide; `[file-view]` here is `[bindings.file-view]` in drake.toml. The
+# user's settings are consulted first along the whole lookup; these only when
+# the user assigns nothing. A test keeps the template drake.toml equal to these
+# and to modes/*.toml.
+"history.undo" = ["Ctrl+Z"]
+"history.redo" = ["Ctrl+Shift+Z", "Ctrl+Y"]
+"path-bar.edit" = ["Ctrl+L"]
+"view.hidden" = ["Ctrl+H"]
+"view.flat" = ["Ctrl+B"]
+"nav.back" = ["BackSpace", "Alt+Left"]
+"nav.forward" = ["Alt+Right"]
+"nav.up" = ["Alt+Up"]
+"file.rename" = ["F2"]
+"view.refresh" = ["F5"]
+"file.trash" = ["Delete"]
+"file.delete" = ["Ctrl+Delete"]
+"copy" = ["Ctrl+C"]
+"cut" = ["Ctrl+X"]
+"paste" = ["Ctrl+V"]
+"view.mode" = ["F4"]
+"preview.toggle" = ["F3"]
+"preview.theater" = ["Shift+F3"]
+"find" = ["Ctrl+F"]
+"menu.context" = ["Menu", "Shift+F10"]
+"region.next" = ["F6", "Ctrl+Tab"]
+"region.previous" = ["Shift+F6", "Ctrl+Shift+Tab"]
+"media.play-pause" = ["space"]
+# Mode transitions: one action per edge, each with its
+# own binding, none by default.
+"mode.shallow-normal" = []
+"mode.normal-shallow" = []
+# The search mode's edges are bound in modes/normal.toml (/) and
+# modes/search.toml (Return, Escape).
+"mode.normal-search" = []
+"mode.search-confirm" = []
+# Opening a file match from the search line is an action of its own, unbound
+# by default: Enter lands on a file.
+"mode.search-open.file" = []
+"mode.search-cancel" = []
+# The recursive mode's edges are bound in modes/search.toml (/ on the empty line)
+# and modes/recursive.toml.
+"mode.search-recursive" = []
+"mode.recursive-search" = []
+"mode.recursive-flat" = []
+"mode.recursive-confirm" = []
+# Opening a file hit ends the line like a confirm; unbound by default.
+"mode.recursive-open.file" = []
+"mode.recursive-cancel" = []
+# Opening a file match or hit and staying in the line: unbound by default.
+"search.open.file" = []
+"recursive.open.file" = []
+
+# Preview resizing, cancel and confirm. `copy.selection` and the cancel chain
+# inherit from their families (`copy`, `cancel`).
+"preview.width.wider" = "Left"      # while preview.toggle is held
+"preview.width.narrower" = "Right"
+"cancel" = "Escape"
+"confirm" = ["Return", "KP_Enter"]
+"confirm.control" = "space"
+# GTK's list keys, named so they can be unbound: Space toggles with any of
+# Ctrl/Shift held or none; Ctrl+/ and Ctrl+\ are GTK's (un)select-all twins.
+"select.toggle" = ["space", "Ctrl+space", "Shift+space", "Ctrl+Shift+space", "KP_Space", "Ctrl+KP_Space", "Shift+KP_Space", "Ctrl+Shift+KP_Space"]
+"select.all" = ["Ctrl+A", "Ctrl+slash"]
+"select.none" = ["Ctrl+Shift+A", "Ctrl+backslash"]
+# Arrows step in lists, menus and pickers. In the file view `move.*` moves the
+# cursor and the selection follows; each mode decides which file-view keys run
+# it (modes/*.toml): `cursor.*` moves the cursor only, `select.extend.*` is an
+# anchor range, `select.grow/shrink.*` a bulk range.
+"move.up" = "Up"
+"move.down" = "Down"
+"move.left" = "Left"
+"move.right" = "Right"
+"move.first" = "Home"
+"move.last" = "End"
+"move.page-up" = "Page_Up"
+"move.page-down" = "Page_Down"
+"cursor.first" = "Ctrl+Home"
+"cursor.last" = "Ctrl+End"
+"cursor.page-up" = "Ctrl+Page_Up"
+"cursor.page-down" = "Ctrl+Page_Down"
+# Characters, not chords; without this it would inherit `find` (Ctrl+F).
+"find.type-ahead" = []
+
+[file-view]
+"focus.headers" = ["Tab", "Shift+Tab"]
+
+[file-view.headers]
+"focus.next" = "Right"
+"focus.previous" = "Left"
+"focus.body" = ["Tab", "Shift+Tab"]
+"confirm" = ["space", "Return", "KP_Enter"]    # sort the focused column
+
+[file-view.rename]
+"confirm.step-up" = "Up"
+"confirm.step-down" = "Down"
+
+[header]
+"focus.next" = ["Tab", "Right", "Down"]
+"focus.previous" = ["Shift+Tab", "Left", "Up"]
+"confirm.control" = ["space", "Return", "KP_Enter"]
+
+[preview]
+"focus.next" = ["Tab", "Right", "Down"]
+"focus.previous" = ["Shift+Tab", "Left", "Up"]
+"confirm.control" = ["space", "Return", "KP_Enter"]
+# The document's and the seek scale's own arrows, named so they follow the
+# bindings (an alias scrolls or seeks too); the toolbar gets arrows otherwise.
+"scroll.up" = "Up"
+"scroll.down" = "Down"
+"scroll.left" = "Left"
+"scroll.right" = "Right"
+"media.seek.forward" = ["Right", "Up"]
+"media.seek.backward" = ["Left", "Down"]
+
+[preview.find]
+"find.next" = ["Return", "KP_Enter"]
+"find.previous" = ["Shift+Return", "Shift+KP_Enter"]
+
+[sidebar]
+"confirm" = ["Return", "KP_Enter", "space", "KP_Space"]
+"select.toggle" = "Ctrl+space"
+"focus.next-group" = "Tab"
+"focus.previous-group" = "Shift+Tab"
+
+[path-bar]
+"completion.accept" = "Tab"
+"completion.accept-at-end" = "Right"
+"completion.next" = ["Shift+Tab", "Down"]
+"completion.previous" = "Up"
+"delete.segment" = "Ctrl+BackSpace"
+
+[popup]
+"focus.next" = "Tab"
+"focus.previous" = "Shift+Tab"
+"confirm.control" = ["space", "Return", "KP_Enter"]    # the focused button, before the default
+
+[menu]
+"menu.drill" = "Right"
+"menu.back" = "Left"
+"menu.close" = "Menu"
+
+[popup.link.target]
+"completion.accept" = "Tab"
+"completion.accept-at-end" = "Right"
+"completion.next" = ["Shift+Tab", "Down"]
+"completion.previous" = "Up"
+"delete.segment" = "Ctrl+BackSpace"

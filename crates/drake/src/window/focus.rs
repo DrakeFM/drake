@@ -1,0 +1,542 @@
+use gtk4::prelude::*;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+pub const REGION_CLASS: &str = "drake-region";
+
+pub const OWNS_ARROWS_CLASS: &str = "drake-owns-arrows";
+
+pub const REGION_FOCUSED_CLASS: &str = "region-focused";
+
+pub fn mark_region(root: &impl IsA<gtk4::Widget>, name: &'static str) {
+    let root = root.as_ref();
+    root.add_css_class(REGION_CLASS);
+    if root.widget_name().is_empty() || root.widget_name() == root.type_().name() {
+        root.set_widget_name(name);
+    }
+
+    let focus = gtk4::EventControllerFocus::new();
+    {
+        let root = root.downgrade();
+        focus.connect_enter(move |_| {
+            if let Some(root) = root.upgrade() {
+                root.add_css_class(REGION_FOCUSED_CLASS);
+                tracing::debug!(region = name, "focus enter");
+            }
+        });
+    }
+    {
+        let root = root.downgrade();
+        focus.connect_leave(move |_| {
+            if let Some(root) = root.upgrade() {
+                root.remove_css_class(REGION_FOCUSED_CLASS);
+                tracing::debug!(region = name, "focus leave");
+            }
+        });
+    }
+    root.add_controller(focus);
+}
+
+pub fn owning_region(win: &impl IsA<gtk4::Window>) -> Option<gtk4::Widget> {
+    let mut w = gtk4::prelude::GtkWindowExt::focus(win.as_ref())?;
+    loop {
+        if w.has_css_class(REGION_CLASS) {
+            return Some(w);
+        }
+        w = w.parent()?;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dir {
+    Forward,
+    Backward,
+}
+
+pub struct RegionNode {
+    name: &'static str,
+    root: gtk4::Widget,
+    ring: gtk4::Widget,
+    grab_fn: Box<dyn Fn() -> bool>,
+    wants_fn: Box<dyn Fn() -> bool>,
+    last: RefCell<Option<gtk4::glib::WeakRef<gtk4::Widget>>>,
+    next: RefCell<Option<std::rc::Weak<RegionNode>>>,
+    prev: RefCell<Option<std::rc::Weak<RegionNode>>>,
+}
+
+impl RegionNode {
+    pub fn new(
+        name: &'static str,
+        root: gtk4::Widget,
+        ring: gtk4::Widget,
+        remember: bool,
+        grab_fn: Box<dyn Fn() -> bool>,
+        wants_fn: Box<dyn Fn() -> bool>,
+    ) -> Rc<Self> {
+        Rc::new(RegionNode {
+            name,
+            root,
+            ring,
+            grab_fn,
+            wants_fn,
+            last: RefCell::new(remember.then(gtk4::glib::WeakRef::new)),
+            next: RefCell::new(None),
+            prev: RefCell::new(None),
+        })
+    }
+
+    pub fn link(a: &Rc<RegionNode>, b: &Rc<RegionNode>) {
+        *a.next.borrow_mut() = Some(Rc::downgrade(b));
+        *b.prev.borrow_mut() = Some(Rc::downgrade(a));
+    }
+
+    pub fn root(&self) -> gtk4::Widget {
+        self.root.clone()
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn next(&self) -> Option<Rc<RegionNode>> {
+        self.next.borrow().as_ref().and_then(std::rc::Weak::upgrade)
+    }
+
+    fn prev(&self) -> Option<Rc<RegionNode>> {
+        self.prev.borrow().as_ref().and_then(std::rc::Weak::upgrade)
+    }
+
+    fn wants_focus(&self) -> bool {
+        (self.wants_fn)()
+    }
+
+    fn grab(&self) {
+        flash_region(&self.ring);
+        self.land();
+    }
+
+    fn land(&self) {
+        if let Some(slot) = self.last.borrow().as_ref() {
+            if let Some(w) = slot.upgrade() {
+                if w.is_mapped() && w.is_sensitive() && w.grab_focus() {
+                    tracing::debug!(region = self.name, "grab: restored remembered");
+                    return;
+                }
+            }
+        }
+        let ok = (self.grab_fn)();
+        tracing::debug!(region = self.name, grabbed = ok, "grab: policy target");
+    }
+
+    pub fn enter(&self, flash: bool) {
+        if flash {
+            self.grab();
+        } else {
+            self.land();
+        }
+    }
+
+    fn yield_focus(&self) {
+        if self.last.borrow().is_none() {
+            return;
+        }
+        if let Some(focused) = self.root.root().and_then(|r| r.focus()) {
+            // `w.is_ancestor(a)` = "w is a DESCENDANT of a", so the focused widget is
+            // inside this region when it is a descendant of the root (or IS the root).
+            if focused == self.root || focused.is_ancestor(&self.root) {
+                // Set through the LIVE slot — a cloned WeakRef is an independent weak
+                // reference, so `clone().set()` would write to a throwaway and never
+                // persist.
+                if let Some(slot) = self.last.borrow().as_ref() {
+                    slot.set(Some(&focused));
+                }
+                tracing::debug!(
+                    region = self.name,
+                    widget = focused.type_().name(),
+                    "yield: remembered inner focus"
+                );
+            }
+        }
+    }
+
+    pub fn cycle_forward(self: &Rc<Self>) {
+        self.yield_focus();
+        walk(self.next(), Dir::Forward, &self.root);
+    }
+
+    pub fn cycle_backward(self: &Rc<Self>) {
+        self.yield_focus();
+        walk(self.prev(), Dir::Backward, &self.root);
+    }
+}
+
+fn walk(mut cur: Option<Rc<RegionNode>>, dir: Dir, origin: &gtk4::Widget) {
+    while let Some(r) = cur {
+        if &r.root == origin {
+            return; // came all the way back — nobody else wants focus
+        }
+        if r.wants_focus() {
+            r.grab();
+            return;
+        }
+        cur = match dir {
+            Dir::Forward => r.next(),
+            Dir::Backward => r.prev(),
+        };
+    }
+}
+
+pub fn cycle_from_focus(win: &impl IsA<gtk4::Window>, regions: &[Rc<RegionNode>], dir: Dir) {
+    let Some(first) = regions.first() else { return };
+    let cur_root = owning_region(win);
+    let cur = cur_root
+        .as_ref()
+        .and_then(|root| regions.iter().find(|r| &r.root == root))
+        .unwrap_or(first);
+    match dir {
+        Dir::Forward => cur.cycle_forward(),
+        Dir::Backward => cur.cycle_backward(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Arrow {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// The spatial neighbour of region `from` in direction `dir`, per the on-screen layout:
+///
+/// ```text
+///          [ header / titlebar ]
+///   [ sidebar ][ file-view ][ preview ]
+/// ```
+///
+/// `None` means there is nothing that way. A closed preview or hidden sidebar is *not*
+/// handled here — the caller ([`spatial_move`]) redirects a target that doesn't want
+/// focus to the file view. Complements the Ctrl+Tab *ring*: this is geometry, that is order.
+#[allow(clippy::match_same_arms)] // one arm per move keeps the table readable against the layout above
+pub fn spatial_target(from: &str, dir: Arrow) -> Option<&'static str> {
+    use Arrow::{Down, Left, Right, Up};
+    Some(match (from, dir) {
+        ("sidebar" | "file-view" | "preview", Up) => "header",
+        ("header", Down) => "file-view",
+        ("header", Left) => "sidebar",
+        ("header", Right) => "preview",
+        ("preview", Left) => "file-view",
+        ("file-view", Left) => "sidebar",
+        ("sidebar", Right) => "file-view",
+        ("file-view", Right) => "preview",
+        _ => return None,
+    })
+}
+
+pub fn spatial_move(win: &impl IsA<gtk4::Window>, regions: &[Rc<RegionNode>], dir: Arrow) -> bool {
+    let Some(cur_root) = owning_region(win) else {
+        return false;
+    };
+    let Some(cur) = regions.iter().find(|r| r.root == cur_root) else {
+        return false;
+    };
+    if let Some(mut target_name) = spatial_target(cur.name(), dir) {
+        if regions
+            .iter()
+            .find(|r| r.name() == target_name)
+            .is_some_and(|r| !r.wants_focus())
+        {
+            tracing::debug!(
+                from = cur.name(),
+                target = target_name,
+                "focus: spatial target yields, file view instead"
+            );
+            target_name = "file-view";
+        }
+        if let Some(target) = regions.iter().find(|r| r.name() == target_name) {
+            cur.yield_focus();
+            target.grab();
+        }
+    }
+    true
+}
+
+pub fn contain_modal_focus(root: &impl IsA<gtk4::Widget>) {
+    let root = root.as_ref();
+    let key = gtk4::EventControllerKey::new();
+    key.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    let root_weak = root.downgrade();
+    key.connect_key_pressed(move |_, keyval, _, mods| {
+        use gtk4::gdk;
+        let dir = match keyval {
+            gdk::Key::Left | gdk::Key::KP_Left => Some(gtk4::DirectionType::Left),
+            gdk::Key::Right | gdk::Key::KP_Right => Some(gtk4::DirectionType::Right),
+            gdk::Key::Up | gdk::Key::KP_Up => Some(gtk4::DirectionType::Up),
+            gdk::Key::Down | gdk::Key::KP_Down => Some(gtk4::DirectionType::Down),
+            _ => None,
+        };
+        if let Some(dir) = dir {
+            let Some(root) = root_weak.upgrade() else {
+                return gtk4::glib::Propagation::Proceed;
+            };
+            let in_text = root
+                .root()
+                .and_then(|r| r.focus())
+                .is_some_and(|f| f.is::<gtk4::Editable>());
+            if in_text && matches!(dir, gtk4::DirectionType::Left | gtk4::DirectionType::Right) {
+                return gtk4::glib::Propagation::Proceed;
+            }
+            let moved = root.child_focus(dir);
+            tracing::debug!(?dir, moved, "focus: arrow kept inside the modal panel");
+            return gtk4::glib::Propagation::Stop;
+        }
+        if !matches!(keyval, gdk::Key::Tab | gdk::Key::ISO_Left_Tab) {
+            return gtk4::glib::Propagation::Proceed;
+        }
+        if mods.intersects(
+            gdk::ModifierType::CONTROL_MASK
+                | gdk::ModifierType::ALT_MASK
+                | gdk::ModifierType::SUPER_MASK,
+        ) {
+            return gtk4::glib::Propagation::Stop;
+        }
+        let backward =
+            keyval == gdk::Key::ISO_Left_Tab || mods.contains(gdk::ModifierType::SHIFT_MASK);
+        if let Some(root) = root_weak.upgrade() {
+            step_focus_within(&root, backward);
+        }
+        gtk4::glib::Propagation::Stop
+    });
+    root.add_controller(key);
+}
+
+pub struct BodyHeaderOps {
+    pub in_header: Box<dyn Fn() -> bool>,
+    pub header_count: Box<dyn Fn() -> usize>,
+    pub focused_header: Box<dyn Fn() -> Option<usize>>,
+    pub focus_header: Box<dyn Fn(usize)>,
+    pub enter_headers: Box<dyn Fn()>,
+    pub sort_header: Box<dyn Fn(usize)>,
+    pub return_to_body: Box<dyn Fn()>,
+}
+
+pub fn body_header_yield(ops: Rc<BodyHeaderOps>) -> Rc<dyn Fn()> {
+    Rc::new(move || {
+        if (ops.in_header)() {
+            (ops.return_to_body)();
+        }
+    })
+}
+
+pub fn arrow_scroll(arrow: gtk4::gdk::Key) -> gtk4::ScrollType {
+    match arrow {
+        gtk4::gdk::Key::Up => gtk4::ScrollType::StepUp,
+        gtk4::gdk::Key::Down => gtk4::ScrollType::StepDown,
+        gtk4::gdk::Key::Left => gtk4::ScrollType::StepLeft,
+        _ => gtk4::ScrollType::StepRight,
+    }
+}
+
+pub fn step_focus_within(root: &gtk4::Widget, backward: bool) {
+    let targets = focusable_descendants(root);
+    if targets.is_empty() {
+        return;
+    }
+    let focused = root.root().and_then(|r| r.focus());
+    let cur = focused
+        .as_ref()
+        .and_then(|f| targets.iter().position(|t| t == f || f.is_ancestor(t)));
+    let n = targets.len();
+    // Walk in `dir` starting one step past the current stop, and land on the FIRST
+    // target that actually accepts focus. Some collected widgets refuse a grab
+    // (a `GtkWindowControls` button, read-only preview content) — landing on one
+    // would strand focus and kill the wrap, so skip it and keep going. Trying up to
+    // `n` candidates guarantees termination (worst case back to where we started).
+    let step = |i: usize| {
+        if backward {
+            (i + n - 1) % n
+        } else {
+            (i + 1) % n
+        }
+    };
+    let start = match cur {
+        Some(i) => step(i),
+        None => {
+            if backward {
+                n - 1
+            } else {
+                0
+            }
+        }
+    };
+    let mut idx = start;
+    for _ in 0..n {
+        if targets[idx].grab_focus() {
+            break;
+        }
+        idx = step(idx);
+    }
+}
+
+pub fn step_list_partition(list: &gtk4::ListBox, backward: bool) {
+    let rows = list_box_rows(list);
+    let heads: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(i, r)| *i == 0 || r.header().is_some())
+        .map(|(i, _)| i)
+        .collect();
+    if heads.is_empty() {
+        return;
+    }
+    let focused = list.root().and_then(|r| r.focus());
+    let cur_row = focused.as_ref().and_then(|f| {
+        rows.iter()
+            .position(|r| r.upcast_ref::<gtk4::Widget>() == f || f.is_ancestor(r))
+    });
+    let cur_part = cur_row
+        .and_then(|ri| heads.iter().rposition(|&h| h <= ri))
+        .unwrap_or(0);
+    let np = heads.len();
+    let target_part = if backward {
+        (cur_part + np - 1) % np
+    } else {
+        (cur_part + 1) % np
+    };
+    rows[heads[target_part]].grab_focus();
+}
+
+fn list_box_rows(list: &gtk4::ListBox) -> Vec<gtk4::ListBoxRow> {
+    let mut rows = Vec::new();
+    let mut child = list.first_child();
+    while let Some(c) = child {
+        child = c.next_sibling();
+        if let Ok(r) = c.downcast::<gtk4::ListBoxRow>() {
+            rows.push(r);
+        }
+    }
+    rows
+}
+
+pub fn step_list_row(list: &gtk4::ListBox, down: bool, native: bool) -> bool {
+    let rows = list_box_rows(list);
+    let focused = list.root().and_then(|r| r.focus());
+    let current = focused.as_ref().and_then(|f| {
+        rows.iter()
+            .position(|r| r.upcast_ref::<gtk4::Widget>() == f || f.is_ancestor(r))
+    });
+    let Some(i) = current else { return false };
+    let edge = if down { i + 1 == rows.len() } else { i == 0 };
+    if native && !edge {
+        return false;
+    }
+    let target = if down {
+        (i + 1) % rows.len()
+    } else if i == 0 {
+        rows.len() - 1
+    } else {
+        i - 1
+    };
+    rows[target].grab_focus();
+    true
+}
+
+pub fn focusable_descendants(root: &gtk4::Widget) -> Vec<gtk4::Widget> {
+    let mut out = Vec::new();
+    collect_focusables(root, &mut out);
+    out
+}
+
+fn is_composite_view(w: &gtk4::Widget) -> bool {
+    w.is::<gtk4::ColumnView>()
+        || w.is::<gtk4::ListView>()
+        || w.is::<gtk4::GridView>()
+        || w.is::<gtk4::ListBox>()
+        || w.is::<gtk4::FlowBox>()
+}
+
+fn collect_focusables(w: &gtk4::Widget, out: &mut Vec<gtk4::Widget>) {
+    let mut child = w.first_child();
+    while let Some(c) = child {
+        // `GtkWindowControls` hosts the min/max/close buttons — pointer-only chrome that
+        // rejects a programmatic focus grab. Never descend into it (its buttons would
+        // otherwise join the header's Tab order as dead stops).
+        if c.is::<gtk4::WindowControls>() {
+            child = c.next_sibling();
+            continue;
+        }
+        let usable = c.is_mapped() && c.is_sensitive();
+        if usable && (c.is_focusable() || is_composite_view(&c)) {
+            out.push(c.clone());
+        } else {
+            collect_focusables(&c, out);
+        }
+        child = c.next_sibling();
+    }
+}
+
+pub fn enter_first(root: &gtk4::Widget) -> bool {
+    focusable_descendants(root)
+        .iter()
+        .any(gtk4::prelude::WidgetExt::grab_focus)
+}
+
+pub fn enter_named_or_first(root: &gtk4::Widget, name: &str) -> bool {
+    focusable_descendants(root)
+        .iter()
+        .find(|w| w.widget_name() == name)
+        .is_some_and(gtk4::prelude::WidgetExt::grab_focus)
+        || enter_first(root)
+}
+
+// A region's own inset box-shadow is overdrawn by opaque children (see
+// resources/style.css `#region-ring`), so the flash is a
+// passthrough overlay child drawn on TOP of the region's content, faded via an opacity
+// animation. Each region owns its ring widget and flashes it directly — no registry.
+
+const RING_HOST_NAME: &str = "region-ring";
+const RING_FLASH_CLASS: &str = "region-ring-flash";
+
+pub fn ring_wrap(root: &impl IsA<gtk4::Widget>) -> (gtk4::Overlay, gtk4::Widget) {
+    let overlay = gtk4::Overlay::new();
+    overlay.set_child(Some(root.as_ref()));
+    let ring = new_ring();
+    overlay.add_overlay(&ring);
+    (overlay, ring)
+}
+
+pub fn new_ring() -> gtk4::Widget {
+    let ring = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    ring.set_widget_name(RING_HOST_NAME);
+    ring.set_can_target(false); // never intercept clicks — visual only
+    ring.set_can_focus(false);
+    ring.set_hexpand(true);
+    ring.set_vexpand(true);
+    ring.set_halign(gtk4::Align::Fill);
+    ring.set_valign(gtk4::Align::Fill);
+    ring.upcast()
+}
+
+/// Restarting a CSS animation means toggling the class OFF, then ON in a *separate* style
+/// pass — add-then-remove in one tick coalesces to a no-op. So each flash is a clean cycle:
+///
+/// 1. remove now (in case a prior flash is mid-animation),
+/// 2. re-add on the ring's own **frame clock** (per-widget, so a flash on a *different*
+///    region can't cancel this one's pending re-add, as a shared idle callback could),
+/// 3. remove again once the fade has run, returning the ring to a classless resting state
+///    so the *next* flash's off→on toggle restarts the animation; a class left on would
+///    replay the animation only once per region.
+pub fn flash_region(ring: &gtk4::Widget) {
+    ring.remove_css_class(RING_FLASH_CLASS);
+    ring.add_tick_callback(|w, _| {
+        w.add_css_class(RING_FLASH_CLASS);
+        let w = w.clone();
+        // Clear after the fade (region-ring-fade, tuning motion.region_ring) so
+        // the resting state is clean.
+        let after_fade = crate::tuning::motion::REGION_RING + crate::window::ANIMATION_MARGIN;
+        gtk4::glib::timeout_add_local_once(after_fade, move || {
+            w.remove_css_class(RING_FLASH_CLASS);
+        });
+        gtk4::glib::ControlFlow::Break
+    });
+}

@@ -1,0 +1,951 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use std::sync::LazyLock;
+use uuid::Uuid;
+
+use crate::core::{ConflictPolicy, JobKind};
+
+const MAX_JOB_WORKERS: usize = crate::tuning::jobs::MAX_WORKERS;
+
+static JOB_WORKER_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_JOB_WORKERS)));
+
+async fn slot_unless_cancelled(
+    progress: &Progress,
+    cancel_rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    if progress.is_cancelled() {
+        return None;
+    }
+    let mut cancel_open = true;
+    let permit = loop {
+        tokio::select! {
+            biased;
+            c = cancel_rx.recv(), if cancel_open => match c {
+                Some(()) => return None,
+                None => cancel_open = false,
+            },
+            p = JOB_WORKER_SLOTS.clone().acquire_owned() => break p.ok()?,
+        }
+    };
+    if progress.is_cancelled() {
+        return None;
+    }
+    Some(permit)
+}
+
+/// Wait for a worker slot unless the job is cancelled or a shutdown mark
+/// covers its cohort first; the mark is checked first, so a mark and a free
+/// slot in the same poll never start the job.
+async fn slot_or_stop(
+    progress: &Progress,
+    cancel_rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+    cohort: u64,
+) -> Result<tokio::sync::OwnedSemaphorePermit, NotStartedBy> {
+    use crate::ops::reversal_helper::client;
+    let mut quit = client::shutdown().subscribe();
+    tokio::select! {
+        biased;
+        () = client::until_doomed(&mut quit, cohort) => Err(NotStartedBy::Shutdown),
+        permit = slot_unless_cancelled(progress, cancel_rx) => permit.ok_or(NotStartedBy::Cancel),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum NotStartedBy {
+    Shutdown,
+    Cancel,
+}
+
+#[cfg(feature = "test-hooks")]
+pub fn hold_worker_slots() -> Vec<tokio::sync::OwnedSemaphorePermit> {
+    let mut held = Vec::new();
+    while let Ok(permit) = JOB_WORKER_SLOTS.clone().try_acquire_owned() {
+        held.push(permit);
+    }
+    held
+}
+
+#[cfg(feature = "test-hooks")]
+static HELD_SLOTS: LazyLock<std::sync::Mutex<Vec<tokio::sync::OwnedSemaphorePermit>>> =
+    LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+#[cfg(feature = "test-hooks")]
+pub fn hold_slots(on: bool) -> Result<usize, String> {
+    let mut held = HELD_SLOTS.lock().map_err(|_| "slot hold lock poisoned")?;
+    if on {
+        held.extend(hold_worker_slots());
+    } else {
+        held.clear();
+    }
+    Ok(held.len())
+}
+use crate::ops::edit::Leaf;
+use crate::ops::transfer::{self, Progress};
+pub use crate::ops::undo::Direction;
+
+#[derive(Debug, Clone)]
+pub struct JobPlan {
+    pub kind: JobKind,
+    pub sources: Vec<PathBuf>,
+    pub destination: Option<PathBuf>,
+    pub conflict: ConflictPolicy,
+    pub consume_cut_clipboard: bool,
+    pub mutation: Option<crate::ops::mutate_helper::MutationReq>,
+    pub bytes: Option<(PathBuf, Arc<Vec<u8>>)>,
+    pub unique_bytes: Option<(PathBuf, String, Arc<Vec<u8>>)>,
+    pub trash: Option<Vec<crate::ops::trash_batch::wire::Operand>>,
+}
+
+impl JobPlan {
+    pub fn copy(sources: Vec<PathBuf>, destination: PathBuf, conflict: ConflictPolicy) -> Self {
+        Self {
+            kind: JobKind::Copy,
+            sources,
+            destination: Some(destination),
+            conflict,
+            consume_cut_clipboard: false,
+            mutation: None,
+            bytes: None,
+            unique_bytes: None,
+            trash: None,
+        }
+    }
+    pub fn move_(
+        sources: Vec<PathBuf>,
+        destination: PathBuf,
+        conflict: ConflictPolicy,
+        consume_cut_clipboard: bool,
+    ) -> Self {
+        Self {
+            kind: JobKind::Move,
+            sources,
+            destination: Some(destination),
+            conflict,
+            consume_cut_clipboard,
+            mutation: None,
+            bytes: None,
+            unique_bytes: None,
+            trash: None,
+        }
+    }
+    pub fn delete(paths: Vec<PathBuf>) -> Self {
+        Self {
+            kind: JobKind::Delete,
+            sources: paths,
+            destination: None,
+            conflict: ConflictPolicy::KeepBoth,
+            consume_cut_clipboard: false,
+            mutation: None,
+            bytes: None,
+            unique_bytes: None,
+            trash: None,
+        }
+    }
+    pub fn trash(paths: Vec<PathBuf>) -> Self {
+        Self::trash_expecting(paths.into_iter().map(|path| (path, None)).collect())
+    }
+
+    pub fn trash_expecting(operands: Vec<(PathBuf, Option<(u64, u64)>)>) -> Self {
+        use crate::ops::trash_batch::wire::{Identity, Operand};
+        let sources = operands.iter().map(|(p, _)| p.clone()).collect();
+        let trash = operands
+            .into_iter()
+            .map(|(path, id)| Operand {
+                path,
+                expect: id.map(|(dev, ino)| Identity { dev, ino }),
+            })
+            .collect();
+        Self {
+            kind: JobKind::Trash,
+            sources,
+            destination: None,
+            conflict: ConflictPolicy::KeepBoth,
+            consume_cut_clipboard: false,
+            mutation: None,
+            bytes: None,
+            unique_bytes: None,
+            trash: Some(trash),
+        }
+    }
+
+    fn single(req: crate::ops::mutate_helper::MutationReq, label_src: PathBuf) -> Self {
+        Self {
+            kind: JobKind::Mutate,
+            sources: vec![label_src],
+            destination: None,
+            conflict: ConflictPolicy::KeepBoth,
+            consume_cut_clipboard: false,
+            mutation: Some(req),
+            bytes: None,
+            unique_bytes: None,
+            trash: None,
+        }
+    }
+    pub fn paste_bytes(path: PathBuf, bytes: Vec<u8>) -> Self {
+        Self {
+            kind: JobKind::Mutate,
+            sources: vec![path.clone()],
+            destination: None,
+            conflict: ConflictPolicy::KeepBoth,
+            consume_cut_clipboard: false,
+            mutation: None,
+            bytes: Some((path, Arc::new(bytes))),
+            unique_bytes: None,
+            trash: None,
+        }
+    }
+    pub fn create_unique(dir: PathBuf, stem: String, kind: crate::core::UniqueCreateKind) -> Self {
+        use crate::core::UniqueCreateKind;
+        if let UniqueCreateKind::Bytes { bytes } = kind {
+            return Self {
+                kind: JobKind::Mutate,
+                sources: vec![dir.join(&stem)],
+                destination: None,
+                conflict: ConflictPolicy::KeepBoth,
+                consume_cut_clipboard: false,
+                mutation: None,
+                bytes: None,
+                unique_bytes: Some((dir, stem, Arc::new(bytes))),
+                trash: None,
+            };
+        }
+        let req = crate::ops::mutate_helper::MutationReq::CreateUnique {
+            dir: dir.clone(),
+            stem: stem.clone(),
+            kind,
+        };
+        Self::single(req, dir.join(stem))
+    }
+    pub fn rename(src: PathBuf, new_name: String) -> Self {
+        let label = src.clone();
+        Self::single(
+            crate::ops::mutate_helper::MutationReq::Rename { src, new_name },
+            label,
+        )
+    }
+    pub fn mkdir(path: PathBuf) -> Self {
+        Self::single(
+            crate::ops::mutate_helper::MutationReq::Mkdir { path: path.clone() },
+            path,
+        )
+    }
+    pub fn touch(path: PathBuf) -> Self {
+        Self::single(
+            crate::ops::mutate_helper::MutationReq::Touch { path: path.clone() },
+            path,
+        )
+    }
+    pub fn symlink(target: PathBuf, link_path: PathBuf) -> Self {
+        let label = link_path.clone();
+        Self::single(
+            crate::ops::mutate_helper::MutationReq::Symlink { target, link_path },
+            label,
+        )
+    }
+    pub fn hardlink(target: PathBuf, link_path: PathBuf) -> Self {
+        let label = link_path.clone();
+        Self::single(
+            crate::ops::mutate_helper::MutationReq::Hardlink { target, link_path },
+            label,
+        )
+    }
+
+    pub fn lock_paths(&self) -> Vec<PathBuf> {
+        if let Some((path, _)) = &self.bytes {
+            return vec![path.clone()];
+        }
+        if let Some((dir, _, _)) = &self.unique_bytes {
+            return vec![dir.clone()];
+        }
+        if let Some(req) = &self.mutation {
+            return req.lock_paths();
+        }
+        if let Some(ops) = &self.trash {
+            return ops.iter().map(|o| o.path.clone()).collect();
+        }
+        let mut paths = Vec::new();
+        if matches!(self.kind, JobKind::Move | JobKind::Delete) {
+            paths.extend(self.sources.iter().cloned());
+        }
+        if matches!(self.kind, JobKind::Copy | JobKind::Move) {
+            if let Some(dest) = &self.destination {
+                for src in &self.sources {
+                    if let Some(name) = src.file_name() {
+                        paths.push(dest.join(name));
+                    }
+                }
+            }
+        }
+        paths
+    }
+}
+
+#[derive(Debug)]
+pub enum WorkerOutcome {
+    WrittenBytes {
+        path: PathBuf,
+        data: Arc<Vec<u8>>,
+    },
+    Ok {
+        committed: Vec<PathBuf>,
+        leaves: Vec<Leaf>,
+        staging: PathBuf,
+        ack: Option<crate::ops::transfer_helper::client::TransferChild>,
+    },
+    Mutated {
+        commit: crate::core::effect::MutationCommit,
+        error: Option<String>,
+        no_trash: bool,
+    },
+    Trashed {
+        report: crate::ops::trash_batch::report::TrashReport,
+    },
+    Reverted {
+        breakage: crate::ops::history::Breakage,
+        message: Option<String>,
+        edit: Option<crate::ops::edit::FileEdit>,
+        retry: Option<Uuid>,
+        ack: Option<crate::ops::reversal_helper::client::ReversalChild>,
+    },
+    ReversalCancelled {
+        edit: crate::ops::edit::FileEdit,
+        ack: Option<crate::ops::reversal_helper::client::ReversalChild>,
+    },
+    Cancelled,
+    Failed {
+        message: String,
+        no_trash: bool,
+    },
+}
+
+impl WorkerOutcome {
+    pub(crate) fn failed(message: impl Into<String>) -> Self {
+        WorkerOutcome::Failed {
+            message: message.into(),
+            no_trash: false,
+        }
+    }
+}
+
+static LIVE_WORKERS: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn live_counts() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u64, usize>> {
+    LIVE_WORKERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub fn live_workers() -> usize {
+    live_counts().values().sum()
+}
+
+pub fn live_workers_from(cohort: u64) -> usize {
+    live_counts().range(cohort..).map(|(_, n)| n).sum()
+}
+
+struct LiveWorker(u64);
+impl LiveWorker {
+    fn enter(cohort: u64) -> Self {
+        *live_counts().entry(cohort).or_default() += 1;
+        Self(cohort)
+    }
+}
+impl Drop for LiveWorker {
+    fn drop(&mut self) {
+        let mut counts = live_counts();
+        if let Some(n) = counts.get_mut(&self.0) {
+            *n -= 1;
+            if *n == 0 {
+                counts.remove(&self.0);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum JobMsg {
+    Finished {
+        id: Uuid,
+        outcome: WorkerOutcome,
+        completion: CompletedJob,
+    },
+}
+
+#[derive(Debug)]
+pub struct CompletedJob {
+    id: Option<Uuid>,
+    #[cfg(feature = "test-hooks")]
+    events:
+        Option<tokio::sync::mpsc::UnboundedSender<crate::ops::transfer_helper::client::Lifecycle>>,
+}
+impl Drop for CompletedJob {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            crate::WRITE_LOCK.release_job(id);
+        }
+        #[cfg(feature = "test-hooks")]
+        if let Some(events) = &self.events {
+            let _ = events.send(crate::ops::transfer_helper::client::Lifecycle::OwnershipReleased);
+        }
+    }
+}
+impl JobMsg {
+    fn finished(
+        id: Uuid,
+        outcome: WorkerOutcome,
+        release_on_drop: bool,
+        #[cfg(feature = "test-hooks")] events: Option<
+            tokio::sync::mpsc::UnboundedSender<crate::ops::transfer_helper::client::Lifecycle>,
+        >,
+    ) -> Self {
+        Self::Finished {
+            id,
+            outcome,
+            completion: CompletedJob {
+                id: release_on_drop.then_some(id),
+                #[cfg(feature = "test-hooks")]
+                events,
+            },
+        }
+    }
+}
+
+pub struct JobHandle {
+    pub id: Uuid,
+    pub kind: JobKind,
+    pub sources: Vec<PathBuf>,
+    pub destination: Option<PathBuf>,
+    pub progress: Arc<Progress>,
+    pub consume_cut_clipboard: bool,
+    pub reversal: Option<Direction>,
+    pub cancel: Option<crate::ops::transfer_helper::client::CancelTx>,
+}
+
+impl JobHandle {
+    pub fn primary_name(&self) -> String {
+        self.sources
+            .first()
+            .and_then(|p| p.file_name())
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+    }
+}
+
+pub struct JobManager {
+    jobs: HashMap<Uuid, JobHandle>,
+    tx: async_channel::Sender<JobMsg>,
+    rx: Option<async_channel::Receiver<JobMsg>>,
+    #[cfg(feature = "test-hooks")]
+    test_child: Option<TestChild>,
+}
+
+/// The executable, extra environment and observer of the next transfer child.
+#[cfg(feature = "test-hooks")]
+type TestChild = (
+    PathBuf,
+    Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    crate::ops::transfer_helper::client::ChildObservation,
+);
+
+impl Default for JobManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JobManager {
+    pub fn new() -> Self {
+        let (tx, rx) = async_channel::unbounded();
+        Self {
+            jobs: HashMap::new(),
+            tx,
+            rx: Some(rx),
+            #[cfg(feature = "test-hooks")]
+            test_child: None,
+        }
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn set_test_child(
+        &mut self,
+        exe: PathBuf,
+        env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+        observer: crate::ops::transfer_helper::client::ChildObservation,
+    ) {
+        self.test_child = Some((exe, env, observer));
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn close_test_cancel(&mut self, id: Uuid) {
+        if let Some(handle) = self.jobs.get_mut(&id) {
+            handle.cancel.take();
+        }
+    }
+
+    pub fn take_receiver(&mut self) -> Option<async_channel::Receiver<JobMsg>> {
+        self.rx.take()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+    pub fn len(&self) -> usize {
+        self.jobs.len()
+    }
+    pub fn get(&self, id: Uuid) -> Option<&JobHandle> {
+        self.jobs.get(&id)
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &JobHandle> {
+        self.jobs.values()
+    }
+
+    pub fn cancel(&self, id: Uuid) -> bool {
+        match self.jobs.get(&id) {
+            Some(h) => {
+                h.progress.request_cancel();
+                if let Some(cancel) = &h.cancel {
+                    let _ = cancel.send(());
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn reversal_active(&self) -> bool {
+        self.jobs.values().any(|h| h.reversal.is_some())
+    }
+
+    pub fn cancel_all(&self) {
+        for h in self.jobs.values() {
+            h.progress.request_cancel();
+            if let Some(cancel) = &h.cancel {
+                let _ = cancel.send(());
+            }
+        }
+    }
+
+    pub fn remove(&mut self, id: Uuid) -> Option<JobHandle> {
+        self.jobs.remove(&id)
+    }
+
+    #[cfg(test)]
+    pub fn track_synthetic(&mut self, id: Uuid, kind: JobKind) {
+        self.jobs.insert(
+            id,
+            JobHandle {
+                id,
+                kind,
+                sources: Vec::new(),
+                destination: None,
+                progress: std::sync::Arc::new(Progress::new()),
+                consume_cut_clipboard: false,
+                reversal: None,
+                cancel: None,
+            },
+        );
+    }
+
+    pub fn summary(&self) -> String {
+        if self.jobs.is_empty() {
+            return "no active jobs".into();
+        }
+        let mut lines: Vec<String> = self
+            .jobs
+            .values()
+            .map(|h| {
+                let verb = match h.kind {
+                    JobKind::Copy => "copy",
+                    JobKind::Move => "move",
+                    JobKind::Trash => "trash",
+                    JobKind::Delete => "delete",
+                    JobKind::Mutate => "mutate",
+                };
+                format!(
+                    "{} {} [{}] {} items, {} bytes{}{}",
+                    h.id,
+                    verb,
+                    h.primary_name(),
+                    h.progress.items(),
+                    h.progress.bytes(),
+                    if h.progress.is_cancelled() {
+                        " (cancelling)"
+                    } else {
+                        ""
+                    },
+                    h.progress
+                        .stop_diagnostic()
+                        .map_or_else(String::new, |s| format!(" — {s}"))
+                )
+            })
+            .collect();
+        lines.sort();
+        lines.join("\n")
+    }
+
+    pub fn spawn(&mut self, plan: JobPlan) -> Uuid {
+        self.spawn_with_id(Uuid::new_v4(), plan)
+    }
+
+    // Callers hand the plan over; the mutation worker keeps an owned copy of it.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn spawn_with_id(&mut self, id: Uuid, plan: JobPlan) -> Uuid {
+        let progress = Arc::new(Progress::new());
+        let stopping = crate::core::stop::stopping();
+        if stopping {
+            tracing::info!(job_id = %id, kind = ?plan.kind, "job: submitted while stopping; not started");
+            progress.request_cancel();
+        }
+        let is_transfer = plan.mutation.is_none()
+            && plan.bytes.is_none()
+            && plan.unique_bytes.is_none()
+            && matches!(plan.kind, JobKind::Copy | JobKind::Move | JobKind::Delete);
+
+        let cohort = crate::ops::reversal_helper::client::current_cohort();
+        let cancel = if let Some(operands) = plan.trash.clone() {
+            let (cancel_tx, cancel_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+            self.spawn_trash_job(id, operands, progress.clone(), cancel_rx, cohort);
+            Some(cancel_tx)
+        } else if is_transfer {
+            let (cancel_tx, cancel_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+            self.spawn_transfer_child(id, &plan, progress.clone(), cancel_rx, cohort);
+            Some(cancel_tx)
+        } else {
+            let (cancel_tx, cancel_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+            self.spawn_blocking_worker(id, plan.clone(), progress.clone(), cancel_rx, cohort);
+            Some(cancel_tx)
+        };
+
+        self.jobs.insert(
+            id,
+            JobHandle {
+                id,
+                kind: plan.kind,
+                sources: plan.sources.clone(),
+                destination: plan.destination.clone(),
+                progress: progress.clone(),
+                consume_cut_clipboard: plan.consume_cut_clipboard,
+                reversal: None,
+                cancel,
+            },
+        );
+        if plan.trash.is_none() && !stopping {
+            let scan_progress = progress.clone();
+            let sources = plan.sources.clone();
+            crate::TOKIO.spawn_blocking(move || {
+                transfer::scan(&sources, &scan_progress);
+            });
+        }
+        id
+    }
+
+    fn spawn_transfer_child(
+        &mut self,
+        id: Uuid,
+        plan: &JobPlan,
+        progress: Arc<Progress>,
+        mut cancel_rx: crate::ops::transfer_helper::client::CancelRx,
+        cohort: u64,
+    ) {
+        use crate::ops::transfer_helper::client::{self, TransferRequest, TransferResult};
+        let tx = self.tx.clone();
+        let request = TransferRequest {
+            id,
+            kind: plan.kind,
+            sources: plan.sources.clone(),
+            dest: plan.destination.clone().unwrap_or_default(),
+            conflict: plan.conflict,
+            cohort: Some(cohort),
+        };
+        #[cfg(feature = "test-hooks")]
+        let test_child = self.test_child.take();
+        #[cfg(feature = "test-hooks")]
+        let completion_events = test_child
+            .as_ref()
+            .and_then(|(_, _, observer)| observer.control.events.clone());
+        let live = LiveWorker::enter(cohort);
+        crate::TOKIO.spawn(async move {
+            let _permit = match slot_or_stop(&progress, &mut cancel_rx, cohort).await {
+                Ok(permit) => permit,
+                Err(by) => {
+                    tracing::info!(job_id = %id, ?by, "job: queued transfer dequeued before it started");
+                    drop(live);
+                    let _ = tx.send(JobMsg::finished(id, WorkerOutcome::Cancelled, true, #[cfg(feature = "test-hooks")] completion_events)).await;
+                    return;
+                }
+            };
+            #[cfg(feature = "test-hooks")]
+            let (result, ack) = if let Some((exe, env, observer)) = test_child {
+                client::run_with_exe_observed(exe, env, request, progress, cancel_rx, observer).await
+            } else { client::run(request, progress, cancel_rx).await };
+            #[cfg(not(feature = "test-hooks"))]
+            let (result, ack) = client::run(request, progress, cancel_rx).await;
+            drop(live);
+            let outcome = match result {
+                TransferResult::Ok { committed, leaves, staging } => {
+                    WorkerOutcome::Ok { committed, leaves, staging, ack: Some(ack) }
+                }
+                TransferResult::Cancelled => WorkerOutcome::Cancelled,
+                TransferResult::Failed { message } => WorkerOutcome::failed(message),
+            };
+            #[cfg(feature = "test-hooks")]
+            if matches!(outcome, WorkerOutcome::Ok { .. }) {
+                if let Err(e) = crate::ops::wayland_test::transfer_done().await {
+                    tracing::warn!(job_id = %id, "ack test gate: {e}");
+                }
+            }
+            let _ = tx.send(JobMsg::finished(id, outcome, true, #[cfg(feature = "test-hooks")] completion_events)).await;
+        });
+    }
+
+    fn spawn_trash_job(
+        &self,
+        id: Uuid,
+        operands: Vec<crate::ops::trash_batch::wire::Operand>,
+        progress: Arc<Progress>,
+        mut cancel_rx: crate::ops::trash_batch::client::CancelRx,
+        cohort: u64,
+    ) {
+        let tx = self.tx.clone();
+        let live = LiveWorker::enter(cohort);
+        crate::TOKIO.spawn(async move {
+            let permit = slot_or_stop(&progress, &mut cancel_rx, cohort).await;
+            if let Err(by) = &permit {
+                progress.request_cancel();
+                tracing::info!(job_id = %id, ?by, "job: queued trash dequeued before it started");
+            }
+            let report = match permit {
+                Ok(permit) => {
+                    let report = crate::ops::trash_batch::client::run(
+                        id, operands, progress, cancel_rx, cohort,
+                    )
+                    .await;
+                    drop(permit);
+                    report
+                }
+                Err(_) => crate::ops::trash_batch::report::TrashReport::not_started(&operands),
+            };
+            drop(live);
+            let outcome = WorkerOutcome::Trashed { report };
+            let _ = tx
+                .send(JobMsg::finished(
+                    id,
+                    outcome,
+                    true,
+                    #[cfg(feature = "test-hooks")]
+                    None,
+                ))
+                .await;
+        });
+    }
+
+    fn spawn_blocking_worker(
+        &self,
+        id: Uuid,
+        plan: JobPlan,
+        progress: Arc<Progress>,
+        mut cancel_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
+        cohort: u64,
+    ) {
+        let tx = self.tx.clone();
+        let live = plan.mutation.is_some().then(|| LiveWorker::enter(cohort));
+        crate::TOKIO.spawn(async move {
+            let _permit = match slot_or_stop(&progress, &mut cancel_rx, cohort).await {
+                Ok(permit) => permit,
+                Err(by) => {
+                    tracing::info!(job_id = %id, ?by, "job: queued mutation dequeued before it started");
+                    drop(live);
+                    let _ = tx.send(JobMsg::finished(id, WorkerOutcome::Cancelled, false, #[cfg(feature = "test-hooks")] None)).await;
+                    return;
+                }
+            };
+            let outcome = crate::TOKIO
+                .spawn_blocking(move || run_worker(id, &plan, &progress))
+                .await
+                .unwrap_or_else(|_| WorkerOutcome::failed("job worker panicked"));
+            drop(live);
+            let _ = tx.send(JobMsg::finished(id, outcome, false, #[cfg(feature = "test-hooks")] None)).await;
+        });
+    }
+
+    pub fn spawn_reversal(
+        &mut self,
+        id: Uuid,
+        direction: Direction,
+        label_kind: JobKind,
+        edit: crate::ops::edit::FileEdit,
+        retry: Option<Uuid>,
+    ) -> Uuid {
+        use crate::ops::history::Breakage;
+        use crate::ops::reversal::TakeOver;
+        use crate::ops::reversal_helper::client::{self, ReversalRequest, ReversalResult};
+        let progress = Arc::new(Progress::new());
+        if crate::core::stop::stopping() {
+            tracing::info!(job_id = %id, ?direction, "job: undo/redo submitted while stopping; not started");
+            progress.request_cancel();
+        }
+        let sources = edit.lock_paths();
+        let (cancel_tx, mut cancel_rx) = tokio::sync::mpsc::unbounded_channel();
+        self.jobs.insert(
+            id,
+            JobHandle {
+                id,
+                kind: label_kind,
+                sources,
+                destination: None,
+                progress: progress.clone(),
+                consume_cut_clipboard: false,
+                reversal: Some(direction),
+                cancel: Some(cancel_tx),
+            },
+        );
+        let tx = self.tx.clone();
+        let journal_id = retry.unwrap_or(id);
+        let cohort = client::current_cohort();
+        let live = LiveWorker::enter(cohort);
+        crate::TOKIO.spawn(async move {
+            let mut quit = client::shutdown().subscribe();
+            let permit = tokio::select! {
+                biased;
+                () = client::until_doomed(&mut quit, cohort) => Err(NotStartedBy::Shutdown),
+                permit = slot_unless_cancelled(&progress, &mut cancel_rx) => permit.ok_or(NotStartedBy::Cancel),
+            };
+            let mut not_started_by = NotStartedBy::Shutdown;
+            let (result, child) = match permit {
+                Ok(_permit) => {
+                    let request = ReversalRequest { id, direction, edit, retry, cohort };
+                    client::run(request, progress, cancel_rx).await
+                }
+                Err(by) => {
+                    tracing::info!(job_id = %id, ?by, "job: queued undo/redo dequeued before it started");
+                    not_started_by = by;
+                    (ReversalResult::NotStarted { edit }, client::ReversalChild::none())
+                }
+            };
+            drop(live);
+            let outcome = match result {
+                ReversalResult::Done { breakage, message, edit, retry } => WorkerOutcome::Reverted {
+                    breakage, message, edit, retry, ack: Some(child),
+                },
+                ReversalResult::Cancelled { edit } => WorkerOutcome::ReversalCancelled {
+                    edit, ack: Some(child),
+                },
+                ReversalResult::Failed { message, edit, retry } => WorkerOutcome::Reverted {
+                    breakage: Breakage::Transient, message: Some(message), edit, retry, ack: None,
+                },
+                ReversalResult::Died { message, abandoned } => {
+                    let taken = crate::TOKIO
+                        .spawn_blocking(move || crate::ops::reversal::take_over(journal_id))
+                        .await
+                        .unwrap_or(TakeOver::Contended);
+                    match taken {
+                        TakeOver::Resolved(o) if o.disposition == "cancelled" => match o.edit {
+                            Some(edit) => WorkerOutcome::ReversalCancelled { edit, ack: None },
+                            None => WorkerOutcome::Reverted {
+                                breakage: Breakage::Transient, message: Some(message),
+                                edit: None, retry: None, ack: None,
+                            },
+                        },
+                        TakeOver::Resolved(o) => WorkerOutcome::Reverted {
+                            breakage: o.breakage, message: Some(message),
+                            edit: o.edit, retry: o.retry, ack: None,
+                        },
+                        TakeOver::Retained => WorkerOutcome::Reverted {
+                            breakage: Breakage::Transient, message: Some(message),
+                            edit: None, retry: Some(journal_id), ack: None,
+                        },
+                        TakeOver::Absent => WorkerOutcome::Reverted {
+                            breakage: Breakage::Permanent,
+                            message: Some(format!("{message}; result unknown (recovery data gone) — history sealed")),
+                            edit: None, retry: None, ack: None,
+                        },
+                        TakeOver::Contended if abandoned => WorkerOutcome::Reverted {
+                            breakage: Breakage::Permanent,
+                            message: Some(format!("{message}; the stuck worker still holds its journal — recovered at the next start")),
+                            edit: None, retry: None, ack: None,
+                        },
+                        TakeOver::Contended => WorkerOutcome::Reverted {
+                            breakage: Breakage::Permanent,
+                            message: Some(format!("{message}; outcome unknown — another process is recovering it")),
+                            edit: None, retry: None, ack: None,
+                        },
+                    }
+                }
+                ReversalResult::Protocol { message } => WorkerOutcome::Reverted {
+                    breakage: Breakage::Permanent, message: Some(message),
+                    edit: None, retry: None, ack: None,
+                },
+                ReversalResult::NotStarted { edit } => match retry {
+                    None => WorkerOutcome::ReversalCancelled { edit, ack: None },
+                    Some(journal) => WorkerOutcome::Reverted {
+                        breakage: Breakage::Transient,
+                        message: Some(match not_started_by {
+                            NotStartedBy::Shutdown => "undo/redo not started: Drake was closing".into(),
+                            NotStartedBy::Cancel => "undo/redo cancelled before it started".into(),
+                        }),
+                        edit: None, retry: Some(journal), ack: None,
+                    },
+                },
+            };
+            let _ = tx.send(JobMsg::finished(id, outcome, true, #[cfg(feature = "test-hooks")] None)).await;
+        });
+        id
+    }
+}
+
+fn run_worker(id: Uuid, plan: &JobPlan, progress: &Progress) -> WorkerOutcome {
+    if let Some((dir, stem, data)) = &plan.unique_bytes {
+        if progress.is_cancelled() {
+            return WorkerOutcome::Cancelled;
+        }
+        return match transfer::write_bytes_unique(dir, stem, data, &id.to_string()) {
+            Ok(path) => WorkerOutcome::WrittenBytes {
+                path,
+                data: data.clone(),
+            },
+            Err(e) => WorkerOutcome::failed(e.to_string()),
+        };
+    }
+    if let Some((path, data)) = &plan.bytes {
+        if progress.is_cancelled() {
+            return WorkerOutcome::Cancelled;
+        }
+        return match transfer::write_bytes_via_part(path, data, &id.to_string()) {
+            Ok(()) => WorkerOutcome::WrittenBytes {
+                path: path.clone(),
+                data: data.clone(),
+            },
+            Err(e) => WorkerOutcome::failed(e.to_string()),
+        };
+    }
+    if let Some(req) = plan.mutation.clone() {
+        if progress.is_cancelled() {
+            return WorkerOutcome::Cancelled;
+        }
+        #[cfg(feature = "test-hooks")]
+        if let Err(e) = crate::ops::wayland_test::mutation() {
+            return WorkerOutcome::failed(e);
+        }
+        return run_mutation(id, req);
+    }
+    WorkerOutcome::failed("transfer job reached the blocking worker (routing bug)")
+}
+
+fn run_mutation(id: Uuid, req: crate::ops::mutate_helper::MutationReq) -> WorkerOutcome {
+    use crate::ops::mutate_helper::MutationDone;
+    match crate::TOKIO.block_on(crate::ops::mutate_helper::mutate_one(id, req)) {
+        MutationDone::Ok {
+            commit,
+            error,
+            no_trash,
+        } => WorkerOutcome::Mutated {
+            commit,
+            error,
+            no_trash,
+        },
+        MutationDone::Err { message, no_trash } => WorkerOutcome::Failed { message, no_trash },
+    }
+}

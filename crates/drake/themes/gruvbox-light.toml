@@ -1,0 +1,14 @@
+# Drake built-in theme: gruvbox-light
+# https://github.com/morhetz/gruvbox — canonical palette.
+# On a light theme the raised surface goes slightly darker than bg (bg1/bg2).
+
+bg           = "#fbf1c7"   # bg0
+bg-raised    = "#ebdbb2"   # bg1 — raised surface
+bg-selected  = "#d5c4a1"   # bg2
+fg           = "#3c3836"   # fg
+fg-dim       = "#7c6f64"   # fg4
+fg-on-accent = "#fbf1c7"
+accent       = "#076678"   # faded blue
+danger       = "#9d0006"   # faded red
+warn         = "#b57614"   # faded yellow
+border       = "#d5c4a1"   # bg2

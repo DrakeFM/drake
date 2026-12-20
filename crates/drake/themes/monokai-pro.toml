@@ -1,0 +1,14 @@
+# Drake built-in theme: monokai-pro
+# https://monokai.pro — Monokai Pro (Filter Ristretto's sibling, classic Pro).
+# Raised/selected use the palette's darker background and selection tones.
+
+bg           = "#2d2a2e"   # background
+bg-raised    = "#221f22"
+bg-selected  = "#403e41"
+fg           = "#fcfcfa"   # foreground
+fg-dim       = "#727072"   # comment
+fg-on-accent = "#2d2a2e"
+accent       = "#a8a9eb"   # violet
+danger       = "#ff6188"   # red
+warn         = "#ffd866"   # yellow
+border       = "#403e41"

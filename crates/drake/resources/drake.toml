@@ -1,0 +1,453 @@
+# drake.toml — Drake's settings. Every option is listed here with its default,
+# commented out: remove the `# ` in front of a key to change it. Drake reloads
+# this file the moment you save it; problems show in the status bar.
+#
+# Drake reads it from drake.toml in your configuration directory
+# (~/.config/drake/ by default). Drake itself never writes this file.
+
+# Optional configuration fragments, processed in this order before this file.
+# Put include at the top level, before any [section]. Nested paths are always
+# relative to this directory; absolute paths also work. Each file may include
+# more files. Tables merge by key; lists (including []) replace earlier lists.
+# All included files reload live, including files created after startup.
+# include = []
+# Example: include = ["bindings/personal.toml", "themes/overrides.toml"]
+
+[theme]
+# A file name from ~/.config/drake/themes/ without .toml (dark, light, nord, …).
+# preset = "dark"
+# Any of the ten colour roles overrides the preset:
+# bg, bg-raised, bg-selected, fg, fg-dim, fg-on-accent, accent, danger, warn, border
+# accent = "#89b4fa"
+
+[view]
+# Folders above files in every view and sort column.
+# folders_first = true
+# A folder link back to one of its own ancestors (dir/link → dir) opens that
+# real folder instead of growing the path dir/link/link/… without end.
+# collapse_link_loops = true
+# How tightly the file list's rows sit — the padding above and below each row:
+# "compact", "normal" or "wide". Applies at once when saved.
+# density = "normal"
+
+[columns]
+# The detail view's columns, in order; a column not listed is hidden.
+# Keys: name, size, mtime, type, info, git, acl
+# Optional acl: owner:group rwxr-xr-x 755; + means an extended/default ACL,
+# ? means ACL presence could not be read. Omitted by default.
+# order = ["name", "size", "mtime", "type", "info", "git"]
+# The Type column shows the raw content type (image/png) instead of its name
+# (PNG image). Applies to folders opened after the change.
+# raw_types = false
+
+[preview]
+# Line numbers in the text preview (the toolbar toggles them per session).
+# line_numbers = false
+# Most lines a text preview shows.
+# max_text_lines = 2000
+# Most of a text file a preview reads, in KiB.
+# max_text_kib = 2048
+
+[typing]
+# Typing a name in the file list jumps to it. Pause after which the next key
+# starts a new search, in ms.
+# type_ahead_ms = 800
+# The same after a key that matched nothing, in ms.
+# type_ahead_miss_ms = 300
+
+[status]
+# How long a status-bar message stays, in seconds (longer while the pointer is on it).
+# message_secs = 6
+# Labels of the item count: "45 items (6 visible, 39 hidden)". A single glyph
+# drops the comma — with a Nerd Font: visible_symbol = "󰈈", hidden_symbol = "󰈉"
+# gives "45 items (6 󰈈 39 󰈉)".
+# visible_symbol = "visible"
+# hidden_symbol = "hidden"
+
+[jobs_bar]
+# How long a copy/move/delete runs before it gets a row, in ms.
+# job_grace_ms = 250
+# How long a background read runs before it gets a row, in ms.
+# effect_grace_ms = 600
+# Background reads that never get a row: navigating, listing, details,
+# thumbnails, preview, walking.
+# hide = []
+
+[jobs]
+# Once no window is left (closing the last one, or Drake asked to end), how
+# long cancelled jobs may finish undoing their work before their workers are
+# killed and the rest is left to recovery at the next start, in seconds.
+# 0 kills them at once. At most 3600. A session's stop timeout (systemd: 90 s)
+# may end Drake earlier.
+# shutdown_grace_secs = 30
+
+[timeouts]
+# How long Drake waits on the filesystem and helper tools before giving up on
+# an item, in ms. Raise them for slow network mounts.
+# File sizes/dates, and folder listings in the path bar.
+# stat_ms = 2000
+# Opening or navigating into a folder.
+# probe_ms = 4000
+# Rename, new folder, new file, links.
+# mutate_ms = 4000
+# Info column reads (image size, line count, item count).
+# content_io_ms = 2000
+# Info column tools (pdfinfo, ffprobe).
+# tool_ms = 5000
+# Decoding one image thumbnail.
+# thumbnail_ms = 5000
+# One video thumbnail.
+# video_thumbnail_ms = 10000
+# Rendering one preview.
+# preview_ms = 10000
+
+[flat]
+# How many files and folders the flat view lists at most. A bigger tree stops
+# there, and the status bar says so.
+# max_entries = 50000
+
+[sidebar]
+# The sidebar hides while the file list is narrower than this, in px — from a
+# narrow window or a wide preview alike (0 = never).
+# min_file_view_px = 250
+
+[selection]
+# A Shift+Arrow range adds to the files already marked; false: it replaces them.
+# additive_bulk = true
+
+[drake]
+# The mode a new window starts in: "shallow" works like
+# other file managers; "normal" is Deep Drake (cursor and marks apart, DAW
+# ranges, Ctrl+Arrow between regions). Changing it here affects new windows;
+# an open window changes mode only through the mode.* actions.
+# mode = "shallow"
+
+[search]
+# The search line (/ in normal mode) closes when focus leaves it.
+# end_on_focus_leave = true
+# Letter case in the search line and the recursive search: "smart" (as Vim's
+# smartcase: all lowercase ignores case, one uppercase letter makes the whole
+# term case-sensitive), "insensitive" or "sensitive".
+# case = "smart"
+
+[recursive]
+# How the recursive search (// in normal mode) compares one path segment of a term:
+# "substring" (contiguous), "fuzzy" (in order, gaps allowed) or "mixed" (fuzzy
+# for an alternative without /, substring for one with /). Letter case follows
+# [search] case.
+# match = "mixed"
+# Most entries one recursive search walks and keeps; a bigger tree stops there with
+# a note.
+# max_entries = 200000
+
+[zoxide]
+# zoxide (https://github.com/ajeetdsouza/zoxide), when installed: a recursive search
+# shows the folders zoxide knows below the current folder first.
+# query = true
+# Tell zoxide every folder Drake successfully entered (`zoxide add`), so it
+# learns from Drake as from the shell. Off by default: this is the one place
+# Drake writes outside its own files, through zoxide's own command.
+# add = false
+
+[thumbnails]
+# Starting cell size of the thumbnail view, in px (Ctrl+wheel zooms).
+# cell_px = 64
+# Decoded thumbnails kept in memory (about 1 MB each).
+# cache_entries = 128
+
+[shelf]
+# What happens to shelf entries after Copy here / Move here: "clear" or "keep".
+# `after` covers both; `after_copy` / `after_move` win over it.
+# after = "clear"
+# after_copy = "clear"
+# after_move = "clear"
+# What undo does with entries a shelf transfer took off: "add" (back on the
+# shelf, with a status note to drop them), "ask" (when the shelf holds other
+# entries), or "leave".
+# undo_restore = "add"
+
+[git.symbols]
+# The marker per file in the git column (repositories only).
+# staged = "*"
+# modified = "!"
+# deleted = "x"
+# untracked = "?"
+# renamed = ">"
+# conflict = "≠"
+# clean = ""
+
+[bindings]
+# Every key Drake reacts to, by action. A key or a
+# list of keys; [] unbinds. Modifiers Ctrl, Shift, Alt, Super, then a GDK key
+# name: Z, F5, Delete, BackSpace, Left, space, Menu, Tab, … Quote action names:
+# an unquoted dot would nest tables. A section [bindings.preview] applies only
+# while that scope has focus; what a scope does not set it inherits from the
+# enclosing one, and an action from its family ("cancel" for "cancel.selection").
+# Your settings are looked up first; these defaults only where you set nothing.
+# Timing can be given as a table: { keys = "F4", trigger = "press", repeat = false }
+# with an optional `while-held` (an action name, or false). The defaults:
+# "history.undo" = ["Ctrl+Z"]
+# "history.redo" = ["Ctrl+Shift+Z", "Ctrl+Y"]
+# "path-bar.edit" = ["Ctrl+L"]
+# "view.hidden" = ["Ctrl+H"]
+# "view.flat" = ["Ctrl+B"]
+# "nav.back" = ["BackSpace", "Alt+Left"]
+# "nav.forward" = ["Alt+Right"]
+# "nav.up" = ["Alt+Up"]
+# "file.rename" = ["F2"]
+# "view.refresh" = ["F5"]
+# "file.trash" = ["Delete"]
+# "file.delete" = ["Ctrl+Delete"]
+# "copy" = ["Ctrl+C"]
+# "cut" = ["Ctrl+X"]
+# "paste" = ["Ctrl+V"]
+# "view.mode" = ["F4"]
+# "preview.toggle" = ["F3"]
+# "preview.theater" = ["Shift+F3"]
+# "find" = ["Ctrl+F"]
+# "menu.context" = ["Menu", "Shift+F10"]
+# "region.next" = ["F6", "Ctrl+Tab"]
+# "region.previous" = ["Shift+F6", "Ctrl+Shift+Tab"]
+# "media.play-pause" = ["space"]
+# Mode transitions: one action per edge, each with its
+# own binding, none by default.
+# "mode.shallow-normal" = []
+# "mode.normal-shallow" = []
+# The search mode's edges are bound in [bindings.normal] (/) and
+# [bindings.search] (Return, Escape).
+# "mode.normal-search" = []
+# "mode.search-confirm" = []
+# Opening a file match from the search line is an action of its own, unbound
+# by default: Enter lands on a file.
+# "mode.search-open.file" = []
+# "mode.search-cancel" = []
+# The recursive mode's edges are bound in [bindings.search] (/ on the empty line)
+# and [bindings.recursive].
+# "mode.search-recursive" = []
+# "mode.recursive-search" = []
+# "mode.recursive-flat" = []
+# "mode.recursive-confirm" = []
+# Opening a file hit ends the line like a confirm; unbound by default.
+# "mode.recursive-open.file" = []
+# "mode.recursive-cancel" = []
+# Opening a file match or hit and staying in the line: unbound by default.
+# "search.open.file" = []
+# "recursive.open.file" = []
+
+# Preview resizing, cancel and confirm. `copy.selection` and the cancel chain
+# inherit from their families (`copy`, `cancel`).
+# "preview.width.wider" = "Left"      # while preview.toggle is held
+# "preview.width.narrower" = "Right"
+# "cancel" = "Escape"
+# "confirm" = ["Return", "KP_Enter"]
+# "confirm.control" = "space"
+# GTK's list keys, named so they can be unbound: Space toggles with any of
+# Ctrl/Shift held or none; Ctrl+/ and Ctrl+\ are GTK's (un)select-all twins.
+# "select.toggle" = ["space", "Ctrl+space", "Shift+space", "Ctrl+Shift+space", "KP_Space", "Ctrl+KP_Space", "Shift+KP_Space", "Ctrl+Shift+KP_Space"]
+# "select.all" = ["Ctrl+A", "Ctrl+slash"]
+# "select.none" = ["Ctrl+Shift+A", "Ctrl+backslash"]
+# Arrows step in lists, menus and pickers. In the file view `move.*` moves the
+# cursor and the selection follows; each mode decides which file-view keys run
+# it (below): `cursor.*` moves the cursor only, `select.extend.*` is an anchor
+# range, `select.grow/shrink.*` a bulk range.
+# "move.up" = "Up"
+# "move.down" = "Down"
+# "move.left" = "Left"
+# "move.right" = "Right"
+# "move.first" = "Home"
+# "move.last" = "End"
+# "move.page-up" = "Page_Up"
+# "move.page-down" = "Page_Down"
+# "cursor.first" = "Ctrl+Home"
+# "cursor.last" = "Ctrl+End"
+# "cursor.page-up" = "Ctrl+Page_Up"
+# "cursor.page-down" = "Ctrl+Page_Down"
+# Characters, not chords; without this it would inherit `find` (Ctrl+F).
+# "find.type-ahead" = []
+
+[bindings.shallow]
+# One mode's own keys, looked up before the shared ones
+# above; sections inside work as above ([bindings.shallow.file-view]). Shallow,
+# like other file managers: arrows move and select, Ctrl+Arrow moves the cursor
+# alone, Shift+Arrow ranges from the anchor.
+# "cursor.up" = "Ctrl+Up"
+# "cursor.down" = "Ctrl+Down"
+# "cursor.left" = "Ctrl+Left"
+# "cursor.right" = "Ctrl+Right"
+# "select.extend.up" = "Shift+Up"
+# "select.extend.down" = "Shift+Down"
+# "select.extend.left" = "Shift+Left"
+# "select.extend.right" = "Shift+Right"
+# "select.extend.first" = "Shift+Home"
+# "select.extend.last" = "Shift+End"
+# "select.extend.page-up" = "Shift+Page_Up"
+# "select.extend.page-down" = "Shift+Page_Down"
+
+[bindings.normal]
+# Deep Drake: in the file view every move takes the cursor alone (the marks
+# stay; Space marks), Shift edits a bulk range at its edges, Ctrl+Shift shrinks
+# it, Ctrl+Arrow moves between regions, Ctrl+J/K alias Down/Up. Letters are
+# no type-ahead here: h/j/k/l are the arrows, Shift+H/J/K/L grow the bulk,
+# Ctrl+Shift+H/J/K/L shrink it, / searches (n / Shift+N: next / previous match).
+# "cursor.up" = ["Up", "k"]
+# "cursor.down" = ["Down", "j"]
+# "cursor.left" = ["Left", "h"]
+# "cursor.right" = ["Right", "l"]
+# "cursor.first" = ["Home", "Ctrl+Home"]
+# "cursor.last" = ["End", "Ctrl+End"]
+# "cursor.page-up" = ["Page_Up", "Ctrl+Page_Up"]
+# "cursor.page-down" = ["Page_Down", "Ctrl+Page_Down"]
+# "select.grow.up" = ["Shift+Up", "Shift+k"]
+# "select.grow.down" = ["Shift+Down", "Shift+j"]
+# "select.grow.left" = ["Shift+Left", "Shift+h"]
+# "select.grow.right" = ["Shift+Right", "Shift+l"]
+# "select.grow.first" = "Shift+Home"
+# "select.grow.last" = "Shift+End"
+# "select.grow.page-up" = "Shift+Page_Up"
+# "select.grow.page-down" = "Shift+Page_Down"
+# "select.shrink.up" = ["Ctrl+Shift+Up", "Ctrl+Shift+k"]
+# "select.shrink.down" = ["Ctrl+Shift+Down", "Ctrl+Shift+j"]
+# "select.shrink.left" = ["Ctrl+Shift+Left", "Ctrl+Shift+h"]
+# "select.shrink.right" = ["Ctrl+Shift+Right", "Ctrl+Shift+l"]
+# "select.shrink.first" = "Ctrl+Shift+Home"
+# "select.shrink.last" = "Ctrl+Shift+End"
+# "select.shrink.page-up" = "Ctrl+Shift+Page_Up"
+# "select.shrink.page-down" = "Ctrl+Shift+Page_Down"
+# "region.up" = ["Ctrl+Up"]
+# "region.down" = ["Ctrl+Down"]
+# "region.left" = ["Ctrl+Left"]
+# "region.right" = ["Ctrl+Right"]
+# "arrow.down" = ["Ctrl+J"]
+# "arrow.up" = ["Ctrl+K"]
+# Left/Right are h/l here; Ctrl+Shift+J/K shrink the bulk instead.
+# "arrow.left" = []
+# "arrow.right" = []
+
+[bindings.normal.file-view]
+# The file view's arrows are `cursor.*` here; the shared `move.*` keeps the
+# arrows in the sidebar, menus and pickers.
+# "move" = []
+# The search line: `/` is Shift+7 on a German
+# keyboard, which arrives as slash with Shift held.
+# "mode.normal-search" = ["slash", "Shift+slash"]
+# "search.next" = "n"
+# "search.previous" = "Shift+n"
+# Forward pairs with BackSpace (back) — in the list only: in the path bar
+# Ctrl+BackSpace deletes a segment.
+# "nav.forward" = ["Alt+Right", "Ctrl+BackSpace"]
+
+[bindings.search]
+# The search mode, below normal: its keys before normal's and the shared ones.
+
+[bindings.search.search-line]
+# The search line's own keys; everything else there is text editing.
+# Enter: into a folder match, the line staying open and empty; on a file it
+# confirms (the cursor goes there, back to normal). Shift+Enter always
+# confirms: the cursor onto a folder without entering it. The binding on the
+# family `mode.search-confirm` covers its three members: `.folder`, `.file`
+# and the family action itself, which confirms with no match. Opening a file
+# match (`mode.search-open.file`) is unbound; to open files with Enter, bind
+# it to Return and `mode.search-confirm.file` to Shift+Return.
+# "search.enter" = ["Return", "KP_Enter"]
+# BackSpace on the empty line: back to the folder the line last entered, the
+# line staying open; with no step left nothing (Escape closes); with text it
+# deletes as usual.
+# "search.back" = "BackSpace"
+# "mode.search-confirm" = ["Return", "KP_Enter", "Shift+Return", "Shift+KP_Enter"]
+# "mode.search-cancel" = "Escape"
+# Down / Tab: the next match, Up / Shift+Tab the previous one (Tab never
+# leaves the line, which would end the search).
+# "search.next" = ["Down", "Tab"]
+# "search.previous" = ["Up", "Shift+Tab"]
+# / on the empty line: the recursive search below this folder. With text, / is
+# text.
+# "mode.search-recursive" = ["slash", "Shift+slash"]
+
+[bindings.recursive]
+# The recursive mode (// in normal), below normal: its keys before normal's and the
+# shared ones.
+
+[bindings.recursive.search-line]
+# The recursive line's own keys; everything else there is text editing, also /,
+# which anchors a term at the root. Enter: into a folder hit as the new root;
+# on the empty line the flat view; on a file it confirms (the search hit view stays).
+# Shift+Enter always confirms. The binding on the family `mode.recursive-confirm`
+# covers `.folder` and `.file`. Opening a file hit (`mode.recursive-open.file`,
+# `recursive.open.file`) is unbound.
+# "recursive.enter" = ["Return", "KP_Enter"]
+# "mode.recursive-flat" = ["Return", "KP_Enter"]
+# "mode.recursive-confirm" = ["Return", "KP_Enter", "Shift+Return", "Shift+KP_Enter"]
+# BackSpace on the empty line: back to the previous root, at the first root
+# back to the plain search, then the search line's own steps; with text it
+# deletes as usual.
+# "recursive.back" = "BackSpace"
+# "mode.recursive-search" = "BackSpace"
+# "mode.recursive-cancel" = "Escape"
+# Down / Tab: the next hit, Up / Shift+Tab the previous one.
+# "search.next" = ["Down", "Tab"]
+# "search.previous" = ["Up", "Shift+Tab"]
+
+[bindings.file-view]
+# "focus.headers" = ["Tab", "Shift+Tab"]
+
+[bindings.file-view.headers]
+# "focus.next" = "Right"
+# "focus.previous" = "Left"
+# "focus.body" = ["Tab", "Shift+Tab"]
+# "confirm" = ["space", "Return", "KP_Enter"]    # sort the focused column
+
+[bindings.file-view.rename]
+# "confirm.step-up" = "Up"
+# "confirm.step-down" = "Down"
+
+[bindings.header]
+# "focus.next" = ["Tab", "Right", "Down"]
+# "focus.previous" = ["Shift+Tab", "Left", "Up"]
+# "confirm.control" = ["space", "Return", "KP_Enter"]
+
+[bindings.preview]
+# "focus.next" = ["Tab", "Right", "Down"]
+# "focus.previous" = ["Shift+Tab", "Left", "Up"]
+# "confirm.control" = ["space", "Return", "KP_Enter"]
+# The document's and the seek scale's own arrows, named so they follow the
+# bindings (an alias scrolls or seeks too); the toolbar gets arrows otherwise.
+# "scroll.up" = "Up"
+# "scroll.down" = "Down"
+# "scroll.left" = "Left"
+# "scroll.right" = "Right"
+# "media.seek.forward" = ["Right", "Up"]
+# "media.seek.backward" = ["Left", "Down"]
+
+[bindings.preview.find]
+# "find.next" = ["Return", "KP_Enter"]
+# "find.previous" = ["Shift+Return", "Shift+KP_Enter"]
+
+[bindings.sidebar]
+# "confirm" = ["Return", "KP_Enter", "space", "KP_Space"]
+# "select.toggle" = "Ctrl+space"
+# "focus.next-group" = "Tab"
+# "focus.previous-group" = "Shift+Tab"
+
+[bindings.path-bar]
+# "completion.accept" = "Tab"
+# "completion.accept-at-end" = "Right"
+# "completion.next" = ["Shift+Tab", "Down"]
+# "completion.previous" = "Up"
+# "delete.segment" = "Ctrl+BackSpace"
+
+[bindings.popup]
+# "focus.next" = "Tab"
+# "focus.previous" = "Shift+Tab"
+# "confirm.control" = ["space", "Return", "KP_Enter"]    # the focused button, before the default
+
+[bindings.menu]
+# "menu.drill" = "Right"
+# "menu.back" = "Left"
+# "menu.close" = "Menu"
+
+[bindings.popup.link.target]
+# "completion.accept" = "Tab"
+# "completion.accept-at-end" = "Right"
+# "completion.next" = ["Shift+Tab", "Down"]
+# "completion.previous" = "Up"
+# "delete.segment" = "Ctrl+BackSpace"
