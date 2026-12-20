@@ -1,0 +1,32 @@
+[package]
+name = "drake-fsio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "drake-fsio"
+path = "src/main.rs"
+
+[features]
+test-hooks = []
+testing = []
+
+[dependencies]
+async-channel.workspace = true
+drake-core.workspace = true
+gio.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "macros"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[build-dependencies]
+toml.workspace = true

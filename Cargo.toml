@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/drake-core", "crates/xtask"]
+members = ["crates/drake-core", "crates/drake-fsio", "crates/xtask"]
 resolver = "2"
 
 [workspace.package]
@@ -10,6 +10,8 @@ repository = "https://github.com/DrakeFM/drake"
 publish = false
 
 [workspace.dependencies]
+drake-core = { path = "crates/drake-core" }
+gio = "0.22"
 async-channel = "2"
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
@@ -32,3 +34,9 @@ pedantic = { level = "warn", priority = -1 }
 must_use_candidate = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
+# Splitting the engine's long state machines or renaming their paired bindings
+# would trade reviewed code for churn; these stay judgment calls in review.
+too_many_lines = "allow"
+similar_names = "allow"
+many_single_char_names = "allow"
+items_after_statements = "allow"

@@ -24,7 +24,7 @@ pub(crate) fn generate(dir: &Path, sections: Option<&[&str]>, except: &[&str]) {
         let keys = keys
             .as_table()
             .unwrap_or_else(|| panic!("tuning.toml: [{section}] must be a table"));
-        out.push_str("#[allow(clippy::doc_markdown)]\n");
+        out.push_str("#[allow(clippy::doc_markdown, clippy::unreadable_literal)]\n");
         let _ = writeln!(out, "pub mod {section} {{");
         for (key, entry) in keys {
             let what = format!("{section}.{key}");
