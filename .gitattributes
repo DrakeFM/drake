@@ -1,5 +1,0 @@
-# Test harnesses, measurement scripts and tools are not Drake's language mix.
-tests/*.py linguist-detectable=false
-tests/*.sh linguist-detectable=false
-perf/** linguist-detectable=false
-tools/** linguist-detectable=false

@@ -127,8 +127,7 @@ owner, directly or through its component graph (`downgrade()` /
 `glib::clone!(#[weak] …)` where a path closes). Trace the ownership path before
 weakening: a capture that forms no cycle may stay strong. Window action handlers
 hold no widget strongly at all: the window's action group outlives the window.
-The window-identity Wayland test (`tests/wayland_window_identity.py`, scenario
-`components`) checks that a closed window and every component it built are
+The window-identity Wayland test (scenario `components`) checks that a closed window and every component it built are
 freed.
 
 ### Keyboard, focus and bindings
@@ -241,18 +240,22 @@ unfixed state fails.
 
 ## Build, run, and validate
 
-The build workflow is Cargo plus the root `Makefile`:
+The build workflow is Cargo plus the repository tasks in `crates/xtask`
+(`cargo xtask` lists them):
 
 ```sh
-make check          # every crate, every feature boundary
-make test           # unit and integration tests
-make lint           # rustfmt and clippy, warnings are errors
-make build
+cargo xtask check   # every crate and target
+cargo xtask test    # unit and integration tests
+cargo xtask lint    # rustfmt and clippy, warnings are errors
 ```
 
+The repository holds Rust and Markdown only, plus the TOML data Cargo and Drake
+read. Build steps, test harnesses and tools are written in Rust.
+
 Choose checks relevant to the change; report what actually ran and any limits.
-Use `make test-crash` for file-operation and recovery changes, `make
-test-wayland` for GUI behavior, and `make deny` for dependency policy. Do not
+Use `cargo xtask test-crash` for file-operation and recovery changes,
+`cargo xtask test-wayland` for GUI behavior, and `cargo xtask deny` for
+dependency policy. Do not
 claim a gate passes merely because it is documented.
 
 GUI regression tests must exercise the real entry point and lifecycle, not just
@@ -290,10 +293,10 @@ Always run with `--debug` when observing output:
 DRAKE_LOG=debug target/debug/drake --debug /path/to/testbench 2>drake-debug.log
 ```
 
-Normal launches detach and discard stdout/stderr. `make install` copies the GUI,
+Normal launches detach and discard stdout/stderr. `cargo xtask install` copies the GUI,
 `drake-fsio`, desktop integration and themes into `~/.local`; a rebuild alone
 does not update the installed binary, so check the build marker in the window
-title. `make install-daemon` installs `draked`, `drake-mcp` and the user service.
+title. `cargo xtask install-daemon` installs `draked`, `drake-mcp` and the user service.
 
 Keep changes focused. Update the relevant wiki page when behavior changes, and
 distinguish source inspection, automated checks, and manual verification in the

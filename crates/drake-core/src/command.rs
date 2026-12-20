@@ -1,0 +1,350 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShelfAfter {
+    Clear,
+    Keep,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum JobKind {
+    Copy,
+    Move,
+    Trash,
+    Delete,
+    Mutate,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictPolicy {
+    #[default]
+    KeepBoth,
+    Overwrite,
+    Skip,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewKind {
+    Detail,
+    Thumb,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UniqueCreateKind {
+    Folder,
+    File,
+    Symlink { target: PathBuf },
+    Hardlink { target: PathBuf },
+    Bytes { bytes: Vec<u8> },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Command {
+    Trash {
+        paths: Vec<PathBuf>,
+    },
+    TrashExpecting {
+        operands: Vec<(PathBuf, Option<(u64, u64)>)>,
+    },
+    Copy {
+        sources: Vec<PathBuf>,
+        destination: PathBuf,
+        #[serde(default)]
+        conflict: ConflictPolicy,
+        #[serde(default)]
+        shelf: Option<ShelfAfter>,
+    },
+    Move {
+        sources: Vec<PathBuf>,
+        destination: PathBuf,
+        #[serde(default)]
+        conflict: ConflictPolicy,
+        #[serde(default)]
+        shelf: Option<ShelfAfter>,
+    },
+    Rename {
+        path: PathBuf,
+        new_name: String,
+    },
+    Mkdir {
+        path: PathBuf,
+    },
+    Touch {
+        path: PathBuf,
+    },
+    Symlink {
+        target: PathBuf,
+        link_path: PathBuf,
+    },
+    Hardlink {
+        target: PathBuf,
+        link_path: PathBuf,
+    },
+    CreateUnique {
+        dir: PathBuf,
+        stem: String,
+        kind: UniqueCreateKind,
+    },
+
+    Delete {
+        paths: Vec<PathBuf>,
+    },
+
+    ClipCut {
+        window_id: Option<u32>,
+        paths: Vec<PathBuf>,
+    },
+    ClipCopy {
+        window_id: Option<u32>,
+        paths: Vec<PathBuf>,
+    },
+    Paste {
+        window_id: Option<u32>,
+        destination: PathBuf,
+    },
+    ClearClipboard {
+        window_id: Option<u32>,
+    },
+    PasteBytes {
+        window_id: Option<u32>,
+        path: PathBuf,
+        bytes: Vec<u8>,
+    },
+
+    ShelfAdd {
+        window_id: Option<u32>,
+        paths: Vec<PathBuf>,
+    },
+    ShelfRemove {
+        window_id: Option<u32>,
+        paths: Vec<PathBuf>,
+    },
+    ShelfClear {
+        window_id: Option<u32>,
+    },
+    ShelfSync {
+        window_id: Option<u32>,
+        paths: Vec<PathBuf>,
+    },
+
+    Navigate {
+        window_id: Option<u32>,
+        path: PathBuf,
+        #[serde(default)]
+        already_resolved: bool,
+    },
+    SetView {
+        window_id: Option<u32>,
+        kind: ViewKind,
+    },
+    SetFlatView {
+        window_id: Option<u32>,
+        on: bool,
+    },
+    FocusFile {
+        window_id: Option<u32>,
+        path: PathBuf,
+    },
+    SetSelection {
+        window_id: Option<u32>,
+        paths: Vec<PathBuf>,
+    },
+    Refresh {
+        window_id: Option<u32>,
+    },
+
+    OpenWindow {
+        path: Option<PathBuf>,
+    },
+    CloseWindow {
+        window_id: u32,
+    },
+
+    Action {
+        window_id: u32,
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        character: Option<char>,
+    },
+
+    ModeTransition {
+        window_id: Option<u32>,
+        action: String,
+    },
+
+    CancelJob {
+        window_id: Option<u32>,
+        id: Uuid,
+    },
+    ListJobs {
+        window_id: Option<u32>,
+    },
+
+    Undo {
+        window_id: Option<u32>,
+    },
+    Redo {
+        window_id: Option<u32>,
+    },
+
+    Snapshot {
+        window_id: Option<u32>,
+    },
+    UndoHistory {
+        window_id: Option<u32>,
+    },
+}
+
+impl Command {
+    pub fn window_id(&self) -> Option<u32> {
+        match self {
+            Self::ClipCut { window_id, .. }
+            | Self::ClipCopy { window_id, .. }
+            | Self::Paste { window_id, .. }
+            | Self::ClearClipboard { window_id, .. }
+            | Self::PasteBytes { window_id, .. }
+            | Self::ShelfAdd { window_id, .. }
+            | Self::ShelfRemove { window_id, .. }
+            | Self::ShelfClear { window_id, .. }
+            | Self::ShelfSync { window_id, .. }
+            | Self::Navigate { window_id, .. }
+            | Self::SetView { window_id, .. }
+            | Self::SetFlatView { window_id, .. }
+            | Self::FocusFile { window_id, .. }
+            | Self::SetSelection { window_id, .. }
+            | Self::Refresh { window_id, .. }
+            | Self::ModeTransition { window_id, .. }
+            | Self::CancelJob { window_id, .. }
+            | Self::ListJobs { window_id, .. }
+            | Self::Undo { window_id, .. }
+            | Self::Redo { window_id, .. }
+            | Self::Snapshot { window_id, .. }
+            | Self::UndoHistory { window_id, .. } => *window_id,
+            Self::CloseWindow { window_id } | Self::Action { window_id, .. } => Some(*window_id),
+            Self::Trash { .. }
+            | Self::TrashExpecting { .. }
+            | Self::Copy { .. }
+            | Self::Move { .. }
+            | Self::Rename { .. }
+            | Self::Mkdir { .. }
+            | Self::Touch { .. }
+            | Self::Symlink { .. }
+            | Self::Hardlink { .. }
+            | Self::CreateUnique { .. }
+            | Self::Delete { .. }
+            | Self::OpenWindow { .. } => None,
+        }
+    }
+
+    /// Point the command at window `id` wherever it names a window — the
+    /// daemon's translation from its public id to the window's local id.
+    /// Commands without a window field are unchanged.
+    pub fn set_window_id(&mut self, id: u32) {
+        match self {
+            Self::ClipCut { window_id, .. }
+            | Self::ClipCopy { window_id, .. }
+            | Self::Paste { window_id, .. }
+            | Self::ClearClipboard { window_id, .. }
+            | Self::PasteBytes { window_id, .. }
+            | Self::ShelfAdd { window_id, .. }
+            | Self::ShelfRemove { window_id, .. }
+            | Self::ShelfClear { window_id, .. }
+            | Self::ShelfSync { window_id, .. }
+            | Self::Navigate { window_id, .. }
+            | Self::SetView { window_id, .. }
+            | Self::SetFlatView { window_id, .. }
+            | Self::FocusFile { window_id, .. }
+            | Self::SetSelection { window_id, .. }
+            | Self::Refresh { window_id, .. }
+            | Self::ModeTransition { window_id, .. }
+            | Self::CancelJob { window_id, .. }
+            | Self::ListJobs { window_id, .. }
+            | Self::Undo { window_id, .. }
+            | Self::Redo { window_id, .. }
+            | Self::Snapshot { window_id, .. }
+            | Self::UndoHistory { window_id, .. } => *window_id = Some(id),
+            Self::CloseWindow { window_id } | Self::Action { window_id, .. } => *window_id = id,
+            Self::Trash { .. }
+            | Self::TrashExpecting { .. }
+            | Self::Copy { .. }
+            | Self::Move { .. }
+            | Self::Rename { .. }
+            | Self::Mkdir { .. }
+            | Self::Touch { .. }
+            | Self::Symlink { .. }
+            | Self::Hardlink { .. }
+            | Self::CreateUnique { .. }
+            | Self::Delete { .. }
+            | Self::OpenWindow { .. } => {}
+        }
+    }
+}
+
+/// Internally tagged enums require struct variants.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum CommandResult {
+    Ok,
+    JobStarted { id: Uuid },
+    WindowId { id: u32 },
+    State { snapshot: crate::state::StateView },
+    Text { text: String },
+    Cancelled,
+    Error { message: String },
+}
+
+impl CommandResult {
+    pub fn error(message: impl Into<String>) -> Self {
+        CommandResult::Error {
+            message: message.into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_window_id_points_every_window_command_at_the_target() {
+        let mut close = Command::CloseWindow {
+            window_id: 4_000_000_000,
+        };
+        close.set_window_id(3);
+        assert_eq!(close.window_id(), Some(3));
+
+        let mut action = Command::Action {
+            window_id: 9,
+            action: "view.mode".into(),
+            character: None,
+        };
+        action.set_window_id(3);
+        assert_eq!(action.window_id(), Some(3));
+
+        let mut undo = Command::Undo { window_id: None };
+        assert_eq!(undo.window_id(), None);
+        undo.set_window_id(3);
+        assert_eq!(undo.window_id(), Some(3));
+    }
+
+    #[test]
+    fn commands_without_a_window_stay_without_one() {
+        let mut trash = Command::Trash {
+            paths: vec![PathBuf::from("/x")],
+        };
+        trash.set_window_id(3);
+        assert_eq!(trash.window_id(), None);
+        let mut open = Command::OpenWindow { path: None };
+        open.set_window_id(3);
+        assert_eq!(open.window_id(), None);
+    }
+}

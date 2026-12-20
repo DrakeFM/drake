@@ -1,6 +1,6 @@
 use std::process::Command;
 
-pub fn emit() {
+pub(crate) fn emit() {
     let sha = run(&["git", "rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "nogit".into());
     let dirty = match run(&["git", "status", "--porcelain"]) {
         Some(s) if !s.trim().is_empty() => "-dirty",
@@ -14,8 +14,7 @@ pub fn emit() {
         .unwrap_or_else(|| {
             let secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
+                .map_or(0, |d| d.as_secs());
             format!("{} UTC", fmt_utc(secs))
         });
     println!("cargo:rustc-env=DRAKE_GIT_SHA={sha}{dirty}");
@@ -33,10 +32,10 @@ fn run(args: &[&str]) -> Option<String> {
 fn fmt_utc(secs: u64) -> String {
     let mi = (secs / 60) % 60;
     let h = (secs / 3600) % 24;
-    let days = secs / 86400 + 719468;
-    let era = days / 146097;
-    let doe = days % 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let days = secs / 86_400 + 719_468;
+    let era = days / 146_097;
+    let doe = days % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let y = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;

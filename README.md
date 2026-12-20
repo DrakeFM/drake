@@ -43,8 +43,8 @@ Needs a Rust toolchain and GTK4.
 ```sh
 sudo pacman -S --needed gtk4 glib2 wayland gstreamer gst-plugins-base dav1d \
                         rust pkgconf base-devel
-make install            # drake, drake-fsio, desktop file and themes into ~/.local
-make install-daemon     # optional: draked, drake-mcp and the user service
+cargo xtask install          # drake, drake-fsio, desktop file and themes into ~/.local
+cargo xtask install-daemon   # optional: draked, drake-mcp and the user service
 ```
 
 Rich previews and the rest of the integrations use these, each detected at
@@ -63,17 +63,17 @@ Without `webkitgtk-6.0` and `poppler-glib`, build with
 ## Uninstall
 
 ```sh
-make uninstall
+cargo xtask uninstall
 ```
 
 ## Test
 
 ```sh
-make test           # unit and integration tests
-make test-crash     # real helper processes with fault injection
-make test-wayland   # real windows in a private headless Sway
+cargo xtask test           # unit and integration tests
+cargo xtask test-crash     # real helper processes with fault injection
+cargo xtask test-wayland   # real windows in a private headless Sway
 ```
 
-`make test-wayland` needs `sway` installed, but not as your desktop: it starts
+`cargo xtask test-wayland` needs `sway` installed, but not as your desktop: it starts
 its own headless instance, so no window appears on your screen. It also needs
 `/dev/fuse` for its hung-mount scenarios.
