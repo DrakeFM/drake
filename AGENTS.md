@@ -258,6 +258,11 @@ Use `cargo xtask test-crash` for file-operation and recovery changes,
 dependency policy. Do not
 claim a gate passes merely because it is documented.
 
+`cargo xtask test-wayland` runs the ignored tests of `drake-wayland-tests` one
+at a time in a private headless Sway. It needs `sway`, `wtype`, `wlrctl`, `grim`,
+`gdbus` (glib2), `fusermount3` (fuse3) and `/dev/fuse`; it refuses to start
+without them. `cargo xtask test` never needs a compositor.
+
 GUI regression tests must exercise the real entry point and lifecycle, not just
 an isolated helper. Cover first entry, repeated switches and relevant resize,
 focus, zoom, cancellation or navigation transitions. Inspect the rendered result

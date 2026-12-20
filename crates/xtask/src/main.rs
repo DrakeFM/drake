@@ -2,6 +2,7 @@
 
 mod assets;
 mod install;
+mod wayland;
 
 use std::path::Path;
 use std::process::{Command, ExitCode};
@@ -18,6 +19,10 @@ const TASKS: &[(&str, &str)] = &[
     (
         "test-crash",
         "fault-injection suites with real helper children",
+    ),
+    (
+        "test-wayland",
+        "real windows in a private headless Sway; an argument filters the tests",
     ),
     ("lint", "rustfmt check, then clippy with warnings as errors"),
     ("fmt", "format every crate"),
@@ -144,7 +149,15 @@ fn main() -> ExitCode {
             ]),
         ]),
         Some("test") => cargo_all(&[
-            contained(&["test", "--locked", "--workspace", "--exclude", "drake"]),
+            contained(&[
+                "test",
+                "--locked",
+                "--workspace",
+                "--exclude",
+                "drake",
+                "--exclude",
+                "drake-wayland-tests",
+            ]),
             contained(&[
                 "test",
                 "--locked",
@@ -194,6 +207,10 @@ fn main() -> ExitCode {
                     "helper_requests",
                 ]),
             ])
+        }
+        Some("test-wayland") => {
+            let filter: Vec<String> = std::env::args().skip(2).collect();
+            wayland::test_wayland(&filter)
         }
         Some("lint") => cargo_all(&[
             run(&["fmt", "--all", "--check"]),

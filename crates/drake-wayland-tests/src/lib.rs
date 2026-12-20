@@ -1,0 +1,423 @@
+//! Shared machinery of Drake's real-Wayland suites.
+//!
+//! The suites drive test-hooks builds of `drake` and the `draked` daemon inside
+//! the private headless Sway that `cargo xtask test-wayland` starts. Every run
+//! gets its own fixture and evidence directory under the temporary directory,
+//! printed at the start and kept afterwards; the processes see only that
+//! directory as their home, runtime, configuration, data and cache.
+//!
+//! Failures are [`Error`] values, so a suite can still stop its processes and
+//! unmount its filesystems before it reports one.
+
+mod hangfs;
+mod run;
+
+use std::collections::HashMap;
+use std::fmt;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+pub use hangfs::{is_mountpoint, Hangfs};
+pub use run::{Process, Run};
+pub use serde_json::json;
+
+/// How long [`wait`] polls when a step names no timeout of its own.
+pub const DEFAULT_WAIT: Duration = Duration::from_secs(20);
+/// The polling interval of [`wait`].
+pub const POLL: Duration = Duration::from_millis(25);
+
+/// Why a step failed.
+pub enum Error {
+    /// A checked condition did not hold.
+    Assertion(String),
+    /// A condition did not hold before its timeout; the description says which.
+    Timeout(String),
+    /// A socket, file or process call failed.
+    Io(io::Error),
+    /// A reply was not the JSON the step expected.
+    Json(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Assertion(message) => write!(f, "assertion failed: {message}"),
+            Error::Timeout(description) => write!(f, "timed out: {description}"),
+            Error::Io(error) => write!(f, "I/O error: {error}"),
+            Error::Json(message) => write!(f, "bad JSON: {message}"),
+        }
+    }
+}
+
+/// A test returning `Err` prints this, so it reads as the message itself.
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Error::Io(error)
+    }
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(error: serde_json::Error) -> Self {
+        Error::Json(error.to_string())
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Fails with `message` unless `condition` holds.
+pub fn require(condition: bool, message: impl fmt::Display) -> Result<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(Error::Assertion(message.to_string()))
+    }
+}
+
+/// Polls `predicate` every [`POLL`] until it yields a value, for at most
+/// `timeout`; then fails with a [`Error::Timeout`] naming `description`.
+/// An error from the predicate ends the wait at once.
+pub fn wait<T>(
+    description: &str,
+    timeout: Duration,
+    mut predicate: impl FnMut() -> Result<Option<T>>,
+) -> Result<T> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(value) = predicate()? {
+            return Ok(value);
+        }
+        std::thread::sleep(POLL);
+    }
+    Err(Error::Timeout(description.to_owned()))
+}
+
+/// [`wait`] for a condition rather than a value.
+pub fn wait_until(
+    description: &str,
+    timeout: Duration,
+    mut predicate: impl FnMut() -> Result<bool>,
+) -> Result<()> {
+    wait(description, timeout, || Ok(predicate()?.then_some(())))
+}
+
+/// Whether a JSON value counts as true the way the suites test replies: not
+/// null, false, zero, or an empty string, array or object.
+pub fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+/// A JSON string as text, or an error naming what was expected.
+pub fn text<'a>(value: &'a Value, what: &str) -> Result<&'a str> {
+    value
+        .as_str()
+        .ok_or_else(|| Error::Json(format!("{what} is not a string: {value}")))
+}
+
+/// A JSON array, or an error naming what was expected.
+pub fn array<'a>(value: &'a Value, what: &str) -> Result<&'a Vec<Value>> {
+    value
+        .as_array()
+        .ok_or_else(|| Error::Json(format!("{what} is not an array: {value}")))
+}
+
+/// Adds `key: value` to a JSON object (`values` may be null, meaning none yet).
+pub fn with(mut values: Value, key: &str, value: Value) -> Result<Value> {
+    if values.is_null() {
+        values = Value::Object(serde_json::Map::new());
+    }
+    let Some(object) = values.as_object_mut() else {
+        return Err(Error::Json(format!(
+            "request values are not an object: {values}"
+        )));
+    };
+    object.insert(key.to_owned(), value);
+    Ok(values)
+}
+
+/// The window socket of process `pid`, once bound: one per window, named
+/// `window-<pid>-<process token>-<local id>.sock`. These suites open one
+/// window per process, so more than one is an error.
+pub fn window_socket(root: &Path, pid: u32) -> Result<Option<PathBuf>> {
+    let prefix = format!("window-{pid}-");
+    let mut found = Vec::new();
+    match std::fs::read_dir(root.join("runtime/drake")) {
+        Ok(entries) => {
+            for entry in entries {
+                let name = entry?.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with(&prefix) && name.ends_with(".sock") {
+                    found.push(root.join("runtime/drake").join(&*name));
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    require(
+        found.len() <= 1,
+        format!("expected one window socket for {pid}: {found:?}"),
+    )?;
+    Ok(found.pop())
+}
+
+/// One request and its one-line reply over a Unix socket, 10 s for each way.
+pub fn exchange(path: &Path, request: &Value) -> Result<Value> {
+    let timeout = Some(Duration::from_secs(10));
+    let mut connection = UnixStream::connect(path)?;
+    connection.set_read_timeout(timeout)?;
+    connection.set_write_timeout(timeout)?;
+    let mut line = serde_json::to_vec(request)?;
+    line.push(b'\n');
+    connection.write_all(&line)?;
+    let mut reply = Vec::new();
+    BufReader::new(connection.take(1024 * 1024)).read_until(b'\n', &mut reply)?;
+    Ok(serde_json::from_slice(&reply)?)
+}
+
+static PROTOCOLS: Mutex<Option<HashMap<PathBuf, u64>>> = Mutex::new(None);
+
+/// The daemon protocol `binary` speaks, asked once per binary with
+/// `--daemon-protocol`: the suites test the built binary, whatever this
+/// crate was compiled against.
+pub fn daemon_protocol(binary: &Path) -> Result<u64> {
+    let mut protocols = PROTOCOLS.lock().unwrap_or_else(PoisonError::into_inner);
+    let protocols = protocols.get_or_insert_with(HashMap::new);
+    if let Some(protocol) = protocols.get(binary) {
+        return Ok(*protocol);
+    }
+    let output = Command::new(binary).arg("--daemon-protocol").output()?;
+    require(
+        output.status.success(),
+        format!("{} --daemon-protocol: {}", binary.display(), output.status),
+    )?;
+    let protocol = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .map_err(|e| Error::Json(format!("--daemon-protocol printed no number: {e}")))?;
+    protocols.insert(binary.to_path_buf(), protocol);
+    Ok(protocol)
+}
+
+/// [`exchange`] with the daemon: every request carries `"protocol": N`.
+pub fn daemon_exchange(path: &Path, binary: &Path, request: Value) -> Result<Value> {
+    let request = with(request, "protocol", daemon_protocol(binary)?.into())?;
+    exchange(path, &request)
+}
+
+/// The executables a suite starts.
+#[derive(Clone, Debug)]
+pub struct Binaries {
+    /// `drake`, built with `gui,test-hooks` (`DRAKE_WAYLAND_DRAKE`).
+    pub drake: PathBuf,
+    /// `draked` (`DRAKE_WAYLAND_DRAKED`).
+    pub draked: PathBuf,
+    /// This crate's `hangfs`.
+    pub hangfs: PathBuf,
+    /// This crate's `fake-zoxide`.
+    pub zoxide: PathBuf,
+}
+
+impl Binaries {
+    /// Reads the Drake binaries from the environment `cargo xtask test-wayland`
+    /// sets; `hangfs` and `zoxide` come from [`binaries!`].
+    pub fn from_env(hangfs: &str, zoxide: &str) -> Result<Self> {
+        let var = |name: &str| {
+            std::env::var_os(name)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    Error::Assertion(format!(
+                        "{name} is not set: run the suites with `cargo xtask test-wayland`"
+                    ))
+                })
+        };
+        Ok(Binaries {
+            drake: std::path::absolute(var("DRAKE_WAYLAND_DRAKE")?)?,
+            draked: std::path::absolute(var("DRAKE_WAYLAND_DRAKED")?)?,
+            hangfs: hangfs.into(),
+            zoxide: zoxide.into(),
+        })
+    }
+}
+
+/// The [`Binaries`] of a suite in this crate. A macro, because only the
+/// integration tests of this crate are told where its own binaries are.
+#[macro_export]
+macro_rules! binaries {
+    () => {
+        $crate::Binaries::from_env(
+            env!("CARGO_BIN_EXE_hangfs"),
+            env!("CARGO_BIN_EXE_fake-zoxide"),
+        )
+    };
+}
+
+/// Fails unless the suite runs inside a Wayland session.
+pub fn require_wayland() -> Result<()> {
+    require(
+        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()),
+        "Wayland session required",
+    )
+}
+
+/// A new private (0700) directory `<temporary dir>/<prefix><random>`, printed
+/// as `Evidence: <path>`: the run's fixtures, logs and evidence stay there.
+pub fn evidence_root(prefix: &str) -> Result<PathBuf> {
+    let base = std::env::temp_dir();
+    for _ in 0..100 {
+        use std::hash::{BuildHasher, Hasher};
+        let mut seed = std::hash::RandomState::new().build_hasher().finish();
+        let name: String = (0..8)
+            .map(|_| {
+                let digit = u32::try_from(seed % 36).unwrap_or(0);
+                seed /= 36;
+                char::from_digit(digit, 36).unwrap_or('x')
+            })
+            .collect();
+        let root = base.join(format!("{prefix}{name}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&root) {
+            Ok(()) => {
+                println!("Evidence: {}", root.display());
+                return Ok(root);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(Error::Assertion(format!(
+        "no free evidence directory under {}",
+        base.display()
+    )))
+}
+
+/// Seconds on the monotonic clock, as the records stamp them.
+pub fn monotonic() -> f64 {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    #[allow(clippy::cast_precision_loss)]
+    let seconds = now.tv_sec as f64 + now.tv_nsec as f64 / 1e9;
+    seconds
+}
+
+/// Waits for `child` to exit, for at most `timeout`; `None` if it did not.
+pub fn wait_child(child: &mut Child, timeout: Duration) -> Result<Option<ExitStatus>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Runs `command` to completion with its output captured; a command still
+/// running after `timeout` is killed and fails the step.
+pub fn output_with_timeout(command: &mut Command, timeout: Duration) -> Result<Output> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let Some(status) = wait_child(&mut child, timeout)? else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(Error::Timeout(format!("{command:?} after {timeout:?}")));
+    };
+    Ok(Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
+}
+
+/// Runs `swaymsg` with `args` in the compositor's environment; fails unless it
+/// succeeds.
+pub fn swaymsg(args: &[&str]) -> Result<()> {
+    let status = Command::new("swaymsg")
+        .args(args)
+        .stdout(Stdio::null())
+        .status()?;
+    require(status.success(), format!("swaymsg {args:?}: {status}"))
+}
+
+/// The compositor's tree (`swaymsg -t get_tree`).
+pub fn sway_tree() -> Result<Value> {
+    let output = Command::new("swaymsg").args(["-t", "get_tree"]).output()?;
+    require(
+        output.status.success(),
+        format!("swaymsg -t get_tree: {}", output.status),
+    )?;
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+/// The rectangle of the Drake window of process `pid` in `tree`.
+pub fn window_rect(tree: &Value, pid: u32) -> Option<&Value> {
+    if tree["pid"].as_u64() == Some(u64::from(pid)) && tree["app_id"] == "org.drake.Drake" {
+        return Some(&tree["rect"]);
+    }
+    ["nodes", "floating_nodes"]
+        .iter()
+        .filter_map(|key| tree[*key].as_array())
+        .flatten()
+        .find_map(|child| window_rect(child, pid))
+}
+
+/// The median of `samples`: the mean of the middle two for an even count.
+pub fn median(samples: &[f64]) -> f64 {
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len();
+    if n == 0 {
+        return f64::NAN;
+    }
+    if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        f64::midpoint(sorted[n / 2 - 1], sorted[n / 2])
+    }
+}

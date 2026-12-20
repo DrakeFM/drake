@@ -1,0 +1,27 @@
+[package]
+name = "drake-wayland-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "harness"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hangfs"
+path = "src/bin/hangfs.rs"
+
+[[bin]]
+name = "fake-zoxide"
+path = "src/bin/fake_zoxide.rs"
+
+[dependencies]
+fuser = { version = "0.23", default-features = false }
+rustix = { workspace = true, features = ["time"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true

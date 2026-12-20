@@ -74,6 +74,9 @@ cargo xtask test-crash     # real helper processes with fault injection
 cargo xtask test-wayland   # real windows in a private headless Sway
 ```
 
-`cargo xtask test-wayland` needs `sway` installed, but not as your desktop: it starts
-its own headless instance, so no window appears on your screen. It also needs
-`/dev/fuse` for its hung-mount scenarios.
+`cargo xtask test-wayland` starts its own headless Sway, so no window appears on
+your screen and Sway need not be your desktop. It needs `sway`, `wtype`, `wlrctl`,
+`grim`, `gdbus` (glib2) and `fusermount3` (fuse3) on `PATH`, and `/dev/fuse` for
+its hung-mount scenarios. An argument filters the tests by name
+(`cargo xtask test-wayland transfer`); each run prints the directory it keeps
+its records, logs and screenshots in.
