@@ -404,7 +404,7 @@ impl super::keys::KeyTarget for MenuPage {
 }
 
 struct PickerKeys {
-    shown: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    shown: std::rc::Rc<std::cell::RefCell<Vec<(String, bool)>>>,
     cursor: std::rc::Rc<std::cell::Cell<usize>>,
     move_cursor: std::rc::Rc<dyn Fn(i32)>,
     hooks: Option<PickerHooks>,
@@ -419,7 +419,7 @@ impl super::keys::KeyTarget for PickerKeys {
             // binding: confirm (picker, picker.filter, menu.picker.filter) — pick the cursor row
             "confirm" => {
                 if let Some(hooks) = &self.hooks {
-                    let id = self.shown.borrow().get(self.cursor.get()).cloned();
+                    let id = pick_at(&self.shown.borrow(), self.cursor.get()).map(str::to_owned);
                     if let Some(id) = id {
                         (hooks.on_pick)(&id);
                     }
@@ -483,7 +483,7 @@ fn build_picker(list: &List, hooks: Option<PickerHooks>) -> gtk4::Widget {
     col.append(&rows_scroll);
 
     let owned: Rc<List> = Rc::new(list.clone());
-    let shown: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let shown: Rc<RefCell<Vec<(String, bool)>>> = Rc::new(RefCell::new(Vec::new()));
     let cursor: Rc<Cell<usize>> = Rc::new(Cell::new(0));
 
     let refill = {
@@ -528,7 +528,7 @@ fn build_picker(list: &List, hooks: Option<PickerHooks>) -> gtk4::Widget {
                     }
                 }
                 rows_box.append(&w);
-                ids.push(row.id.clone());
+                ids.push((row.id.clone(), row.is_enabled()));
             }
             *shown.borrow_mut() = ids;
             cursor.set(start);
@@ -671,8 +671,28 @@ fn build_row(row: &Row, icon_slot: bool) -> gtk4::Widget {
     r.upcast()
 }
 
+/// The id Enter picks at the cursor of a picker's shown rows (id, enabled).
+fn pick_at(shown: &[(String, bool)], cursor: usize) -> Option<&str> {
+    shown
+        .get(cursor)
+        .filter(|(_, enabled)| *enabled)
+        .map(|(id, _)| id.as_str())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn enter_never_picks_a_disabled_row() {
+        let shown = vec![("kate".to_string(), true), ("gimp".to_string(), false)];
+        assert_eq!(pick_at(&shown, 0), Some("kate"));
+        assert_eq!(
+            pick_at(&shown, 1),
+            None,
+            "a disabled row is shown but not pickable"
+        );
+        assert_eq!(pick_at(&shown, 2), None);
+    }
+
     use super::*;
 
     #[test]
