@@ -316,7 +316,7 @@ fn file_slot(list: &gtk4::ListBox, y: f64) -> Option<FileSlot> {
     {
         return Some(FileSlot::Pin(None));
     }
-    let into = if path == trash_files_dir() {
+    let into = if trash_files_dir().as_ref() == Some(&path) {
         DropInto::Trash
     } else {
         DropInto::Folder(path)
@@ -402,7 +402,10 @@ fn setup_drop_target(list: &gtk4::ListBox) {
             }
             Some(FileSlot::Into(_, DropInto::Trash)) => {
                 let trash = trash_files_dir();
-                let paths: Vec<PathBuf> = paths.into_iter().filter(|p| !p.starts_with(&trash)).collect();
+                let paths: Vec<PathBuf> = paths
+                    .into_iter()
+                    .filter(|p| trash.as_ref().is_none_or(|t| !p.starts_with(t)))
+                    .collect();
                 tracing::debug!(window_id = win.window_id(), n = paths.len(), "sidebar drop: onto Trash");
                 win.trash_paths(paths)
             }
@@ -514,55 +517,119 @@ fn list_rows(list: &gtk4::ListBox) -> impl Iterator<Item = gtk4::ListBoxRow> {
 }
 
 pub(super) fn xdg_entries() -> Vec<(String, &'static str, PathBuf)> {
-    let home = std::env::var("HOME").map_or_default(PathBuf::from);
-    let get = |var: &str, sub: &str| -> PathBuf {
-        std::env::var(var).map_or_else(|_| home.join(sub), PathBuf::from)
+    xdg_entries_with(
+        std::env::var_os("HOME").map(PathBuf::from),
+        |var| std::env::var_os(var).map(PathBuf::from),
+        trash_files_dir(),
+    )
+}
+
+/// The place rows for a home folder, the `XDG_*_DIR` lookup and the trash folder. A
+/// row whose folder is not an absolute path (no home, a relative variable) is left
+/// out rather than resolved against the working directory.
+fn xdg_entries_with(
+    home: Option<PathBuf>,
+    var: impl Fn(&str) -> Option<PathBuf>,
+    trash: Option<PathBuf>,
+) -> Vec<(String, &'static str, PathBuf)> {
+    let home = home.filter(|h| h.is_absolute());
+    let get = |name: &str, sub: &str| -> Option<PathBuf> {
+        var(name)
+            .filter(|p| p.is_absolute())
+            .or_else(|| home.as_ref().map(|h| h.join(sub)))
     };
-    vec![
+    let rows: [(&str, &'static str, Option<PathBuf>); 8] = [
         (
-            crate::strings::LBL_PLACE_HOME.into(),
+            crate::strings::LBL_PLACE_HOME,
             "user-home-symbolic",
             home.clone(),
         ),
         (
-            crate::strings::LBL_PLACE_DESKTOP.into(),
+            crate::strings::LBL_PLACE_DESKTOP,
             "user-desktop-symbolic",
             get("XDG_DESKTOP_DIR", "Desktop"),
         ),
         (
-            crate::strings::LBL_PLACE_DOWNLOADS.into(),
+            crate::strings::LBL_PLACE_DOWNLOADS,
             "folder-download-symbolic",
             get("XDG_DOWNLOAD_DIR", "Downloads"),
         ),
         (
-            crate::strings::LBL_PLACE_DOCUMENTS.into(),
+            crate::strings::LBL_PLACE_DOCUMENTS,
             "folder-documents-symbolic",
             get("XDG_DOCUMENTS_DIR", "Documents"),
         ),
         (
-            crate::strings::LBL_PLACE_MUSIC.into(),
+            crate::strings::LBL_PLACE_MUSIC,
             "folder-music-symbolic",
             get("XDG_MUSIC_DIR", "Music"),
         ),
         (
-            crate::strings::LBL_PLACE_PICTURES.into(),
+            crate::strings::LBL_PLACE_PICTURES,
             "folder-pictures-symbolic",
             get("XDG_PICTURES_DIR", "Pictures"),
         ),
         (
-            crate::strings::LBL_PLACE_VIDEOS.into(),
+            crate::strings::LBL_PLACE_VIDEOS,
             "folder-videos-symbolic",
             get("XDG_VIDEOS_DIR", "Videos"),
         ),
         (
-            crate::strings::LBL_PLACE_TRASH.into(),
+            crate::strings::LBL_PLACE_TRASH,
             "user-trash-symbolic",
-            trash_files_dir(),
+            trash,
         ),
-    ]
+    ];
+    rows.into_iter()
+        .filter_map(|(label, icon, path)| path.map(|p| (label.to_string(), icon, p)))
+        .collect()
 }
 
-fn trash_files_dir() -> PathBuf {
-    let home = std::env::var("HOME").map_or_default(PathBuf::from);
-    home.join(".local/share/Trash/files")
+/// The home trash's `files` folder, as the engine resolves it (`XDG_DATA_HOME` first).
+fn trash_files_dir() -> Option<PathBuf> {
+    crate::ops::edit::home_trash_dir()
+        .ok()
+        .map(|t| t.join("files"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn place_rows_are_absolute_and_follow_the_data_home() {
+        let rows = |home: Option<&str>, trash: Option<&str>, docs: Option<&str>| {
+            xdg_entries_with(
+                home.map(PathBuf::from),
+                |var| {
+                    (var == "XDG_DOCUMENTS_DIR")
+                        .then(|| docs.map(PathBuf::from))
+                        .flatten()
+                },
+                trash.map(PathBuf::from),
+            )
+            .into_iter()
+            .map(|(_, _, p)| p)
+            .collect::<Vec<_>>()
+        };
+        let all = rows(Some("/home/u"), Some("/data/Trash/files"), None);
+        assert_eq!(all.len(), 8);
+        assert_eq!(
+            all[7],
+            PathBuf::from("/data/Trash/files"),
+            "the trash row is the engine's"
+        );
+        assert!(all.iter().all(|p| p.is_absolute()));
+        let homeless = rows(None, None, Some("/srv/docs"));
+        assert_eq!(
+            homeless,
+            vec![PathBuf::from("/srv/docs")],
+            "only rows with an absolute folder"
+        );
+        let relative = rows(Some("/home/u"), None, Some("docs"));
+        assert!(
+            relative.contains(&PathBuf::from("/home/u/Documents")),
+            "a relative variable is ignored"
+        );
+    }
 }

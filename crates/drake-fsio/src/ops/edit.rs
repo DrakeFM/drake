@@ -1535,7 +1535,7 @@ fn info_mtime_key(info_path: &std::path::Path) -> String {
     format!(" {secs:020}")
 }
 
-fn home_trash_dir() -> io::Result<PathBuf> {
+pub fn home_trash_dir() -> io::Result<PathBuf> {
     if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
         let data = PathBuf::from(data);
         if data.is_absolute() {
