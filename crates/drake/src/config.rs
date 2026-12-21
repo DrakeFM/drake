@@ -749,7 +749,32 @@ pub fn themes_dir() -> Option<PathBuf> {
     Some(xdg.get_config_home().join("themes"))
 }
 
+/// A preset is a file stem in the themes folder: no separator, no leading dot.
+fn preset_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' ' | '.'))
+}
+
+/// A theme value is written into CSS as one declaration's value: nothing in it
+/// may end the declaration, open a comment or a block, or leave a `<style>`.
+fn css_value_ok(value: &str) -> bool {
+    !value.trim().is_empty()
+        && !value.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    ';' | '{' | '}' | '<' | '>' | '\\' | '"' | '\'' | '/' | '!'
+                )
+        })
+}
+
 fn theme_path(name: &str) -> Option<PathBuf> {
+    if !preset_name_ok(name) {
+        return None;
+    }
     let p = themes_dir()?.join(format!("{name}.toml"));
     p.is_file().then_some(p)
 }
@@ -766,6 +791,7 @@ pub fn list_themes() -> Vec<String> {
                 .then(|| p.file_stem()?.to_str().map(str::to_string))
                 .flatten()
         })
+        .filter(|name| preset_name_ok(name))
         .collect();
     if !names.iter().any(|n| n == DEFAULT_PRESET) {
         names.push(DEFAULT_PRESET.to_string());
@@ -799,9 +825,10 @@ fn resolve_theme(theme: &ThemeSection, warnings: &mut Vec<String>) -> ResolvedTh
                     continue;
                 }
                 match v.as_str() {
-                    Some(s) => {
+                    Some(s) if css_value_ok(s) => {
                         vars.insert(k, s.to_string());
                     }
+                    Some(_) => warnings.push(crate::strings::msg_theme_var_unsafe(preset, &k)),
                     None => warnings.push(crate::strings::msg_theme_var_not_string(preset, &k)),
                 }
             }
@@ -830,9 +857,10 @@ fn resolve_theme(theme: &ThemeSection, warnings: &mut Vec<String>) -> ResolvedTh
             continue;
         }
         match v.as_str() {
-            Some(s) => {
+            Some(s) if css_value_ok(s) => {
                 vars.insert(k.clone(), s.to_string());
             }
+            Some(_) => warnings.push(crate::strings::msg_config_theme_key_unsafe(k)),
             None => warnings.push(crate::strings::msg_config_theme_key_not_string(k)),
         }
     }
@@ -1426,6 +1454,51 @@ staged = \"+\"
             }
         }
         assert!(count >= 2, "expected several shipped themes, found {count}");
+    }
+
+    #[test]
+    fn a_theme_value_that_could_end_its_css_declaration_is_ignored() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "accent".to_string(),
+            toml::Value::String("red;} * {color:red".into()),
+        );
+        overrides.insert("fg".to_string(), toml::Value::String("rgb(1, 2, 3)".into()));
+        let section = ThemeSection {
+            preset: None,
+            overrides,
+        };
+        let mut warnings = Vec::new();
+        let theme = resolve_theme(&section, &mut warnings);
+        let accent = theme.vars.get("accent").cloned().unwrap_or_default();
+        assert!(!accent.contains(';'), "injected value kept: {accent}");
+        assert_eq!(
+            theme.vars.get("fg").map(String::as_str),
+            Some("rgb(1, 2, 3)")
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("accent")),
+            "no warning names the value: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_preset_name_never_leaves_the_themes_folder() {
+        let dir = std::env::temp_dir().join(format!("drake-theme-preset-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        std::fs::write(dir.join("outside.toml"), "accent = \"#123456\"\n").expect("theme");
+        let preset = dir.join("outside").to_string_lossy().into_owned();
+        let section = ThemeSection {
+            preset: Some(preset),
+            overrides: BTreeMap::new(),
+        };
+        let theme = resolve_theme(&section, &mut Vec::new());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_ne!(
+            theme.vars.get("accent").map(String::as_str),
+            Some("#123456"),
+            "a preset outside the themes folder was loaded"
+        );
     }
 
     #[test]

@@ -1083,6 +1083,14 @@ pub fn msg_config_theme_key_not_string(key: &str) -> String {
     format!("drake.toml [theme]: '{key}' is not a string, ignored")
 }
 
+pub fn msg_config_theme_key_unsafe(key: &str) -> String {
+    format!("drake.toml [theme]: '{key}' is not a colour (it holds ; {{ }} < > \\ quotes / ! or a control character), ignored")
+}
+
+pub fn msg_theme_var_unsafe(preset: &str, key: &str) -> String {
+    format!("theme '{preset}': '{key}' is not a colour (it holds ; {{ }} < > \\ quotes / ! or a control character), ignored")
+}
+
 pub fn msg_theme_unknown_preset(preset: &str, builtins: &str, fallback: &str) -> String {
     format!("unknown theme preset '{preset}' (built-ins: {builtins}), using '{fallback}'")
 }
