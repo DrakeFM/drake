@@ -822,23 +822,27 @@ fn parse_v2(
         let rec = buf.as_slice();
         let Some(&tag) = rec.first() else { continue };
         done = tag == b"done";
-        if tag == b"v" {
+        // A written record that does not parse is corruption, not a torn
+        // write: skipping it would lose an intent or a plan, and rollback or
+        // keep would then discard backups or leave entries behind. Only the
+        // final record of a journal cut short by a crash may be skipped.
+        let parsed = if tag == b"v" {
             if !matches!(rec.get(1).copied(), Some(b"2" | b"3")) {
                 return None;
             }
+            rec.len() == 2
         } else if tag == b"kind" {
             kind = match rec.get(1).copied() {
                 Some(b"copy") => Some(JobKind::Copy),
                 Some(b"move") => Some(JobKind::Move),
                 _ => None,
             };
+            kind.is_some() && rec.len() == 2
+        } else if tag == b"done" {
+            rec.len() == 1
         } else if tag == b"leaf" {
             let leaf = parse_v2_leaf(rec);
-            if leaf.is_none() && complete {
-                // A written leaf that does not parse is corruption, not a torn
-                // write: skipping it would let rollback or keep discard its backups.
-                return None;
-            }
+            let parsed = leaf.is_some();
             if let Some(leaf) = leaf {
                 leaves.push(leaf);
                 // A parsed committed/residual leaf closes the current source's
@@ -850,10 +854,12 @@ fn parse_v2(
                 delete_entries.clear();
                 completed_entries.clear();
             }
+            parsed
         } else if tag == b"settled" {
             if bytes.ends_with(b"\0\0") && settled_record(bytes).is_none() {
                 return None;
             }
+            true
         } else if tag == b"delete-plan" {
             pending_plan = parse_v2_leaf(rec);
             if pending_plan.is_some() {
@@ -863,42 +869,56 @@ fn parse_v2(
                 delete_entries.clear();
                 completed_entries.clear();
             }
+            pending_plan.is_some()
         } else if tag == b"delete-entry-intent" {
-            if let Some(path) = rec.get(1) {
+            if let [_, path] = rec {
                 delete_entries.push(bytes_to_path(path));
             }
+            rec.len() == 2
         } else if tag == b"delete-entry-done" {
-            if let Some(path) = rec.get(1) {
+            if let [_, path] = rec {
                 let path = bytes_to_path(path);
                 if let Some(i) = delete_entries.iter().rposition(|p| *p == path) {
                     delete_entries.remove(i);
                 }
                 completed_entries.push(path);
             }
+            rec.len() == 2
         } else if tag == b"stage-intent" {
-            if let (Some(slot), Some(victim)) = (rec.get(1), rec.get(2)) {
-                if let Ok(slot) = std::str::from_utf8(slot) {
-                    stage_intents.push(StagedRef {
-                        slot: slot.to_string(),
-                        victim: bytes_to_path(victim),
-                    });
-                }
-            }
+            let staged = match rec {
+                [_, slot, victim] => std::str::from_utf8(slot).ok().map(|slot| StagedRef {
+                    slot: slot.to_string(),
+                    victim: bytes_to_path(victim),
+                }),
+                _ => None,
+            };
+            let parsed = staged.is_some();
+            stage_intents.extend(staged);
+            parsed
         } else if tag == b"create-intent" {
-            if let Some(path) = rec.get(1) {
+            if let [_, path] = rec {
                 pending_creates.push(bytes_to_path(path));
             }
+            rec.len() == 2
         } else if tag == b"existing-dir" {
-            if let Some(path) = rec.get(1) {
+            if let [_, path] = rec {
                 let path = bytes_to_path(path);
                 if let Some(i) = pending_creates.iter().rposition(|p| *p == path) {
                     pending_creates.remove(i);
                 }
             }
+            rec.len() == 2
         } else if tag == b"delete-intent" {
-            if let (Some(src), Some(dst)) = (rec.get(1), rec.get(2)) {
+            if let [_, src, dst] = rec {
                 pending_deletes.push((bytes_to_path(src), bytes_to_path(dst)));
             }
+            rec.len() == 3
+        } else {
+            // No writer produces another tag; a damaged tag hides any record.
+            false
+        };
+        if complete && !parsed {
+            return None;
         }
     }
     if settled_record(bytes).is_some() {
@@ -1879,6 +1899,77 @@ mod tests {
             assert_eq!(job.leaves.len(), 1);
             drop(job);
             fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn malformed_complete_record_of_any_kind_retains_the_journal() {
+        for bad in [
+            &b"delete-plan\0/src/x\0/dst/x\0bogus\0"[..],
+            b"delete-plan\0/src/x\0",
+            b"stage-intent\x00000000\x00",
+            b"stage-intent\0\xff\0/dst/x\0",
+            b"create-intent\0",
+            b"create-intent\0/dst/x\0/dst/y\0",
+            b"existing-dir\0",
+            b"delete-intent\0/src/x\0",
+            b"delete-entry-intent\0",
+            b"delete-entry-done\0",
+            b"kind\0copy\0move\0",
+            b"done\0extra\0",
+            b"lea\x01\0/src/x\0/dst/x\0created\0",
+        ] {
+            let root = std::env::temp_dir().join(format!("drake-malformed-{}", Uuid::new_v4()));
+            set_jobs_base_for_test(root.join("data"));
+            let id = Uuid::new_v4();
+            let mut log = RecoveryLog::begin(id, JobKind::Move);
+            log.record_leaf(&Leaf::created(root.join("src"), root.join("dst")))
+                .unwrap();
+            log.write_record(bad).unwrap();
+            log.record_create_intent(&root.join("dst2")).unwrap();
+            log.abandon_without_cleanup();
+            let offered = find_by_id(id).is_some();
+            let kept = jobs_dir().join(format!("{id}.journal")).exists();
+            fs::remove_dir_all(root).unwrap();
+            assert!(
+                !offered,
+                "a corrupt record was skipped: {}",
+                String::from_utf8_lossy(bad)
+            );
+            assert!(kept, "the corrupt journal is kept");
+        }
+    }
+
+    #[test]
+    fn torn_final_record_of_any_kind_is_skipped_and_the_job_offered() {
+        use std::io::Write as _;
+        for torn in [
+            &b"delete-plan\0/src/x\0/dst/x\0partial-mo"[..],
+            b"stage-intent\x00000000\x00",
+            b"delete-intent\0/src/x\0/ds",
+            b"create-int",
+        ] {
+            let root = std::env::temp_dir().join(format!("drake-torn-{}", Uuid::new_v4()));
+            set_jobs_base_for_test(root.join("data"));
+            let id = Uuid::new_v4();
+            let mut log = RecoveryLog::begin(id, JobKind::Move);
+            log.record_leaf(&Leaf::created(root.join("src"), root.join("dst")))
+                .unwrap();
+            log.abandon_without_cleanup();
+            OpenOptions::new()
+                .append(true)
+                .open(jobs_dir().join(format!("{id}.journal")))
+                .unwrap()
+                .write_all(torn)
+                .unwrap();
+            let offered = find_by_id(id).map(|job| job.leaves.len());
+            fs::remove_dir_all(root).unwrap();
+            assert_eq!(
+                offered,
+                Some(1),
+                "a torn final record retained the job: {}",
+                String::from_utf8_lossy(torn)
+            );
         }
     }
 
