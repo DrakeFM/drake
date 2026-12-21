@@ -122,24 +122,32 @@ pub fn request(entry: &FileEntry, window_id: u32) {
 }
 
 async fn cached_or_compute(path: &Path, mime: &str, is_dir: bool, mtime: i64, size: u64) -> String {
-    if let Some(hit) = {
-        let guard = CACHE.lock().expect("info cache lock");
-        guard
-            .as_ref()
-            .and_then(|c| crate::db::file_info_load(c, path, mtime, size))
-    } {
+    let lookup = path.to_path_buf();
+    let hit = tokio::task::spawn_blocking(move || {
+        with_cache(|c| crate::db::file_info_load(c, &lookup, mtime, size)).flatten()
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(hit) = hit {
         return hit;
     }
 
     let info = compute(path, mime, is_dir).await;
 
-    {
-        let guard = CACHE.lock().expect("info cache lock");
-        if let Some(c) = guard.as_ref() {
-            crate::db::file_info_save(c, path, mtime, size, &info);
-        }
-    }
+    let (store, stored) = (path.to_path_buf(), info.clone());
+    let _ = tokio::task::spawn_blocking(move || {
+        with_cache(|c| crate::db::file_info_save(c, &store, mtime, size, &stored));
+    })
+    .await;
     info
+}
+
+/// Runs `f` on the cache connection; `None` when there is no cache. A poisoned lock
+/// means a panic under it, and the cache only saves recomputation, so it is skipped.
+fn with_cache<T>(f: impl FnOnce(&rusqlite::Connection) -> T) -> Option<T> {
+    let guard = CACHE.lock().ok()?;
+    guard.as_ref().map(f)
 }
 
 async fn compute(path: &Path, mime: &str, is_dir: bool) -> String {
