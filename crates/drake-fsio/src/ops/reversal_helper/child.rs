@@ -124,19 +124,24 @@ fn run_reversal(
         )
     };
 
-    let executed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    // The scan runs before `Log::begin`, so a panic there has created no journal:
+    // it keeps the edit and names no journal beyond the one a retry already had.
+    let scanned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         #[cfg(feature = "test-hooks")]
         assert!(
             std::env::var_os("DRAKE_TEST_REVERSAL_PANIC").is_none(),
             "injected reversal panic"
         );
         transfer::scan(&scan_targets(&edit, direction), &progress);
-        if progress.is_cancelled() && retry.is_none() {
-            return Run::ScanCancelled(edit);
-        }
-        let (log, info) = reversal::execute(id, direction, edit, retry, Some(progress.clone()));
-        Run::Executed(log, info)
     }));
+    let executed = match scanned {
+        Err(panic) => Ok(Run::ScanPanicked(edit, panic_message(&*panic))),
+        Ok(()) if progress.is_cancelled() && retry.is_none() => Ok(Run::ScanCancelled(edit)),
+        Ok(()) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (log, info) = reversal::execute(id, direction, edit, retry, Some(progress.clone()));
+            Run::Executed(log, info)
+        })),
+    };
 
     #[cfg(feature = "test-hooks")]
     let _ = crate::ops::wayland_test::release_checkpoint("reversal");
@@ -146,6 +151,15 @@ fn run_reversal(
 
     let (park, event) = match executed {
         Ok(Run::ScanCancelled(edit)) => (Park::Wait, Event::Cancelled { edit }),
+        Ok(Run::ScanPanicked(edit, what)) => (
+            Park::No,
+            Event::Failed {
+                message: format!("reversal worker panicked: {what}"),
+                recovery_retained: retry.is_some(),
+                edit: Some(edit),
+                retry,
+            },
+        ),
         Ok(Run::Executed(Some(mut log), info)) if info.cancelled => {
             let journal_id = info.retry.unwrap_or(id);
             eprintln!("reversal cancelled; compensating journal {journal_id}");
@@ -290,6 +304,7 @@ impl CompensationSnapshot {
 #[allow(clippy::large_enum_variant)]
 enum Run {
     ScanCancelled(FileEdit),
+    ScanPanicked(FileEdit, String),
     Executed(Option<reversal::Log>, reversal::ResultInfo),
 }
 
@@ -301,12 +316,16 @@ enum Park {
     No,
 }
 
-fn panicked(panic: &(dyn std::any::Any + Send), retry: uuid::Uuid) -> Event {
-    let what = panic
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
         .downcast_ref::<&str>()
         .map(std::string::ToString::to_string)
         .or_else(|| panic.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "unknown panic".into());
+        .unwrap_or_else(|| "unknown panic".into())
+}
+
+fn panicked(panic: &(dyn std::any::Any + Send), retry: uuid::Uuid) -> Event {
+    let what = panic_message(panic);
     Event::Failed {
         message: format!("reversal worker panicked: {what}"),
         recovery_retained: true,

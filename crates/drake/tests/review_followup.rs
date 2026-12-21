@@ -722,9 +722,18 @@ mod reversal_child {
                 .await
             })
             .expect("a panicking child must not deadlock the parent");
+        // The panic fires before `Log::begin`: no journal exists to retry, and the
+        // edit stays in history.
         assert!(
-            matches!(result, ReversalResult::Failed { .. }),
-            "a panicked child reports Failed, got {result:?}"
+            matches!(
+                result,
+                ReversalResult::Failed {
+                    retry: None,
+                    edit: Some(_),
+                    ..
+                }
+            ),
+            "a child that panicked before its journal reports Failed without a retry, got {result:?}"
         );
     }
 }
