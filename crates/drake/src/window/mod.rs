@@ -303,14 +303,26 @@ fn launch_in_terminal(name: &str, exe: &Path, paths: &[PathBuf]) -> Result<(), S
         return Err(crate::strings::msg_no_terminal(name));
     };
     tracing::debug!(app = name, terminal = %term, exe = %exe.display(), "open-with: launching in terminal");
-    std::process::Command::new("setsid")
-        .arg(&term)
-        .arg("-e")
-        .arg(exe)
-        .args(paths)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| crate::strings::msg_open_with_failed(name, e))
+    spawn_reaped(
+        std::process::Command::new("setsid")
+            .arg(&term)
+            .arg("-e")
+            .arg(exe)
+            .args(paths),
+    )
+    .map_err(|e| crate::strings::msg_open_with_failed(name, e))
+}
+
+/// Starts a program Drake does not wait on, and reaps it in the background once it
+/// exits, so it never stays behind as a zombie for the rest of the session.
+fn spawn_reaped(cmd: &mut std::process::Command) -> std::io::Result<()> {
+    let mut child = cmd.spawn()?;
+    std::thread::Builder::new()
+        .name("drake-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        })?;
+    Ok(())
 }
 
 pub(crate) const ANIMATION_MARGIN: std::time::Duration = std::time::Duration::from_millis(50);
@@ -7914,7 +7926,14 @@ impl DrakeWindow {
             match res {
                 Ok(Probe::DirOk | Probe::DirNoPerm) => win.navigate(path),
                 Ok(Probe::File | Probe::Special) => {
-                    if let Err(e) = std::process::Command::new("xdg-open").arg(&path).spawn() {
+                    let opener = path.clone();
+                    let launched = crate::TOKIO
+                        .spawn_blocking(move || {
+                            spawn_reaped(std::process::Command::new("xdg-open").arg(&opener))
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+                    if let Err(e) = launched {
                         win.show_status_message(
                             &strings::msg_launch_failed(&path, &e.to_string()),
                             tracing::Level::WARN,
@@ -8409,6 +8428,40 @@ mod terminal_dir_tests {
 #[cfg(test)]
 mod page_navigation_tests {
     use super::*;
+
+    #[test]
+    fn a_launched_program_is_reaped_when_it_exits() {
+        let pid_file = std::env::temp_dir().join(format!("drake-reap-{}", std::process::id()));
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "echo $$ > \"$1\"", "sh"]).arg(&pid_file);
+        spawn_reaped(&mut cmd).expect("spawn");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+            {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the program never ran"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let _ = std::fs::remove_file(&pid_file);
+        let stat = std::path::PathBuf::from(format!("/proc/{pid}/stat"));
+        while std::time::Instant::now() < deadline {
+            if std::fs::read_to_string(&stat).is_err() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!(
+            "pid {pid} is still there: {:?}",
+            std::fs::read_to_string(&stat)
+        );
+    }
 
     fn settle() {
         let until = std::time::Instant::now() + std::time::Duration::from_millis(80);
