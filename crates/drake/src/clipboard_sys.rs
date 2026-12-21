@@ -6,23 +6,17 @@ use wl_clipboard_rs::paste::{self, ClipboardType, Seat};
 use crate::transfer_data::TransferData;
 
 pub fn read_contents(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    read_bounded(
-        std::fs::File::open(path)?,
-        crate::tuning::clipboard::COPY_CONTENTS_MIB * 1024 * 1024,
-    )
+    let mib = crate::tuning::clipboard::COPY_CONTENTS_MIB;
+    read_bounded(std::fs::File::open(path)?, mib * 1024 * 1024).and_then(|bytes| {
+        bytes.ok_or_else(|| std::io::Error::other(crate::strings::msg_copy_contents_too_large(mib)))
+    })
 }
 
-fn read_bounded(reader: impl Read, limit: usize) -> std::io::Result<Vec<u8>> {
+/// Reads at most `limit` bytes; `None` when the reader holds more.
+fn read_bounded(reader: impl Read, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
     reader.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        return Err(std::io::Error::other(
-            crate::strings::msg_copy_contents_too_large(
-                crate::tuning::clipboard::COPY_CONTENTS_MIB,
-            ),
-        ));
-    }
-    Ok(bytes)
+    Ok((bytes.len() <= limit).then_some(bytes))
 }
 
 pub fn write(data: &TransferData) -> Result<(), String> {
@@ -127,8 +121,10 @@ pub fn read_best() -> Result<Option<TransferData>, String> {
         e.to_string()
     })?;
 
-    let mut data = Vec::new();
-    pipe.read_to_end(&mut data).map_err(|e| e.to_string())?;
+    let mib = crate::tuning::clipboard::PASTE_MIB;
+    let data = read_bounded(&mut pipe, mib * 1024 * 1024)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| crate::strings::msg_paste_too_large(mib))?;
     tracing::debug!(
         "clipboard::read_best — read {} bytes for '{mime}'",
         data.len()
@@ -163,8 +159,15 @@ mod bounded_tests {
     use super::*;
     #[test]
     fn contents_limit_checks_actual_bytes() {
-        assert_eq!(read_bounded(&b"abcd"[..], 4).unwrap(), b"abcd");
-        assert!(read_bounded(&b"abcde"[..], 4).is_err());
-        assert!(read_bounded(std::io::repeat(0), 4).is_err());
+        assert_eq!(
+            read_bounded(&b"abcd"[..], 4).unwrap(),
+            Some(b"abcd".to_vec())
+        );
+        assert_eq!(read_bounded(&b"abcde"[..], 4).unwrap(), None);
+        assert_eq!(
+            read_bounded(std::io::repeat(0), 4).unwrap(),
+            None,
+            "an endless offer stops at the limit"
+        );
     }
 }

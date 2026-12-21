@@ -637,6 +637,9 @@ pub const MSG_NOTHING_LEFT_TO_UNDO: &str = "nothing left to undo";
 pub fn msg_copy_contents_too_large(mib: usize) -> String {
     format!("Copy Contents is limited to {mib} MiB")
 }
+pub fn msg_paste_too_large(mib: usize) -> String {
+    format!("The clipboard holds more than the {mib} MiB a paste accepts")
+}
 pub fn msg_drop_image_too_large(mib: usize) -> String {
     format!("A dropped image is limited to {mib} MiB")
 }

@@ -116,6 +116,7 @@ file_manager1_idle = { type = "ms", value = 10000, doc = "How long the FileManag
 
 [clipboard]
 copy_contents_mib = { type = "usize", value = 16, doc = "Largest file Copy Contents puts on the clipboard." }
+paste_mib = { type = "usize", value = 256, doc = "Largest clipboard offer a paste reads; a larger one is refused with a message." }
 
 [perf]
 span_report_ms = { type = "f64", value = 1.0, doc = "Spans/effects at least this long are logged under drake::perf (DRAKE_PERF_MIN_MS overrides at runtime)." }
