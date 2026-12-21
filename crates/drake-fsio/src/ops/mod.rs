@@ -6,6 +6,7 @@ pub mod durability;
 pub mod edit;
 pub mod frame;
 pub mod journal_claim;
+pub mod link_edit;
 pub mod messages;
 pub mod mutate_helper;
 pub mod recovery;

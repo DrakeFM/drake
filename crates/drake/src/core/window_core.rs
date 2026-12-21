@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use tokio::sync::broadcast;
@@ -627,6 +627,30 @@ fn mutation_changes(commit: &crate::core::effect::MutationCommit) -> Vec<PathCha
                 path: link_path.clone(),
             }]
         }
+        MC::LinkReplaced {
+            dir,
+            old_name,
+            new_name,
+            ..
+        } => link_replaced_changes(&dir.join(old_name), &dir.join(new_name)),
+    }
+}
+
+/// A replaced link is a new entry: a kept name is created again so its row
+/// shows the new target, a new name leaves the old one.
+fn link_replaced_changes(from: &Path, to: &Path) -> Vec<PathChange> {
+    let created = PathChange::Created {
+        path: to.to_path_buf(),
+    };
+    if from == to {
+        vec![created]
+    } else {
+        vec![
+            PathChange::Left {
+                path: from.to_path_buf(),
+            },
+            created,
+        ]
     }
 }
 
@@ -717,6 +741,19 @@ fn reversal_changes(edit: &ops_edit::FileEdit, undo: bool) -> Vec<PathChange> {
                 created(link_path)
             }]
         }
+        E::LinkReplaced {
+            dir,
+            old_name,
+            new_name,
+            ..
+        } => {
+            let (old, new) = (dir.join(old_name), dir.join(new_name));
+            if undo {
+                link_replaced_changes(&new, &old)
+            } else {
+                link_replaced_changes(&old, &new)
+            }
+        }
     }
 }
 
@@ -727,6 +764,7 @@ fn mutation_committed_paths(commit: &crate::core::effect::MutationCommit) -> Vec
         MC::Mkdir { path } | MC::Touch { path } => vec![path.clone()],
         MC::Symlink { link_path, .. } | MC::Hardlink { link_path, .. } => vec![link_path.clone()],
         MC::Rename { dir, new, .. } => vec![dir.join(new)],
+        MC::LinkReplaced { dir, new_name, .. } => vec![dir.join(new_name)],
     }
 }
 
@@ -739,6 +777,7 @@ fn mutation_file_op(commit: &crate::core::effect::MutationCommit) -> FileOp {
         MC::Touch { .. } => FileOp::Touch,
         MC::Symlink { .. } => FileOp::Symlink,
         MC::Hardlink { .. } => FileOp::Hardlink,
+        MC::LinkReplaced { .. } => FileOp::EditLink,
     }
 }
 
@@ -943,6 +982,17 @@ fn edit_path_changes(edit: &FileEdit, forward: bool) -> (Vec<(PathBuf, PathBuf)>
         FileEdit::Rename { dir, old, new } => {
             let (a, b) = (dir.join(old), dir.join(new));
             moved.push(if forward { (a, b) } else { (b, a) });
+        }
+        FileEdit::LinkReplaced {
+            dir,
+            old_name,
+            new_name,
+            ..
+        } => {
+            if old_name != new_name {
+                let (a, b) = (dir.join(old_name), dir.join(new_name));
+                moved.push(if forward { (a, b) } else { (b, a) });
+            }
         }
         FileEdit::Trash { src } if forward => deleted.push(src.clone()),
         FileEdit::TrashBatch { srcs } if forward => deleted.extend(srcs.iter().cloned()),

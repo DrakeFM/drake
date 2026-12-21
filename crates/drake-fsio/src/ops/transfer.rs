@@ -2178,7 +2178,10 @@ mod tests {
             copy_replay(&link, &backup, TransferOpts::default())
                 .unwrap_or_else(|e| panic!("{target:?}: {e}"));
             let meta = std::fs::symlink_metadata(&backup).unwrap();
-            assert!(meta.file_type().is_symlink(), "{target:?} copied as its target");
+            assert!(
+                meta.file_type().is_symlink(),
+                "{target:?} copied as its target"
+            );
             assert_eq!(std::fs::read_link(&backup).unwrap().as_os_str(), target);
         }
         let _ = std::fs::remove_dir_all(&root);

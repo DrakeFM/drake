@@ -203,6 +203,27 @@ fn run_driver(argv: &[std::ffi::OsString]) -> io::Result<()> {
         transfer::{LeafResult, Progress, TransferOpts},
         undo::Direction,
     };
+    // A link edit in the fixture root: `link` → `old-target` becomes `link`
+    // → `../new-target` (same), or `old` becomes `new` (rename).
+    let link_names = |action: &str| {
+        if action.ends_with("same") {
+            ("link", "link")
+        } else {
+            ("old", "new")
+        }
+    };
+    if let Some(case) = action.strip_prefix("link-forward-") {
+        let (old, new) = link_names(case);
+        enable_job(id);
+        let swap = super::link_edit::LinkSwap {
+            dir: root,
+            from: std::ffi::OsStr::new(old),
+            from_target: Path::new("old-target"),
+            to: std::ffi::OsStr::new(new),
+            to_target: Path::new("../new-target"),
+        };
+        return super::link_edit::replace_link(&swap, &id.to_string(), |_| Ok(()));
+    }
     let source = root.join("src/file");
     let dest = root.join("dst");
     let store = root.join("original-staging");
@@ -279,6 +300,20 @@ fn run_driver(argv: &[std::ffi::OsString]) -> io::Result<()> {
             Direction::Undo,
             JobKind::Copy,
         ),
+        "link-undo-same" | "link-undo-rename" => {
+            let (old, new) = link_names(action);
+            (
+                FileEdit::LinkReplaced {
+                    dir: root.to_path_buf(),
+                    old_name: old.into(),
+                    old_target: "old-target".into(),
+                    new_name: new.into(),
+                    new_target: "../new-target".into(),
+                },
+                Direction::Undo,
+                JobKind::Copy,
+            )
+        }
         _ => return Err(io::Error::other("unknown reversal fixture")),
     };
     enable_job(id);

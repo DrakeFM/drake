@@ -105,6 +105,15 @@ pub enum FileEdit {
         data: std::sync::Arc<Vec<u8>>,
         created: Cell<bool>,
     },
+    /// The symbolic link `dir/old_name` → `old_target` became
+    /// `dir/new_name` → `new_target` (either may be unchanged, not both).
+    LinkReplaced {
+        dir: PathBuf,
+        old_name: OsString,
+        old_target: PathBuf,
+        new_name: OsString,
+        new_target: PathBuf,
+    },
 }
 
 impl std::fmt::Display for FileEdit {
@@ -163,6 +172,22 @@ impl std::fmt::Display for FileEdit {
             FileEdit::PastedBytes { path, data, .. } => {
                 write!(f, "paste {} bytes → {}", data.len(), path.display())
             }
+            // Debug quoting keeps leading/trailing whitespace in names visible.
+            #[allow(clippy::unnecessary_debug_formatting)]
+            FileEdit::LinkReplaced {
+                dir,
+                old_name,
+                new_name,
+                new_target,
+                ..
+            } => write!(
+                f,
+                "edit link {:?} → {:?} ({}) in {}",
+                old_name,
+                new_name,
+                new_target.display(),
+                dir.display()
+            ),
         }
     }
 }
@@ -212,6 +237,59 @@ impl FileEdit {
             Self::Hardlink {
                 target, link_path, ..
             } => vec![target.clone(), link_path.clone()],
+            Self::LinkReplaced {
+                dir,
+                old_name,
+                new_name,
+                ..
+            } => {
+                let mut paths = vec![dir.join(old_name)];
+                if new_name != old_name {
+                    paths.push(dir.join(new_name));
+                }
+                paths
+            }
+        }
+    }
+
+    /// Replaces the link from `forward`'s old state to its new one, or back.
+    fn replace_link(&self, forward: bool) -> io::Result<()> {
+        let Self::LinkReplaced {
+            dir,
+            old_name,
+            old_target,
+            new_name,
+            new_target,
+        } = self
+        else {
+            return Err(io::Error::other("not a link edit"));
+        };
+        let swap = if forward {
+            super::link_edit::LinkSwap {
+                dir,
+                from: old_name,
+                from_target: old_target,
+                to: new_name,
+                to_target: new_target,
+            }
+        } else {
+            super::link_edit::LinkSwap {
+                dir,
+                from: new_name,
+                from_target: new_target,
+                to: old_name,
+                to_target: old_target,
+            }
+        };
+        if super::reversal::active() {
+            // Inside the reversal's step: the temporary link carries the
+            // reversal's id and is journaled before it exists, so recovery
+            // removes it.
+            let tag = super::reversal::part_id()
+                .ok_or_else(|| io::Error::other("link edit outside a reversal step"))?;
+            super::link_edit::replace_link(&swap, &tag, super::reversal::intend_part)
+        } else {
+            super::link_edit::replace_link(&swap, &uuid::Uuid::new_v4().to_string(), |_| Ok(()))
         }
     }
 
@@ -334,6 +412,7 @@ impl FileEdit {
                 }
                 r
             }
+            FileEdit::LinkReplaced { .. } => self.replace_link(true),
         }
     }
 
@@ -410,7 +489,7 @@ impl FileEdit {
                         self.revert_unjournaled()
                     });
                 }
-                Self::MkDir { .. } => {
+                Self::MkDir { .. } | Self::LinkReplaced { .. } => {
                     return super::reversal::io_step(self.lock_paths(), || {
                         self.revert_unjournaled()
                     })
@@ -491,6 +570,7 @@ impl FileEdit {
                 }
                 remove_created_entry(link_path)
             }
+            FileEdit::LinkReplaced { .. } => self.replace_link(false),
         }
     }
 }
@@ -1334,6 +1414,19 @@ pub fn committed_mutation_edit(commit: drake_core::effect::MutationCommit) -> Fi
             target,
             link_path,
             created: Cell::new(true),
+        },
+        MC::LinkReplaced {
+            dir,
+            old_name,
+            old_target,
+            new_name,
+            new_target,
+        } => FileEdit::LinkReplaced {
+            dir,
+            old_name,
+            old_target,
+            new_name,
+            new_target,
         },
     }
 }

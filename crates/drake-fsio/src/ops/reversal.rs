@@ -496,6 +496,7 @@ impl Journal {
                             | "PastedBytes"
                             | "Symlink"
                             | "Hardlink"
+                            | "LinkReplaced"
                     )
                 ) {
                     return Err(error("unknown reversal edit variant"));
@@ -3129,6 +3130,14 @@ fn describe_edit(edit: &FileEdit) -> serde_json::Value {
             json!({"variant": if matches!(edit, FileEdit::Symlink { .. }) { "Symlink" } else { "Hardlink" },
                 "target": raw(target), "link_path": raw(link_path), "created": created.get()})
         }
+        FileEdit::LinkReplaced {
+            dir,
+            old_name,
+            old_target,
+            new_name,
+            new_target,
+        } => json!({"variant": "LinkReplaced", "dir": raw(dir), "old_name": old_name.as_bytes(),
+            "old_target": raw(old_target), "new_name": new_name.as_bytes(), "new_target": raw(new_target)}),
     }
 }
 
@@ -4177,6 +4186,88 @@ mod tests {
         f.recover(&j, false).unwrap();
         assert_eq!(fs::read_link(link).unwrap(), target);
         assert_eq!(fs::read(target).unwrap(), b"untouched");
+    }
+
+    fn link_edit(f: &Fixture, old: &str, new: &str) -> FileEdit {
+        FileEdit::LinkReplaced {
+            dir: f.0.clone(),
+            old_name: old.into(),
+            old_target: "old-target".into(),
+            new_name: new.into(),
+            new_target: "../new-target".into(),
+        }
+    }
+
+    fn entries(f: &Fixture) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(&f.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "data")
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn link_edit_undo_and_redo_replace_the_link_both_ways() {
+        for (old, new) in [("link", "link"), ("old", "new")] {
+            let f = Fixture::new();
+            std::os::unix::fs::symlink("../new-target", f.p(new)).unwrap();
+            let r = run(
+                Uuid::new_v4(),
+                Direction::Undo,
+                link_edit(&f, old, new),
+                None,
+            );
+            assert_eq!(r.breakage, Breakage::None, "{:?}", r.message);
+            assert_eq!(fs::read_link(f.p(old)).unwrap(), Path::new("old-target"));
+            assert_eq!(entries(&f), [old], "undo of {old} → {new}");
+            let r = run(
+                Uuid::new_v4(),
+                Direction::Redo,
+                link_edit(&f, old, new),
+                None,
+            );
+            assert_eq!(r.breakage, Breakage::None, "{:?}", r.message);
+            assert_eq!(fs::read_link(f.p(new)).unwrap(), Path::new("../new-target"));
+            assert_eq!(entries(&f), [new], "redo of {old} → {new}");
+        }
+    }
+
+    #[test]
+    fn link_edit_undo_recovery_restores_the_links_before_it() {
+        for (old, new) in [("link", "link"), ("old", "new")] {
+            let f = Fixture::new();
+            std::os::unix::fs::symlink("../new-target", f.p(new)).unwrap();
+            let mut edit = link_edit(&f, old, new);
+            let j = f.abandoned(Direction::Undo, &mut edit);
+            assert_eq!(fs::read_link(f.p(old)).unwrap(), Path::new("old-target"));
+            f.recover(&j, false).unwrap();
+            assert_eq!(
+                fs::read_link(f.p(new)).unwrap(),
+                Path::new("../new-target"),
+                "compensation restores the link as it was before the undo"
+            );
+            assert_eq!(entries(&f), [new], "{old} → {new}");
+        }
+    }
+
+    #[test]
+    fn link_edit_undo_refuses_a_link_changed_since() {
+        let f = Fixture::new();
+        std::os::unix::fs::symlink("someone-else", f.p("new")).unwrap();
+        let r = run(
+            Uuid::new_v4(),
+            Direction::Undo,
+            link_edit(&f, "old", "new"),
+            None,
+        );
+        assert_ne!(r.breakage, Breakage::None);
+        assert_eq!(
+            fs::read_link(f.p("new")).unwrap(),
+            Path::new("someone-else")
+        );
+        assert_eq!(entries(&f), ["new"]);
     }
 
     #[test]

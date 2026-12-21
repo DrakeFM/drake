@@ -196,4 +196,5 @@ pub enum FileOp {
     Symlink,
     Hardlink,
     PasteBytes,
+    EditLink,
 }

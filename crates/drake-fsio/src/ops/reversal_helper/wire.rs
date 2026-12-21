@@ -179,6 +179,7 @@ const E_TOUCH: u8 = 6;
 const E_SYMLINK: u8 = 7;
 const E_HARDLINK: u8 = 8;
 const E_PASTED_BYTES: u8 = 9;
+const E_LINK_REPLACED: u8 = 10;
 
 // A length past u32 makes the payload exceed the frame limit, which write_msg refuses,
 // or the journal limit, which `Log::append` refuses.
@@ -258,6 +259,20 @@ fn put_edit(buf: &mut Vec<u8>, edit: &FileEdit) {
             put_bytes(buf, data);
             put_bool(buf, created.get());
         }
+        FileEdit::LinkReplaced {
+            dir,
+            old_name,
+            old_target,
+            new_name,
+            new_target,
+        } => {
+            buf.push(E_LINK_REPLACED);
+            put_path(buf, dir);
+            put_osstr(buf, old_name);
+            put_path(buf, old_target);
+            put_osstr(buf, new_name);
+            put_path(buf, new_target);
+        }
     }
 }
 
@@ -308,8 +323,42 @@ fn get_edit(c: &mut Cursor) -> io::Result<FileEdit> {
             data: Arc::new(c.bytes()?.to_vec()),
             created: Cell::new(c.bool()?),
         },
+        E_LINK_REPLACED => {
+            let edit = FileEdit::LinkReplaced {
+                dir: c.path()?,
+                old_name: c.osstr()?,
+                old_target: c.path()?,
+                new_name: c.osstr()?,
+                new_target: c.path()?,
+            };
+            validate_link_edit(&edit)?;
+            edit
+        }
         other => return Err(invalid(format!("unknown edit variant {other}"))),
     })
+}
+
+/// A decoded link edit names one link in one folder: both names a single
+/// path component, both targets non-empty, and something changed.
+fn validate_link_edit(edit: &FileEdit) -> io::Result<()> {
+    let FileEdit::LinkReplaced {
+        dir,
+        old_name,
+        old_target,
+        new_name,
+        new_target,
+    } = edit
+    else {
+        return Ok(());
+    };
+    let names =
+        crate::ops::link_edit::valid_name(old_name) && crate::ops::link_edit::valid_name(new_name);
+    let targets = !old_target.as_os_str().is_empty() && !new_target.as_os_str().is_empty();
+    let changed = old_name != new_name || old_target != new_target;
+    if dir.as_os_str().is_empty() || !names || !targets || !changed {
+        return Err(invalid("invalid link edit"));
+    }
+    Ok(())
 }
 
 pub(crate) fn encode_edit(edit: &FileEdit) -> Vec<u8> {
@@ -669,7 +718,56 @@ mod tests {
                 data: Arc::new(vec![0u8, 0xff, 0x00, 0x42]),
                 created: Cell::new(true),
             },
+            link_edit(b"\xffold", b"../t\xfe", b"new", b"/abs"),
         ]
+    }
+
+    fn link_edit(old: &[u8], old_target: &[u8], new: &[u8], new_target: &[u8]) -> FileEdit {
+        let os = |b: &[u8]| std::ffi::OsStr::from_bytes(b).to_os_string();
+        FileEdit::LinkReplaced {
+            dir: weird(),
+            old_name: os(old),
+            old_target: os(old_target).into(),
+            new_name: os(new),
+            new_target: os(new_target).into(),
+        }
+    }
+
+    #[test]
+    fn a_decoded_link_edit_names_one_link_and_a_change() {
+        for (e, why) in [
+            (link_edit(b"", b"t", b"n", b"u"), "empty old name"),
+            (
+                link_edit(b"a", b"t", b"x/y", b"u"),
+                "a path as the new name",
+            ),
+            (link_edit(b"a", b"t", b"..", b"u"), "dot-dot"),
+            (link_edit(b"a", b"", b"b", b"u"), "empty old target"),
+            (link_edit(b"a", b"t", b"b", b""), "empty new target"),
+            (link_edit(b"a", b"t", b"a", b"t"), "nothing changed"),
+        ] {
+            assert!(decode_edit(&edit_bytes(&e)).is_err(), "{why} decoded");
+        }
+        let raw = |b: &[u8]| std::ffi::OsStr::from_bytes(b).to_os_string();
+        let e = FileEdit::LinkReplaced {
+            dir: weird(),
+            old_name: raw(b"\xfe"),
+            old_target: raw(b"\xfd").into(),
+            new_name: raw(b"\xfe"),
+            new_target: raw(b"t\xfc").into(),
+        };
+        let FileEdit::LinkReplaced {
+            old_name,
+            old_target,
+            new_target,
+            ..
+        } = decode_edit(&edit_bytes(&e)).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(old_name.as_bytes(), b"\xfe");
+        assert_eq!(old_target.as_os_str().as_bytes(), b"\xfd");
+        assert_eq!(new_target.as_os_str().as_bytes(), b"t\xfc");
     }
 
     fn edit_bytes(e: &FileEdit) -> Vec<u8> {

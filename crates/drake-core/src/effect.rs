@@ -122,6 +122,13 @@ pub enum MutationCommit {
         target: PathBuf,
         link_path: PathBuf,
     },
+    LinkReplaced {
+        dir: PathBuf,
+        old_name: OsString,
+        old_target: PathBuf,
+        new_name: OsString,
+        new_target: PathBuf,
+    },
 }
 
 #[derive(Debug)]

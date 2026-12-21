@@ -1237,6 +1237,115 @@ mod crash {
             }
         }
     }
+    /// The symlinks in the fixture root with their targets, the temporary
+    /// `.….drake-….part` links included.
+    fn links(f: &Fixture) -> Vec<(String, String)> {
+        let mut links: Vec<(String, String)> = fs::read_dir(&f.0)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_type().unwrap().is_symlink())
+            .map(|e| {
+                let target = fs::read_link(e.path()).unwrap();
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    target.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        links.sort();
+        links
+    }
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect()
+    }
+    #[test]
+    fn killed_link_edit_forward_keeps_every_link() {
+        const OLD: &str = "old-target";
+        const NEW: &str = "../new-target";
+        for (case, point) in [
+            ("same", "link-temp-created"),
+            ("same", "link-exchanged"),
+            ("rename", "link-temp-created"),
+            ("rename", "link-renamed"),
+        ] {
+            let f = Fixture::new();
+            let id = uuid::Uuid::new_v4();
+            let (old, new) = if case == "same" { ("link", "link") } else { ("old", "new") };
+            std::os::unix::fs::symlink(OLD, f.path(old)).unwrap();
+            let temp = format!(".{new}.drake-{id}.part");
+            let gate = Gate::new(point, None, 1, id);
+            let mut child = Driver::start(&f, &gate, "--test-reversal", &format!("link-forward-{case}"));
+            let _blocked = gate.reached(child.child.id());
+            child.kill_and_reap();
+            // No journal for a forward mutation: what the kill leaves is final,
+            // and every state keeps a link the user had or the new one.
+            let expected = match (case, point) {
+                ("same", "link-temp-created") => vec![(temp.as_str(), NEW), ("link", OLD)],
+                ("same", _) => vec![(temp.as_str(), OLD), ("link", NEW)],
+                ("rename", "link-temp-created") => vec![(temp.as_str(), NEW), ("old", OLD)],
+                _ => vec![("new", NEW), ("old", OLD)],
+            };
+            let mut expected = pairs(&expected);
+            expected.sort();
+            assert_eq!(links(&f), expected, "{case} killed at {point}");
+            scan(&f, id, 0);
+        }
+    }
+    #[test]
+    fn killed_link_edit_undo_recovers_or_retains_without_losing_a_link() {
+        const OLD: &str = "old-target";
+        const NEW: &str = "../new-target";
+        for case in ["same", "rename"] {
+            let swapped = if case == "same" { "link-exchanged" } else { "link-renamed" };
+            for (point, action) in [
+                ("link-temp-created", "revert"),
+                (swapped, "retained"),
+                ("reversal-observed", "revert"),
+                ("reversal-observed", "keep"),
+            ] {
+                let f = Fixture::new();
+                let id = uuid::Uuid::new_v4();
+                let (old, new) = if case == "same" { ("link", "link") } else { ("old", "new") };
+                std::os::unix::fs::symlink(NEW, f.path(new)).unwrap();
+                let gate = Gate::new(point, None, 1, id);
+                let mut child =
+                    Driver::start(&f, &gate, "--test-reversal", &format!("link-undo-{case}"));
+                let _blocked = gate.reached(child.child.id());
+                scan(&f, id, 0);
+                child.kill_and_reap();
+                scan(&f, id, 1);
+                let why = format!("{case} killed at {point}, {action}");
+                match action {
+                    "revert" => {
+                        recovered(&f, id, "revert");
+                        assert_eq!(links(&f), pairs(&[(new, NEW)]), "{why}");
+                    }
+                    "keep" => {
+                        recovered(&f, id, "keep");
+                        assert_eq!(links(&f), pairs(&[(old, OLD)]), "{why}");
+                    }
+                    _ => {
+                        // Killed between the swap and its Observed record: the
+                        // new link's identity is unrecorded, so recovery cannot
+                        // tell it from a foreign change and keeps the backup.
+                        retained(&f, id, "revert");
+                        let staging = journal(&f, id).with_extension("reversal");
+                        let backed_up = fs::read_dir(&staging).unwrap().any(|e| {
+                            let e = e.unwrap();
+                            e.file_type().unwrap().is_symlink()
+                                && fs::read_link(e.path()).unwrap() == Path::new(NEW)
+                        });
+                        assert!(backed_up, "{why}: the link before the undo is backed up");
+                        assert!(
+                            links(&f).iter().any(|(n, t)| n == old && t == OLD),
+                            "{why}: {:?}",
+                            links(&f)
+                        );
+                    }
+                }
+            }
+        }
+    }
     fn directory_reversal_fixture(f: &Fixture) {
         fs::create_dir_all(f.path("src/tree/sub")).unwrap();
         fs::create_dir_all(f.path("dst/tree")).unwrap();
