@@ -1,14 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::core::path::{absolutize, probe_candidate, Probe};
-
-pub fn resolve_for_open(candidate: Option<&Path>) -> (PathBuf, Option<String>) {
-    let Some(raw) = candidate else {
-        return (home_or_root().0, None);
-    };
-    let path = absolutize(raw);
-    classify_probe(&path, probe_candidate(&path))
-}
+use crate::core::path::Probe;
 
 pub fn classify_probe(path: &Path, probe: Probe) -> (PathBuf, Option<String>) {
     match probe {
@@ -62,11 +54,6 @@ pub fn classify_open(path: &Path, probe: Probe) -> (PathBuf, Option<PathBuf>, Op
             (dir, None, warning)
         }
     }
-}
-
-pub fn resolve_for_navigate(candidate: &Path) -> Result<PathBuf, String> {
-    let candidate = absolutize(candidate);
-    classify_navigate(&candidate, probe_candidate(&candidate))
 }
 
 pub fn home_candidate() -> PathBuf {
