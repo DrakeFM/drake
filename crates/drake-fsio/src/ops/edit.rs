@@ -1509,12 +1509,32 @@ fn restore_from_trash_dir(trash_dir: &std::path::Path, original: &PathBuf) -> io
                 ino: m.ino(),
             });
         }
-        fs::rename(&trashed, original)?;
-        fs::remove_file(&info_path).ok();
+        rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            &trashed,
+            rustix::fs::CWD,
+            original,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .map_err(|e| {
+            if e == rustix::io::Errno::EXIST {
+                io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} is occupied; restore refused", original.display()),
+                )
+            } else {
+                io::Error::from(e)
+            }
+        })?;
+        super::durability::sync_rename(&trashed, original)?;
+        match fs::remove_file(&info_path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => (),
+        }
         for o in orphans {
             fs::remove_file(o).ok();
         }
-        return Ok(());
+        return super::durability::sync_parent(&info_path);
     }
 
     let had_orphans = !orphans.is_empty();
@@ -2299,6 +2319,30 @@ mod tests {
         assert!(info.join("big.trashinfo").exists());
         assert!(fs::symlink_metadata(info.join("linked.trashinfo")).is_ok());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unjournaled_trash_restore_never_replaces_an_occupant() {
+        let top = scratch("trash-occupant");
+        fs::create_dir_all(top.join("sub")).unwrap();
+        let trash = topdir_trash(
+            &top,
+            ".Trash-1000",
+            "a.txt",
+            "sub/a.txt",
+            "2026-11-10T10:00:00",
+        );
+        let original = top.join("sub/a.txt");
+        fs::write(&original, "occupant").unwrap();
+        assert!(!super::super::reversal::active());
+        assert!(restore_from_trash_dir(&trash, &original).is_err());
+        assert_eq!(fs::read_to_string(&original).unwrap(), "occupant");
+        assert_eq!(
+            fs::read_to_string(trash.join("files/a.txt")).unwrap(),
+            "contents of sub/a.txt"
+        );
+        assert!(trash.join("info/a.txt.trashinfo").exists());
+        let _ = fs::remove_dir_all(&top);
     }
 
     #[test]
