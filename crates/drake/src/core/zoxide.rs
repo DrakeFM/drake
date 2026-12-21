@@ -348,8 +348,25 @@ mod tests {
     fn stand_in() -> &'static std::path::Path {
         static STAND_IN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
         STAND_IN.get_or_init(|| {
-            let dir =
-                std::env::temp_dir().join(format!("drake-zoxide-stand-in-{}", std::process::id()));
+            // The stand-in lives as long as its test process; earlier
+            // processes' stand-ins are removed here.
+            let prefix = "drake-zoxide-stand-in-";
+            for entry in std::fs::read_dir(std::env::temp_dir())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let name = entry.file_name();
+                let ended = name
+                    .to_str()
+                    .and_then(|n| n.strip_prefix(prefix))
+                    .and_then(|pid| pid.parse::<u32>().ok())
+                    .is_some_and(|pid| !std::path::Path::new(&format!("/proc/{pid}")).exists());
+                if ended {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+            let dir = std::env::temp_dir().join(format!("{prefix}{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join("zoxide");
             std::fs::write(&path, "#!/bin/sh\n. \"$(dirname \"$0\")/behavior\"\n").unwrap();

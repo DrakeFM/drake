@@ -1,5 +1,7 @@
 pub mod headless;
 pub mod ops;
+#[cfg(test)]
+mod scratch;
 pub mod write_lock;
 
 // Generated from tuning.toml; literals are emitted as written there.

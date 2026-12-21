@@ -2190,7 +2190,7 @@ mod tests {
             trace,
             vec![
                 TestEvent::Barrier(part_path(&target, "test-job")),
-                TestEvent::Barrier(root.clone()),
+                TestEvent::Barrier(root.to_path_buf()),
             ]
         );
         assert_eq!(std::fs::read(&target).unwrap(), b"payload");
@@ -2201,7 +2201,8 @@ mod tests {
     fn published_name_barrier_precedes_committed_leaf_record() {
         use crate::ops::durability::{TestEvent, TestProbe};
         use crate::ops::recovery::RecoveryLog;
-        let root = tmpdir().join(uuid::Uuid::new_v4().to_string());
+        let scratch = tmpdir();
+        let root = scratch.join("root");
         std::fs::create_dir(&root).unwrap();
         let src = root.join("source");
         let dest = root.join("dest");
@@ -2254,7 +2255,8 @@ mod tests {
     fn merge_batches_names_before_delete_plan_and_orders_each_unlink() {
         use crate::ops::durability::{TestEvent, TestProbe};
         use crate::ops::recovery::RecoveryLog;
-        let root = tmpdir().join(uuid::Uuid::new_v4().to_string());
+        let scratch = tmpdir();
+        let root = scratch.join("root");
         std::fs::create_dir(&root).unwrap();
         let src = root.join("tree");
         let dest = root.join("dest");
@@ -2320,7 +2322,8 @@ mod tests {
     #[test]
     fn move_post_rename_barrier_failure_retains_sole_copy() {
         use crate::ops::durability::TestProbe;
-        let root = tmpdir().join(uuid::Uuid::new_v4().to_string());
+        let scratch = tmpdir();
+        let root = scratch.join("root");
         std::fs::create_dir(&root).unwrap();
         let src = root.join("source");
         let dest = root.join("dest");
@@ -2357,7 +2360,8 @@ mod tests {
     #[test]
     fn moved_directory_barrier_failure_recovers_all_children() {
         use crate::ops::durability::TestProbe;
-        let root = tmpdir().join(uuid::Uuid::new_v4().to_string());
+        let scratch = tmpdir();
+        let root = scratch.join("root");
         std::fs::create_dir(&root).unwrap();
         let src = root.join("tree");
         let dest = root.join("dest");
@@ -2397,7 +2401,8 @@ mod tests {
     #[test]
     fn unlink_barrier_failure_keeps_live_deletion_without_done_record() {
         use crate::ops::durability::TestProbe;
-        let root = tmpdir().join(uuid::Uuid::new_v4().to_string());
+        let scratch = tmpdir();
+        let root = scratch.join("root");
         std::fs::create_dir(&root).unwrap();
         let src = root.join("source");
         std::fs::write(&src, b"data").unwrap();
@@ -2634,12 +2639,8 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    fn tmpdir() -> PathBuf {
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let p =
-            std::env::temp_dir().join(format!("drake-transfer-test-{}-{}", std::process::id(), n));
-        std::fs::create_dir_all(&p).unwrap();
-        p
+    fn tmpdir() -> crate::scratch::Scratch {
+        crate::scratch::Scratch::new("drake-transfer-test")
     }
 
     #[test]

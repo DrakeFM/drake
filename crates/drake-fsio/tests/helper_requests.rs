@@ -36,12 +36,34 @@ fn run(mode: &str, input: &[u8], home: &Path) -> Vec<u8> {
     child.wait_with_output().expect("child output").stdout
 }
 
-/// A fresh fixture folder under Cargo's target tmp dir.
-fn fixture(name: &str) -> PathBuf {
+/// A fresh fixture folder under Cargo's target tmp dir, removed with its guard.
+struct Fixture(PathBuf);
+
+impl std::ops::Deref for Fixture {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for Fixture {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fixture(name: &str) -> Fixture {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("helper-requests-{name}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).expect("fixture dir");
-    root
+    Fixture(root)
 }
 
 fn field(out: &mut Vec<u8>, bytes: &[u8]) {

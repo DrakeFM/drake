@@ -1776,9 +1776,8 @@ mod tests {
 
     #[test]
     fn journal_survives_crash_and_finish_removes_it() {
-        let tmp = std::env::temp_dir().join(format!("drake-recovery-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        set_jobs_base_for_test(tmp.clone());
+        let tmp = crate::scratch::Scratch::new("drake-recovery");
+        set_jobs_base_for_test(tmp.to_path_buf());
 
         let crashed = Uuid::new_v4();
         let mut log = RecoveryLog::begin(crashed, JobKind::Copy);
@@ -1975,9 +1974,8 @@ mod tests {
 
     #[test]
     fn journal_v3_roundtrips_provenance_and_tabbed_names() {
-        let tmp = std::env::temp_dir().join(format!("drake-recovery-v2-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        set_jobs_base_for_test(tmp.clone());
+        let tmp = crate::scratch::Scratch::new("drake-recovery-v2");
+        set_jobs_base_for_test(tmp.to_path_buf());
 
         let id = Uuid::new_v4();
         let mut log = RecoveryLog::begin(id, JobKind::Copy);
@@ -2034,9 +2032,8 @@ mod tests {
 
     #[test]
     fn finish_keeps_staging_for_undo_rolled_back_sweeps_it() {
-        let tmp = std::env::temp_dir().join(format!("drake-recovery-keep-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        set_jobs_base_for_test(tmp.clone());
+        let tmp = crate::scratch::Scratch::new("drake-recovery-keep");
+        set_jobs_base_for_test(tmp.to_path_buf());
 
         let a = Uuid::new_v4();
         let log = RecoveryLog::begin(a, JobKind::Copy);
@@ -2061,9 +2058,8 @@ mod tests {
 
     #[test]
     fn journal_v1_backcompat_parses_as_created() {
-        let tmp = std::env::temp_dir().join(format!("drake-recovery-v1-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        set_jobs_base_for_test(tmp.clone());
+        let tmp = crate::scratch::Scratch::new("drake-recovery-v1");
+        set_jobs_base_for_test(tmp.to_path_buf());
         let dir = jobs_dir_for_test();
 
         let id = Uuid::new_v4();
@@ -2080,9 +2076,8 @@ mod tests {
 
     #[test]
     fn live_journal_is_skipped_until_finished() {
-        let tmp = std::env::temp_dir().join(format!("drake-recovery-live-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        set_jobs_base_for_test(tmp.clone());
+        let tmp = crate::scratch::Scratch::new("drake-recovery-live");
+        set_jobs_base_for_test(tmp.to_path_buf());
 
         let id = Uuid::new_v4();
         let mut log = RecoveryLog::begin(id, JobKind::Copy);
@@ -2101,9 +2096,8 @@ mod tests {
 
     #[test]
     fn abandoned_journal_is_offered() {
-        let tmp = std::env::temp_dir().join(format!("drake-recovery-aband-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        set_jobs_base_for_test(tmp.clone());
+        let tmp = crate::scratch::Scratch::new("drake-recovery-aband");
+        set_jobs_base_for_test(tmp.to_path_buf());
 
         let id = Uuid::new_v4();
         let mut log = RecoveryLog::begin(id, JobKind::Move);

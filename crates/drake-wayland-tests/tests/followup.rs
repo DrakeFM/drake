@@ -12,8 +12,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use harness::{
-    array, binaries, evidence_root, exchange, json, median, output_with_timeout, require,
-    require_wayland, text, wait_until, Hangfs, Result, Run, DEFAULT_WAIT,
+    array, binaries, evidence_root, exchange, finish_evidence, json, median, output_with_timeout,
+    require, require_wayland, text, wait_until, Hangfs, Result, Run, DEFAULT_WAIT,
 };
 
 /// One session: fixtures, then (for `transfer`) a private hangfs, `draked` and
@@ -54,7 +54,7 @@ fn run_session(
     }
     run.stop();
     let unmounted = fs.as_mut().map_or(Ok(()), Hangfs::stop);
-    outcome.and(unmounted)
+    finish_evidence(&root, outcome.and(unmounted))
 }
 
 fn files(paths: &[PathBuf]) -> Result<BTreeMap<String, Vec<u8>>> {

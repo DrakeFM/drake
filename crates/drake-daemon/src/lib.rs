@@ -447,12 +447,32 @@ mod tests {
         drake_core::TOKIO.block_on(f)
     }
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("drake-daemon-test-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    /// A test folder removed when the guard drops, whether the test passes or fails.
+    struct Scratch(PathBuf);
+
+    impl std::ops::Deref for Scratch {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(name: &str) -> Scratch {
+        // Short: a socket path inside must fit `sun_path`.
+        let unique = uuid::Uuid::new_v4().simple().to_string();
+        let dir = std::env::temp_dir().join(format!(
+            "drake-daemon-test-{name}-{}",
+            unique.get(..8).unwrap_or(&unique)
+        ));
         std::fs::create_dir_all(&dir).expect("scratch dir");
-        dir
+        Scratch(dir)
     }
 
     fn stand_in(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
@@ -572,7 +592,6 @@ mod tests {
         ));
         assert!(matches!(result, CommandResult::Error { .. }));
         assert!(block(state.list()).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -623,7 +642,7 @@ mod tests {
         let dir = scratch("rewrite");
         let state = DaemonState::new();
         let sock = dir.join("w.sock");
-        let server = fake_window(&sock, 7, dir.clone());
+        let server = fake_window(&sock, 7, dir.to_path_buf());
         let public = block(state.register(10, 7, sock, None));
         let result = block(state.close(public));
         let got = server.join().expect("fake window").expect("a command");
@@ -632,7 +651,6 @@ mod tests {
             "{got:?}"
         );
         assert!(matches!(result, CommandResult::Text { .. }));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -640,7 +658,7 @@ mod tests {
         let dir = scratch("snapshot");
         let state = DaemonState::new();
         let sock = dir.join("w.sock");
-        let server = fake_window(&sock, 7, dir.clone());
+        let server = fake_window(&sock, 7, dir.to_path_buf());
         let public = block(state.register(10, 7, sock, None));
         let result = block(state.dispatch_to_window(None, Command::Snapshot { window_id: None }));
         let _ = server.join();
@@ -648,7 +666,6 @@ mod tests {
             CommandResult::State { snapshot } => assert_eq!(snapshot.window_id, public),
             other => panic!("expected a snapshot, got {other:?}"),
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -747,7 +764,6 @@ mod tests {
             .await
         });
         let _ = holder.join();
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(
             matches!(got, Ok(Err(WindowSendError::NoReply))),
             "the route waited past its deadline"

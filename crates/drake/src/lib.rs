@@ -5,6 +5,8 @@ pub mod db;
 pub use drake_fsio::headless;
 pub mod navigation;
 pub mod ops;
+#[cfg(test)]
+mod scratch;
 pub mod strings;
 
 pub use drake_core::{log, perf, SCHEDULER, TOKIO};

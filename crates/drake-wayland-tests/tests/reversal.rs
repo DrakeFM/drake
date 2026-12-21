@@ -20,8 +20,8 @@ use std::process::Command;
 use std::time::Duration;
 
 use harness::{
-    array, binaries, evidence_root, json, require, require_wayland, text, truthy, wait, wait_until,
-    Error, Hangfs, Process, Result, Run, DEFAULT_WAIT,
+    array, binaries, evidence_root, finish_evidence, json, require, require_wayland, text, truthy,
+    wait, wait_until, Error, Hangfs, Process, Result, Run, DEFAULT_WAIT,
 };
 use reversal_support::{digest, private_dir, write_random};
 use serde_json::Value;
@@ -153,7 +153,11 @@ fn run_session(case: Case, filesystem: Filesystem) -> Result<()> {
     }
     run.stop();
     let stopped = target.as_mut().map_or(Ok(()), Target::stop);
-    outcome.and(stopped)
+    let outcome = outcome.and(stopped);
+    if let (Ok(()), Some(Target::Local(dir))) = (&outcome, &target) {
+        let _ = fs::remove_dir_all(dir);
+    }
+    finish_evidence(&root, outcome)
 }
 
 fn path_text(path: &Path) -> String {

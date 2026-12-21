@@ -10,8 +10,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use harness::{
-    binaries, evidence_root, json, require, require_wayland, truthy, wait_until, Result, Run,
-    DEFAULT_WAIT,
+    binaries, evidence_root, finish_evidence, json, require, require_wayland, truthy, wait_until,
+    Result, Run, DEFAULT_WAIT,
 };
 use serde_json::Value;
 
@@ -238,7 +238,7 @@ fn config_includes() {
         let mut run = Run::new(&root, &binaries)?;
         let outcome = scenario(&mut run);
         run.stop();
-        outcome
+        finish_evidence(&root, outcome)
     })();
     if let Err(error) = outcome {
         panic!("config-includes: {error}");

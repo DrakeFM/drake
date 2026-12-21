@@ -24,7 +24,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use harness::{
-    array, binaries, evidence_root, json, require_wayland, truthy, Error, Result, Run, POLL,
+    array, binaries, evidence_root, finish_evidence, json, require_wayland, truthy, Error, Result,
+    Run, POLL,
 };
 use serde_json::Value;
 
@@ -373,5 +374,5 @@ fn run_session(
         Ok(())
     })();
     b.run.stop();
-    outcome
+    finish_evidence(&root, outcome)
 }

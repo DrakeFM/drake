@@ -1484,8 +1484,7 @@ staged = \"+\"
 
     #[test]
     fn a_preset_name_never_leaves_the_themes_folder() {
-        let dir = std::env::temp_dir().join(format!("drake-theme-preset-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("scratch");
+        let dir = crate::scratch::Scratch::new("drake-theme-preset");
         std::fs::write(dir.join("outside.toml"), "accent = \"#123456\"\n").expect("theme");
         let preset = dir.join("outside").to_string_lossy().into_owned();
         let section = ThemeSection {
@@ -1493,7 +1492,6 @@ staged = \"+\"
             overrides: BTreeMap::new(),
         };
         let theme = resolve_theme(&section, &mut Vec::new());
-        let _ = std::fs::remove_dir_all(&dir);
         assert_ne!(
             theme.vars.get("accent").map(String::as_str),
             Some("#123456"),

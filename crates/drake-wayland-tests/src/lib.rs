@@ -312,6 +312,70 @@ pub fn evidence_root(prefix: &str) -> Result<PathBuf> {
     )))
 }
 
+/// Ends a run's evidence: a passing run keeps only its records, logs and
+/// screenshots, so its fixtures (gigabytes of synthetic data for some suites)
+/// do not pile up; a failing run keeps everything. Call it after every process
+/// of the run has stopped and every mount under `root` is gone.
+pub fn finish_evidence(root: &Path, outcome: Result<()>) -> Result<()> {
+    if outcome.is_ok() {
+        prune_evidence(root);
+    }
+    outcome
+}
+
+/// Removes everything under `root` but records (`*.json`), logs (`*.log`) and
+/// screenshots (`*.png`), and the folders left empty. A folder on another
+/// filesystem (a mount that did not go) is left as it is.
+pub fn prune_evidence(root: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(meta) = std::fs::symlink_metadata(root) {
+        prune_dir(root, meta.dev());
+    }
+}
+
+/// Whether `dir` is empty afterwards.
+fn prune_dir(dir: &Path, dev: u64) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // A scenario may leave a folder closed; it is the run's own.
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(_) => return false,
+            }
+        }
+        Err(_) => return false,
+    };
+    let mut empty = true;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            empty = false;
+            continue;
+        };
+        let gone = if meta.is_dir() {
+            if meta.dev() == dev {
+                if meta.permissions().mode() & 0o700 != 0o700 {
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+                }
+                prune_dir(&path, dev) && std::fs::remove_dir(&path).is_ok()
+            } else {
+                false
+            }
+        } else {
+            let kept = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e, "json" | "log" | "png"));
+            !kept && std::fs::remove_file(&path).is_ok()
+        };
+        empty &= gone;
+    }
+    empty
+}
+
 /// Seconds on the monotonic clock, as the records stamp them.
 pub fn monotonic() -> f64 {
     let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
@@ -419,5 +483,42 @@ pub fn median(samples: &[f64]) -> f64 {
         sorted[n / 2]
     } else {
         f64::midpoint(sorted[n / 2 - 1], sorted[n / 2])
+    }
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_passing_run_keeps_only_records_logs_and_screenshots() {
+        let root = std::env::temp_dir().join(format!(
+            "drake-prune-test-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ));
+        let backing = root.join("fuse/backing/tree");
+        std::fs::create_dir_all(&backing).expect("fixture");
+        std::fs::write(backing.join("big.bin"), [0u8; 4096]).expect("fixture");
+        std::fs::write(root.join("observations.json"), "[]").expect("record");
+        std::fs::create_dir_all(root.join("home/.local/state/drake")).expect("log dir");
+        std::fs::write(root.join("home/.local/state/drake/drake.log"), "log").expect("log");
+        std::fs::write(root.join("shot.png"), [0u8; 8]).expect("screenshot");
+        let closed = root.join("closed");
+        std::fs::create_dir(&closed).expect("closed");
+        std::fs::write(closed.join("inside"), "x").expect("inside");
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).expect("close");
+        super::prune_evidence(&root);
+        let left = |p: &str| root.join(p).exists();
+        let kept = [
+            left("observations.json"),
+            left("home/.local/state/drake/drake.log"),
+            left("shot.png"),
+        ];
+        let gone = [left("fuse"), left("closed")];
+        let _ = std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(kept, [true; 3], "records, logs and screenshots stay");
+        assert_eq!(gone, [false; 2], "fixtures go");
     }
 }

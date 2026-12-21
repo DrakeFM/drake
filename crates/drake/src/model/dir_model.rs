@@ -1911,14 +1911,12 @@ mod tests {
 
     #[test]
     fn a_cached_thumbnail_larger_than_any_bucket_or_not_8_bit_is_ignored() {
-        let dir = std::env::temp_dir().join(format!("drake-thumb-dims-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("scratch");
+        let dir = crate::scratch::Scratch::new("drake-thumb-dims");
         let fits = cached_png(&dir, "fits.png", 256, 256, png::BitDepth::Eight);
         let huge = cached_png(&dir, "huge.png", 2048, 2048, png::BitDepth::Eight);
         let wide = cached_png(&dir, "wide.png", 64, 64, png::BitDepth::Sixteen);
         let read = |p: &Path| read_cached_png(p, 7).map(|(w, h, rgba)| (w, h, rgba.len()));
         let (fits, huge, wide) = (read(&fits), read(&huge), read(&wide));
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(fits, Some((256, 256, 256 * 256 * 4)));
         assert_eq!(huge, None, "the header's size was decoded unchecked");
         assert_eq!(wide, None, "16-bit samples were taken for 8-bit RGBA");

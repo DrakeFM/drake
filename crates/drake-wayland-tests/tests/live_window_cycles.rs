@@ -22,8 +22,8 @@ use std::process::Command;
 use std::time::Duration;
 
 use harness::{
-    binaries, evidence_root, json, output_with_timeout, require, require_wayland, sway_tree,
-    swaymsg, wait, Error, Result, Run, DEFAULT_WAIT,
+    binaries, evidence_root, finish_evidence, json, output_with_timeout, require, require_wayland,
+    sway_tree, swaymsg, wait, Error, Result, Run, DEFAULT_WAIT,
 };
 use serde_json::Value;
 
@@ -292,7 +292,7 @@ fn live_window_cycles() {
         let mut pid = None;
         let outcome = cycles(&mut run, &mut pid);
         stop(&mut run, pid);
-        outcome
+        finish_evidence(&root, outcome)
     })();
     if let Err(error) = outcome {
         panic!("live-window-cycles: {error}");

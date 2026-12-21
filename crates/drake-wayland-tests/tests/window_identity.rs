@@ -24,9 +24,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use harness::{
-    array, binaries, daemon_exchange, evidence_root, exchange, json, output_with_timeout, require,
-    require_wayland, sway_tree, swaymsg, text, truthy, wait, wait_until, with, Binaries, Error,
-    Hangfs, Result, Run, DEFAULT_WAIT,
+    array, binaries, daemon_exchange, evidence_root, exchange, finish_evidence, json,
+    output_with_timeout, require, require_wayland, sway_tree, swaymsg, text, truthy, wait,
+    wait_until, with, Binaries, Error, Hangfs, Result, Run, DEFAULT_WAIT,
 };
 use serde_json::Value;
 
@@ -225,7 +225,7 @@ fn run_session(
     };
     let outcome = manager.start().and_then(|()| scenario(&mut manager));
     manager.stop();
-    outcome
+    finish_evidence(&root, outcome)
 }
 
 fn path_text(path: &Path) -> String {

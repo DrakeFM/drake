@@ -52,9 +52,9 @@ mod graceful_stop {
     use std::time::{Duration, Instant};
 
     use harness::{
-        array, binaries, evidence_root, exchange, json, output_with_timeout, require,
-        require_wayland, sway_tree, swaymsg, truthy, wait_until, window_socket, Binaries, Error,
-        Hangfs, Result, Run, DEFAULT_WAIT,
+        array, binaries, evidence_root, exchange, finish_evidence, json, output_with_timeout,
+        require, require_wayland, sway_tree, swaymsg, truthy, wait_until, window_socket, Binaries,
+        Error, Hangfs, Result, Run, DEFAULT_WAIT,
     };
     use rustix::process::{Pid, Signal};
     use serde_json::Value;
@@ -142,7 +142,7 @@ mod graceful_stop {
         }
         run.stop();
         let unmounted = fs.as_mut().map_or(Ok(()), Hangfs::stop);
-        outcome.and(unmounted)
+        finish_evidence(&root, outcome.and(unmounted))
     }
 
     fn mounted(fs: Option<&mut Hangfs>) -> Result<&mut Hangfs> {
@@ -1081,7 +1081,7 @@ mod graceful_stop {
         }
         drop(bus_output);
         let unmounted = fs.as_mut().map_or(Ok(()), Hangfs::stop);
-        outcome.and(unmounted)
+        finish_evidence(&root, outcome.and(unmounted))
     }
 
     fn fm1_scenario(run: &mut Run, fs: &mut Hangfs) -> Result<()> {

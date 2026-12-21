@@ -1563,11 +1563,11 @@ mod tests {
     fn reversal_locks_and_folds_terminal_results() {
         use crate::ops::history::Breakage;
         use crate::ops::jobs::WorkerOutcome;
-        let base = std::env::temp_dir().join(format!("drake-reversal-{}", Uuid::new_v4()));
+        let base = crate::scratch::Scratch::new("drake-reversal");
         let path = base.join("created");
         std::fs::create_dir_all(&path).unwrap();
         crate::ops::recovery::set_jobs_base_for_test(base.join("data"));
-        let core = WindowCore::new(0, base.clone());
+        let core = WindowCore::new(0, base.to_path_buf());
         core.borrow_mut().undo.record(FileEdit::MkDir {
             path: path.clone(),
             created: std::cell::Cell::new(true),
@@ -1614,18 +1614,18 @@ mod tests {
             "a transient retained failure fences until resolved"
         );
         assert!(!crate::WRITE_LOCK.is_blocked(&[path]));
-        std::fs::remove_dir_all(base).unwrap();
+        drop(base);
     }
 
     #[test]
     fn reversal_cancel_keeps_the_cursor_and_folds_the_original_edit() {
         use crate::ops::history::Breakage;
         use crate::ops::jobs::WorkerOutcome;
-        let base = std::env::temp_dir().join(format!("drake-reversal-cancel-{}", Uuid::new_v4()));
+        let base = crate::scratch::Scratch::new("drake-reversal-cancel");
         let path = base.join("created");
         std::fs::create_dir_all(&path).unwrap();
         crate::ops::recovery::set_jobs_base_for_test(base.join("data"));
-        let core = WindowCore::new(0, base.clone());
+        let core = WindowCore::new(0, base.to_path_buf());
         core.borrow_mut().undo.record(FileEdit::MkDir {
             path: path.clone(),
             created: std::cell::Cell::new(true),
@@ -1692,7 +1692,7 @@ mod tests {
             matches!(finished.as_slice(), [JobResult::Cancelled]),
             "{finished:?}"
         );
-        std::fs::remove_dir_all(base).unwrap();
+        drop(base);
     }
 
     fn drain(rx: &mut tokio::sync::broadcast::Receiver<Event>) -> Vec<Event> {

@@ -239,10 +239,8 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    fn tmp() -> PathBuf {
-        let base = std::env::var("CARGO_TARGET_TMPDIR")
-            .map_or_else(|_| std::env::temp_dir(), PathBuf::from);
-        base.join("drake-staging-test")
+    fn tmp() -> crate::scratch::Scratch {
+        crate::scratch::Scratch::new("drake-staging-test")
     }
 
     fn write(p: &Path, bytes: &[u8]) {
@@ -343,7 +341,8 @@ mod tests {
 
     #[test]
     fn stage_then_restore_roundtrips_bytes() {
-        let root = tmp().join("roundtrip");
+        let scratch = tmp();
+        let root = scratch.join("roundtrip");
         let _ = fs::remove_dir_all(&root);
         let staging = root.join("job.staging");
         let victim = root.join("report.txt");
@@ -367,7 +366,8 @@ mod tests {
 
     #[test]
     fn restore_missing_blob_is_noop() {
-        let root = tmp().join("noop");
+        let scratch = tmp();
+        let root = scratch.join("noop");
         let _ = fs::remove_dir_all(&root);
         let staging = root.join("job.staging");
         let staged = StagedRef {
