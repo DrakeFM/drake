@@ -367,11 +367,20 @@ impl FileEdit {
                 Self::Hardlink {
                     target, link_path, ..
                 } => {
+                    match fs::symlink_metadata(link_path) {
+                        Ok(m) if m.is_dir() => {
+                            return Err(io::Error::other(
+                                "created link changed type; reversal refused",
+                            ))
+                        }
+                        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                        _ => (),
+                    }
                     return super::reversal::io_step_link(
                         vec![link_path.clone()],
                         Some(&(link_path.clone(), target.clone())),
                         || self.revert_unjournaled(),
-                    )
+                    );
                 }
                 Self::Touch { path, .. } | Self::PastedBytes { path, .. } => {
                     match fs::symlink_metadata(path) {
@@ -469,7 +478,7 @@ impl FileEdit {
                 if !created.get() || !exists(path) {
                     return Ok(());
                 }
-                outcome_to_io(transfer::delete(std::slice::from_ref(path)))
+                remove_created_entry(path)
             }
             FileEdit::Symlink {
                 link_path, created, ..
@@ -480,10 +489,18 @@ impl FileEdit {
                 if !created.get() || !exists(link_path) {
                     return Ok(());
                 }
-                outcome_to_io(transfer::delete(std::slice::from_ref(link_path)))
+                remove_created_entry(link_path)
             }
         }
     }
+}
+
+/// Removes the one non-directory entry an edit created. `remove_file` fails with
+/// `EISDIR` on a directory, so a tree that took the entry's place is never deleted,
+/// whatever changed between a caller's type check and this call.
+fn remove_created_entry(path: &Path) -> io::Result<()> {
+    fs::remove_file(path)?;
+    super::durability::sync_parent(path)
 }
 
 fn apply_job(kind: JobKind, leaves: &[Leaf], staging: &Path) -> io::Result<()> {
@@ -1629,6 +1646,25 @@ mod tests {
 
     fn write(p: &PathBuf, body: &str) {
         fs::write(p, body).unwrap();
+    }
+
+    #[test]
+    fn unjournaled_link_revert_never_removes_a_directory() {
+        let base = scratch("link-dir");
+        let target = base.join("target");
+        let link = base.join("link");
+        write(&target, "target bytes");
+        fs::create_dir(&link).unwrap();
+        write(&link.join("kept"), "user data");
+        let edit = FileEdit::Symlink {
+            target: target.clone(),
+            link_path: link.clone(),
+            created: std::cell::Cell::new(true),
+        };
+        assert!(!super::super::reversal::active());
+        assert!(edit.revert().is_err());
+        assert_eq!(fs::read_to_string(link.join("kept")).unwrap(), "user data");
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

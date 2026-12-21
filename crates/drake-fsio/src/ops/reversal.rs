@@ -3796,6 +3796,29 @@ mod tests {
     }
 
     #[test]
+    fn hardlink_undo_refuses_a_directory_at_the_link_path() {
+        let f = Fixture::new();
+        let target = f.p("target");
+        let link = f.p("link");
+        fs::write(&target, b"linked bytes").unwrap();
+        let edit = FileEdit::Hardlink {
+            target: target.clone(),
+            link_path: link.clone(),
+            created: Cell::new(false),
+        };
+        let r = run(Uuid::new_v4(), Direction::Redo, edit, None);
+        assert_eq!(r.breakage, Breakage::None, "{:?}", r.message);
+        fs::remove_file(&link).unwrap();
+        fs::create_dir(&link).unwrap();
+        fs::write(link.join("kept"), b"user data").unwrap();
+        let r = run(Uuid::new_v4(), Direction::Undo, r.edit, None);
+        assert_ne!(r.breakage, Breakage::None, "{:?}", r.message);
+        assert!(link.is_dir(), "the directory at the link path stays");
+        assert_eq!(fs::read(link.join("kept")).unwrap(), b"user data");
+        assert_eq!(fs::read(&target).unwrap(), b"linked bytes");
+    }
+
+    #[test]
     fn symlink_undo_recovery_never_touches_target() {
         let f = Fixture::new();
         let target = f.p("target");
