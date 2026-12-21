@@ -1818,24 +1818,19 @@ async fn decode_video_thumbnail(path: PathBuf, mtime: u64) -> Option<(PathBuf, u
         return Some((path, w, h, rgba));
     }
 
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    path.hash(&mut hasher);
-    let tmp = std::env::temp_dir().join(format!("drake_vthumb_{:016x}.jpg", hasher.finish()));
+    let Ok(scratch) = private_scratch_dir(&std::env::temp_dir()) else {
+        return None;
+    };
+    let tmp = scratch.join("thumb.jpg");
 
     // Use a killable child because a timed-out synchronous process on spawn_blocking cannot be cancelled.
     let mut cmd = tokio::process::Command::new("ffmpegthumbnailer");
-    cmd.args([
-        "-i",
-        path.to_str()?,
-        "-o",
-        tmp.to_str()?,
-        "-s",
-        "512",
-        "-q",
-        "4",
-    ])
-    .kill_on_drop(true);
+    cmd.arg("-i")
+        .arg(&path)
+        .arg("-o")
+        .arg(&tmp)
+        .args(["-s", "512", "-q", "4"])
+        .kill_on_drop(true);
     let ok = matches!(
         tokio::time::timeout(vthumb_tool_deadline(), cmd.status()).await,
         Ok(Ok(status)) if status.success()
@@ -1849,13 +1844,13 @@ async fn decode_video_thumbnail(path: PathBuf, mtime: u64) -> Option<(PathBuf, u
                 "ffmpegthumbnailer failed, timed out, or is not installed — video thumbnails disabled"
             );
         });
-        let _ = tokio::fs::remove_file(&tmp).await;
+        let _ = tokio::fs::remove_dir_all(&scratch).await;
         return None;
     }
 
     tokio::task::spawn_blocking(move || {
         let img = image::open(&tmp).ok();
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_dir_all(&scratch);
         let img = img?.thumbnail(512, 512);
         let rgba = img.to_rgba8();
         let (w, h) = (rgba.width(), rgba.height());
@@ -1869,10 +1864,37 @@ async fn decode_video_thumbnail(path: PathBuf, mtime: u64) -> Option<(PathBuf, u
     .flatten()
 }
 
+/// A new folder under `base` that only this user can enter, with a random name; it
+/// fails rather than reuse a folder that already exists, so no other process can place
+/// or replace the files written into it.
+fn private_scratch_dir(base: &Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = base.join(format!("drake-vthumb-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    Ok(dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn scratch_folders_are_private_and_never_shared() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir();
+        let a = private_scratch_dir(&base).expect("scratch");
+        let b = private_scratch_dir(&base).expect("scratch");
+        assert_ne!(a, b, "two thumbnails never share a folder");
+        let mode = std::fs::metadata(&a)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode & 0o077, 0, "group and others get no access: {mode:o}");
+        let _ = std::fs::remove_dir(&a);
+        let _ = std::fs::remove_dir(&b);
+    }
 
     #[test]
     fn a_walk_that_ended_keeps_its_outcome_and_only_a_running_one_is_cancelled() {
