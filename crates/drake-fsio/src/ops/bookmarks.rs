@@ -317,9 +317,8 @@ pub enum EditError {
 pub async fn edit(
     file: &Path,
     edit: &Edit,
-    stuck: &std::sync::atomic::AtomicBool,
+    stuck: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Vec<(String, PathBuf)>, EditError> {
-    use std::sync::atomic::Ordering::SeqCst;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut child = tokio::process::Command::new(crate::headless::headless_exe())
         .arg("--bookmark-edit")
@@ -347,15 +346,29 @@ pub async fn edit(
         reap(&mut child).await;
         parse_reply(&out)
     } else {
-        stuck.store(true, SeqCst);
-        // A refused kill changes nothing below: only the exit clears `stuck`.
-        if let Err(e) = child.start_kill() {
-            tracing::warn!(pid = ?child.id(), "cannot kill the bookmark helper: {e}; waiting for its exit");
-        }
+        Err(time_out(child, stuck))
+    }
+}
+
+/// The requester gets `TimedOut` at the deadline; the helper is reaped by a
+/// detached task. `stuck` stays set until its exit is seen, so no second helper
+/// starts while this one may still write the file.
+fn time_out(
+    mut child: tokio::process::Child,
+    stuck: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> EditError {
+    use std::sync::atomic::Ordering::SeqCst;
+    stuck.store(true, SeqCst);
+    // A refused kill changes nothing below: only the exit clears `stuck`.
+    if let Err(e) = child.start_kill() {
+        tracing::warn!(pid = ?child.id(), "cannot kill the bookmark helper: {e}; waiting for its exit");
+    }
+    let stuck = stuck.clone();
+    drake_core::TOKIO.spawn(async move {
         reap(&mut child).await;
         stuck.store(false, SeqCst);
-        Err(EditError::TimedOut)
-    }
+    });
+    EditError::TimedOut
 }
 
 async fn reap(child: &mut tokio::process::Child) {
@@ -406,9 +419,45 @@ mod tests {
     pub(super) static WAIT_FAILS: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
+    /// Serializes the tests that switch `WAIT_FAILS`.
+    static WAIT_SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn stuck_helper_times_out_without_waiting_for_exit() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _switch = WAIT_SWITCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stuck = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        WAIT_FAILS.store(true, SeqCst);
+        let outcome = drake_core::TOKIO.block_on(async {
+            let child = tokio::process::Command::new("sleep")
+                .arg("30")
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn sleep");
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                time_out(child, &stuck)
+            })
+            .await
+        });
+        let still_stuck = stuck.load(SeqCst);
+        WAIT_FAILS.store(false, SeqCst);
+        assert!(matches!(outcome, Ok(EditError::TimedOut)), "{outcome:?}");
+        assert!(still_stuck, "stuck holds until the helper's exit is seen");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while stuck.load(SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!stuck.load(SeqCst), "the exit clears stuck");
+    }
+
     #[test]
     fn a_failed_wait_never_counts_as_reaped() {
         use std::sync::atomic::Ordering::SeqCst;
+        let _switch = WAIT_SWITCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let task = drake_core::TOKIO.spawn(async {
             let mut child = tokio::process::Command::new("sleep")
                 .arg("30")

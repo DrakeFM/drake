@@ -29,7 +29,7 @@ const PROBES_AT_ONCE: usize = 8;
 pub(super) fn request(win: &DrakeWindow, edit: BookmarkEdit) {
     let refused = RUNNER.with(|r| {
         let mut r = r.borrow_mut();
-        if r.busy && r.stuck.load(SeqCst) {
+        if r.stuck.load(SeqCst) {
             return true;
         }
         r.queue
@@ -44,15 +44,27 @@ pub(super) fn request(win: &DrakeWindow, edit: BookmarkEdit) {
 }
 
 fn run_next() {
+    // While a timed-out helper has not exited, no second one starts: queued
+    // edits get their one terminal answer now instead of waiting for that exit.
+    let mut refused = Vec::new();
     let next = RUNNER.with(|r| {
         let mut r = r.borrow_mut();
         if r.busy {
+            return None;
+        }
+        if r.stuck.load(SeqCst) {
+            refused.extend(r.queue.drain(..).map(|(_, win)| win));
             return None;
         }
         let (edit, win) = r.queue.pop_front()?;
         r.busy = true;
         Some((edit, win, r.stuck.clone()))
     });
+    for win in refused {
+        if let Some(win) = win.upgrade().filter(|w| !w.imp().closed.get()) {
+            win.show_status_message(strings::MSG_BOOKMARKS_UNAVAILABLE, tracing::Level::WARN);
+        }
+    }
     let Some((edit, requester, stuck)) = next else {
         return;
     };
@@ -88,7 +100,7 @@ fn run_next() {
 
 type Outcome = Result<(Vec<(String, PathBuf)>, HashSet<PathBuf>, Vec<PathBuf>), EditError>;
 
-async fn run_edit(edit: BookmarkEdit, stuck: &AtomicBool) -> Outcome {
+async fn run_edit(edit: BookmarkEdit, stuck: &Arc<AtomicBool>) -> Outcome {
     let mut not_pinned = Vec::new();
     let edit = match edit {
         BookmarkEdit::Load => Edit::Load,
