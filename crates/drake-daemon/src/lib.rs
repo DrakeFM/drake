@@ -26,7 +26,10 @@ fn fresh_window_id(live: &[WindowEntry]) -> u32 {
 
 pub struct DaemonState {
     windows: Mutex<Vec<WindowEntry>>,
-    opened: Mutex<std::collections::HashMap<String, u32>>,
+    /// The open tokens being waited for, with the window each one registered.
+    /// Only a waiter adds a token and it removes it when its wait ends, so a
+    /// window that registers late or with a stray token leaves nothing behind.
+    opened: Mutex<std::collections::HashMap<String, Option<u32>>>,
     window_registered: tokio::sync::Notify,
 }
 
@@ -65,7 +68,9 @@ impl DaemonState {
             id
         };
         if let Some(token) = open_token {
-            self.opened.lock().await.insert(token, id);
+            if let Some(slot) = self.opened.lock().await.get_mut(&token) {
+                *slot = Some(id);
+            }
         }
         self.window_registered.notify_waiters();
         id
@@ -144,6 +149,8 @@ impl DaemonState {
 
         // A terminal launch can detach through setsid and change PID.
         let token = uuid::Uuid::new_v4().simple().to_string();
+        // Awaited before the spawn, so an early registration is not missed.
+        self.opened.lock().await.insert(token.clone(), None);
         let mut cmd = tokio::process::Command::new(&exe);
         cmd.arg("--open-token").arg(&token);
         if let Some(p) = &path {
@@ -151,7 +158,10 @@ impl DaemonState {
         }
         let mut child = match cmd.spawn() {
             Ok(child) => child,
-            Err(e) => return CommandResult::error(format!("failed to spawn drake: {e}")),
+            Err(e) => {
+                self.opened.lock().await.remove(&token);
+                return CommandResult::error(format!("failed to spawn drake: {e}"));
+            }
         };
         tokio::spawn(async move {
             let _ = child.wait().await;
@@ -167,20 +177,34 @@ impl DaemonState {
     }
 
     async fn wait_for_open(&self, token: &str, limit: std::time::Duration) -> Option<u32> {
+        self.opened
+            .lock()
+            .await
+            .entry(token.to_owned())
+            .or_insert(None);
         let deadline = tokio::time::Instant::now() + limit;
         loop {
             // Arm before checking to avoid missing a registration before waiting.
             let notified = self.window_registered.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Some(id) = self.opened.lock().await.remove(token) {
+            if let Some(id) = self.registered(token).await {
                 return Some(id);
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                // Check once more for registration at the deadline.
-                return self.opened.lock().await.remove(token);
+                // Check once more for registration at the deadline; either way
+                // the token is no longer awaited.
+                return self.opened.lock().await.remove(token).flatten();
             }
         }
+    }
+
+    /// The window `token` registered, ending its wait.
+    async fn registered(&self, token: &str) -> Option<u32> {
+        let mut opened = self.opened.lock().await;
+        let id = opened.get(token).copied().flatten()?;
+        opened.remove(token);
+        Some(id)
     }
 }
 
@@ -727,6 +751,20 @@ mod tests {
         assert!(
             matches!(got, Ok(Err(WindowSendError::NoReply))),
             "the route waited past its deadline"
+        );
+    }
+
+    #[test]
+    fn a_token_that_registers_after_its_wait_is_not_kept() {
+        let state = DaemonState::new();
+        let got = block(state.wait_for_open("late", std::time::Duration::from_millis(20)));
+        assert_eq!(got, None);
+        block(state.register(14, 1, "/s/late".into(), Some("late".into())));
+        block(state.register(15, 1, "/s/stray".into(), Some("stray".into())));
+        let kept = block(state.opened.lock()).len();
+        assert_eq!(
+            kept, 0,
+            "tokens nobody waits for stay for the process lifetime"
         );
     }
 
