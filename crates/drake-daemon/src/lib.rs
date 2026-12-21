@@ -184,8 +184,34 @@ impl DaemonState {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RequestRead {
+    TooLong,
+    /// Closed, unreadable or not sent in time.
+    Failed,
+}
+
+/// A client's one request line: at most `limit` bytes, sent within `deadline`.
+async fn read_request(
+    stream: impl tokio::io::AsyncRead + Unpin,
+    limit: usize,
+    deadline: std::time::Duration,
+) -> Result<String, RequestRead> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let mut reader = BufReader::new(stream.take(limit as u64 + 1));
+    let mut line = Vec::new();
+    tokio::time::timeout(deadline, reader.read_until(b'\n', &mut line))
+        .await
+        .map_err(|_| RequestRead::Failed)?
+        .map_err(|_| RequestRead::Failed)?;
+    if line.len() > limit {
+        return Err(RequestRead::TooLong);
+    }
+    String::from_utf8(line).map_err(|_| RequestRead::Failed)
+}
+
 pub async fn serve_socket(state: Arc<DaemonState>) {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::AsyncWriteExt;
     use tokio::net::UnixListener;
 
     let path = sock_path();
@@ -210,12 +236,22 @@ pub async fn serve_socket(state: Arc<DaemonState>) {
 
         tokio::spawn(async move {
             let (read_half, mut write_half) = stream.into_split();
-            let mut reader = BufReader::new(read_half);
-            let mut line = String::new();
-
-            if reader.read_line(&mut line).await.is_err() {
-                return;
-            }
+            let line = match read_request(
+                read_half,
+                drake_core::tuning::daemon::REQUEST_BYTES,
+                drake_core::tuning::daemon::REQUEST_READ,
+            )
+            .await
+            {
+                Ok(line) => line,
+                Err(RequestRead::TooLong) => {
+                    let s = serde_json::to_string(&DaemonReply::err("request too long"))
+                        .unwrap_or_default();
+                    let _ = write_half.write_all(format!("{s}\n").as_bytes()).await;
+                    return;
+                }
+                Err(RequestRead::Failed) => return,
+            };
 
             let reply = reply_for(line.trim(), &state).await;
 
@@ -591,6 +627,55 @@ mod tests {
         let mine = block(state.register(13, 1, "/s/mine".into(), Some("mine".into())));
         let got = block(waiter).expect("waiter task");
         assert_eq!(got, Some(mine));
+    }
+
+    #[test]
+    fn a_silent_client_ends_its_request_at_the_deadline() {
+        let got = block(async {
+            let (_client, server) = tokio::net::UnixStream::pair().expect("pair");
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                read_request(server, 64, std::time::Duration::from_millis(100)),
+            )
+            .await
+        });
+        assert_eq!(
+            got,
+            Ok(Err(RequestRead::Failed)),
+            "the read waited past its deadline"
+        );
+    }
+
+    #[test]
+    fn a_request_longer_than_the_limit_is_refused_without_reading_it_all() {
+        let got = block(async {
+            use tokio::io::AsyncWriteExt;
+            let (mut client, server) = tokio::net::UnixStream::pair().expect("pair");
+            // Keeps writing without a newline, as long as the reader takes it.
+            let writer = tokio::spawn(async move {
+                let chunk = vec![b'x'; 4096];
+                while client.write_all(&chunk).await.is_ok() {}
+            });
+            let got = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                read_request(server, 64, std::time::Duration::from_secs(10)),
+            )
+            .await;
+            writer.abort();
+            got
+        });
+        assert_eq!(got, Ok(Err(RequestRead::TooLong)));
+    }
+
+    #[test]
+    fn a_request_line_within_the_limit_is_read() {
+        let got = block(async {
+            use tokio::io::AsyncWriteExt;
+            let (mut client, server) = tokio::net::UnixStream::pair().expect("pair");
+            client.write_all(b"{\"x\":1}\n").await.expect("write");
+            read_request(server, 64, std::time::Duration::from_secs(1)).await
+        });
+        assert_eq!(got.as_deref().map(str::trim), Ok("{\"x\":1}"));
     }
 
     #[test]
