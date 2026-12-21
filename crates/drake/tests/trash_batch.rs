@@ -355,6 +355,45 @@ fn a_go_written_but_unread_counts_as_in_flight() {
 }
 
 #[test]
+fn a_swap_while_waiting_for_go_is_not_trashed() {
+    let f = Fixture::new();
+    let files = f.files(1);
+    let release = f.root.join("release");
+    let mut cfg = f.cfg(Some("before-read-go:0"), Some(&release));
+    cfg.stall = Duration::from_secs(30);
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = drake::TOKIO.spawn(client::run_with(
+        cfg,
+        uuid::Uuid::new_v4(),
+        ops(&files),
+        Arc::new(Progress::new()),
+        rx,
+    ));
+    // The identity pass of one file is done long before this; the child then
+    // waits at the hold with the operand begun.
+    std::thread::sleep(Duration::from_secs(1));
+    let moved = f.work().join("moved");
+    std::fs::rename(&files[0], &moved).unwrap();
+    std::fs::write(&files[0], "newcomer").unwrap();
+    std::fs::write(&release, "").unwrap();
+    let r = drake::TOKIO.block_on(task).unwrap();
+    assert_eq!(r.end, TrashEnd::Complete, "{r:?}");
+    assert!(
+        matches!(
+            r.operands[0].status,
+            OperandStatus::Failed {
+                code: FailCode::Changed,
+                ..
+            }
+        ),
+        "{r:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), "newcomer");
+    assert!(moved.exists());
+    assert_eq!(f.trash_count(), 0);
+}
+
+#[test]
 fn a_half_written_done_keeps_the_operand_in_flight() {
     let f = Fixture::new();
     let files = f.files(3);

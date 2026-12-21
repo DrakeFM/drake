@@ -189,6 +189,30 @@ mod gate {
     }
 }
 
+/// Checks that `path` still names the identified operand, and reports `Fail`
+/// for operand `i` when it does not.
+fn still_identified(io: &mut Io, i: usize, path: &Path, id: Identity) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if identity(&m) == id => true,
+        Ok(_) => {
+            io.write(&Frame::Fail {
+                i,
+                code: Code::Changed,
+                message: crate::ops::messages::msg_trash_changed(path),
+            });
+            false
+        }
+        Err(e) => {
+            io.write(&Frame::Fail {
+                i,
+                code: code_of(&e),
+                message: failed(path, e),
+            });
+            false
+        }
+    }
+}
+
 pub fn run() -> i32 {
     drake_core::stop::ignore_termination();
     let (Ok(input), Ok(output)) = (
@@ -291,24 +315,8 @@ pub fn run() -> i32 {
     for (i, op) in ops.iter().enumerate() {
         let Some(id) = identified[i] else { continue };
         gate::hold("lstat2", i);
-        match std::fs::symlink_metadata(&op.path) {
-            Ok(m) if identity(&m) == id => {}
-            Ok(_) => {
-                io.write(&Frame::Fail {
-                    i,
-                    code: Code::Changed,
-                    message: crate::ops::messages::msg_trash_changed(&op.path),
-                });
-                continue;
-            }
-            Err(e) => {
-                io.write(&Frame::Fail {
-                    i,
-                    code: code_of(&e),
-                    message: failed(&op.path, e),
-                });
-                continue;
-            }
+        if !still_identified(&mut io, i, &op.path, id) {
+            continue;
         }
         io.write(&Frame::Begin { i });
         gate::hold("before-read-go", i);
@@ -321,6 +329,11 @@ pub fn run() -> i32 {
             _ => return EXIT_PROTOCOL,
         }
         gate::hold("after-go", i);
+        // The wait for `Go` is unbounded, so the operand is checked again right
+        // before the trash call: no IPC round trip separates that check from it.
+        if !still_identified(&mut io, i, &op.path, id) {
+            continue;
+        }
         let result = gio::File::for_path(&op.path).trash(gio::Cancellable::NONE);
         gate::hold("after-trash", i);
         match result {
