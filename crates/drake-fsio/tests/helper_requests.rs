@@ -61,11 +61,12 @@ fn a_cut_mutation_request_changes_nothing() {
     // Cut inside the path (the shortened path would be a real folder name)
     // and at the boundary after the verb.
     for cut in [framed.len() - 6, framed.len() - 1, 8 + b"mkdir\0".len()] {
-        let reply = run("--mutate-one", &framed[..cut], &root);
+        let raw = run("--mutate-one", &framed[..cut], &root);
+        let reply = drake_fsio::ops::frame::unframe(&raw).expect("a framed reply");
         assert!(
             reply.starts_with(b"err\0"),
             "cut at {cut}: {}",
-            String::from_utf8_lossy(&reply)
+            String::from_utf8_lossy(reply)
         );
         let made: Vec<_> = std::fs::read_dir(&root)
             .expect("list")
@@ -74,11 +75,12 @@ fn a_cut_mutation_request_changes_nothing() {
             .collect();
         assert!(made.is_empty(), "cut at {cut} created {made:?}");
     }
-    let reply = run("--mutate-one", &framed, &root);
+    let raw = run("--mutate-one", &framed, &root);
+    let reply = drake_fsio::ops::frame::unframe(&raw).expect("a framed reply");
     assert!(
         reply.starts_with(b"ok\0"),
         "{}",
-        String::from_utf8_lossy(&reply)
+        String::from_utf8_lossy(reply)
     );
     assert!(full.is_dir());
 }

@@ -14,8 +14,15 @@ pub fn msg_undo_copy_not_ours(path: &std::path::Path) -> String {
     )
 }
 
-pub fn msg_mutate_timed_out(verb: &str) -> String {
-    format!("{verb} timed out (unreachable mount?)")
+pub const MSG_MUTATE_LATE: &str = "helper exceeded its deadline";
+
+pub fn msg_mutate_outcome_unknown(verb: &str, paths: &[std::path::PathBuf]) -> String {
+    let paths = paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{verb} timed out; outcome unknown; check {paths}")
 }
 
 pub fn msg_mutate_no_reply(verb: &str) -> String {

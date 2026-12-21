@@ -191,10 +191,9 @@ impl MutationDone {
 const CODE_NO_TRASH: &[u8] = b"no-trash";
 
 pub async fn mutate_one(job: uuid::Uuid, req: MutationReq) -> MutationDone {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::process::Command;
 
-    let mut child = match Command::new(crate::headless::headless_exe())
+    let child = match Command::new(crate::headless::headless_exe())
         .arg("--mutate-one")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -205,34 +204,78 @@ pub async fn mutate_one(job: uuid::Uuid, req: MutationReq) -> MutationDone {
         Ok(c) => c,
         Err(e) => return MutationDone::err(format!("mutate helper spawn failed: {e}")),
     };
+    exchange(job, child, &req).await
+}
 
-    let mut stdin = child.stdin.take();
+async fn exchange(
+    job: uuid::Uuid,
+    mut child: tokio::process::Child,
+    req: &MutationReq,
+) -> MutationDone {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let deadline = tokio::time::Instant::now() + mutate_deadline();
+    let stdin = child.stdin.take();
     let mut stdout = child.stdout.take();
     let payload = crate::ops::frame::frame(&req.encode());
+    let mut out = Vec::new();
 
-    let exchange = async {
-        if let Some(mut si) = stdin.take() {
+    // The deadline covers request and reply only. A complete reply proves the
+    // effect committed, whatever the exit takes afterwards.
+    let read = async {
+        if let Some(mut si) = stdin {
             let _ = si.write_all(&payload).await;
             let _ = si.shutdown().await;
         }
-        let mut out = Vec::new();
-        if let Some(mut so) = stdout.take() {
+        if let Some(so) = stdout.as_mut() {
             let _ = so.read_to_end(&mut out).await;
         }
-        let _ = child.wait().await;
-        out
     };
-
-    let reply = tokio::time::timeout(mutate_deadline(), exchange).await;
-    if let Ok(out) = reply {
-        parse_reply(&out, &req)
-    } else {
-        settle_killed(job, child).await;
-        MutationDone::err(crate::ops::messages::msg_mutate_timed_out(req.verb()))
+    if tokio::time::timeout_at(deadline, read).await.is_ok() {
+        let reply = match crate::ops::frame::unframe(&out) {
+            Ok(reply) => parse_reply(reply, req),
+            Err(_) => MutationDone::err(crate::ops::messages::msg_mutate_no_reply(req.verb())),
+        };
+        if tokio::time::timeout_at(deadline, child.wait())
+            .await
+            .is_err()
+        {
+            settle_killed(job, child).await;
+        }
+        return reply;
+    }
+    if !settle_killed(job, child).await {
+        return MutationDone::err(crate::ops::messages::msg_mutate_outcome_unknown(
+            req.verb(),
+            &req.lock_paths(),
+        ));
+    }
+    // The helper is gone; what it wrote before the kill is all there is.
+    if let Some(so) = stdout.as_mut() {
+        let _ = tokio::time::timeout(DRAIN_BOUND, so.read_to_end(&mut out)).await;
+    }
+    match crate::ops::frame::unframe(&out).map(|reply| parse_reply(reply, req)) {
+        Ok(MutationDone::Ok {
+            commit, no_trash, ..
+        }) => MutationDone::Ok {
+            commit,
+            error: Some(crate::ops::messages::MSG_MUTATE_LATE.to_string()),
+            no_trash,
+        },
+        _ => MutationDone::err(crate::ops::messages::msg_mutate_outcome_unknown(
+            req.verb(),
+            &req.lock_paths(),
+        )),
     }
 }
 
-async fn settle_killed(job: uuid::Uuid, mut child: tokio::process::Child) {
+/// How long the pipe of a killed helper is drained: its writes are already in
+/// the pipe once its exit is confirmed, so this only bounds a descendant that
+/// still holds the write end.
+const DRAIN_BOUND: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Kills the helper and reaps it. Returns whether its exit was confirmed; a
+/// helper that does not exit within the grace is abandoned to a reaper task.
+async fn settle_killed(job: uuid::Uuid, mut child: tokio::process::Child) -> bool {
     async fn exited(job: uuid::Uuid, child: &mut tokio::process::Child) {
         while let Err(e) = child.wait().await {
             tracing::warn!(%job, "cannot confirm the mutate helper's exit: {e}; retrying");
@@ -247,7 +290,7 @@ async fn settle_killed(job: uuid::Uuid, mut child: tokio::process::Child) {
             .await
             .is_ok()
         {
-            return;
+            return true;
         }
         if accepted {
             break;
@@ -268,6 +311,7 @@ async fn settle_killed(job: uuid::Uuid, mut child: tokio::process::Child) {
         tracing::info!(%job, "abandoned mutate helper exited; releasing its paths");
         crate::WRITE_LOCK.release_job(reaper);
     });
+    false
 }
 
 fn parse_reply(out: &[u8], req: &MutationReq) -> MutationDone {
@@ -418,7 +462,8 @@ fn err_frame(code: &[u8], msg: &str) -> Vec<u8> {
 fn flush(buf: &[u8]) -> i32 {
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
-    if out.write_all(buf).is_err() || out.flush().is_err() {
+    // Framed, so the client tells a complete reply from one cut short by a kill.
+    if out.write_all(&crate::ops::frame::frame(buf)).is_err() || out.flush().is_err() {
         return 1;
     }
     0
@@ -439,6 +484,45 @@ fn bytes_to_path(raw: &[u8]) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complete_reply_with_slow_exit_commits() {
+        let root = std::env::temp_dir().join(format!("drake-mutate-slow-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let made = root.join("made");
+        let mut reply = b"ok\0".to_vec();
+        reply.extend_from_slice(path_bytes(&made));
+        reply.push(0);
+        let reply_file = root.join("reply");
+        std::fs::write(&reply_file, crate::ops::frame::frame(&reply)).unwrap();
+        crate::ops::deadlines::set(crate::ops::deadlines::Deadlines {
+            mutate: std::time::Duration::from_millis(200),
+            ..crate::ops::deadlines::Deadlines::default()
+        });
+        let req = MutationReq::Mkdir { path: made.clone() };
+        let done = drake_core::TOKIO.block_on(async {
+            let child = tokio::process::Command::new("sh")
+                .arg("-c")
+                .arg(r#"cat "$1"; exec 1>&-; exec sleep 30"#)
+                .arg("sh")
+                .arg(&reply_file)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            exchange(uuid::Uuid::new_v4(), child, &req).await
+        });
+        crate::ops::deadlines::set(crate::ops::deadlines::Deadlines::default());
+        let _ = std::fs::remove_dir_all(&root);
+        match done {
+            MutationDone::Ok { commit, .. } => {
+                assert!(matches!(commit, MutationCommit::Mkdir { path } if path == made));
+            }
+            MutationDone::Err { message, .. } => panic!("{message}"),
+        }
+    }
 
     #[test]
     fn encode_roundtrips_verb_and_operands() {
