@@ -37,6 +37,11 @@ pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
     sync_dir_fd(fd, path)
 }
 
+pub(crate) fn sync_file(file: &fs::File, path: &Path) -> io::Result<()> {
+    checkpoint(path)?;
+    file.sync_all().map_err(|e| context(path, &e))
+}
+
 pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
     sync_dir(
         path.parent()

@@ -856,7 +856,11 @@ pub fn write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         )
     })?;
     let mut file = std::fs::File::from(fd);
-    if let Err(error) = file.write_all(bytes) {
+    // The data passes `fsync` before any caller can publish the name.
+    let written = file
+        .write_all(bytes)
+        .and_then(|()| crate::ops::durability::sync_file(&file, path));
+    if let Err(error) = written {
         drop(file);
         return match std::fs::remove_file(path) {
             Ok(()) => Err(error),
@@ -884,6 +888,11 @@ pub fn write_bytes_via_part(path: &Path, bytes: &[u8], job: &str) -> std::io::Re
                 part.display()
             ))),
         };
+    }
+    // The file exists under its name now, so undo history must learn of it: a
+    // failed directory barrier is a warning, not a failed paste.
+    if let Err(e) = crate::ops::durability::sync_parent(path) {
+        tracing::warn!(path = %path.display(), "pasted file published without a directory barrier: {e}");
     }
     Ok(())
 }
@@ -2165,6 +2174,26 @@ mod tests {
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dst.join("sub")), 0o755);
         assert_eq!(mode(&dst.join("sub/f")), 0o664);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn byte_paste_syncs_data_before_publish_and_parent_after() {
+        use crate::ops::durability::{TestEvent, TestProbe};
+        let root = tmpdir();
+        let target = root.join("pasted.txt");
+        let probe = TestProbe::start(None);
+        write_bytes_via_part(&target, b"payload", "test-job").unwrap();
+        let trace = probe.trace();
+        drop(probe);
+        assert_eq!(
+            trace,
+            vec![
+                TestEvent::Barrier(part_path(&target, "test-job")),
+                TestEvent::Barrier(root.clone()),
+            ]
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"payload");
         let _ = std::fs::remove_dir_all(&root);
     }
 
