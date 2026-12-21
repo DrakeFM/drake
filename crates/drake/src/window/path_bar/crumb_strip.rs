@@ -50,10 +50,14 @@ mod imp {
             overflow.connect_clicked(move |btn| {
                 let Some(strip) = strip.upgrade() else { return };
                 let imp = strip.imp();
-                let hidden: Vec<(String, PathBuf)> = imp.crumbs.borrow()[..imp.hidden.get()]
+                let crumbs = imp.crumbs.borrow();
+                // `hidden` comes from the last allocation; new crumbs may be fewer.
+                let shown_from = imp.hidden.get().min(crumbs.len());
+                let hidden: Vec<(String, PathBuf)> = crumbs[..shown_from]
                     .iter()
                     .map(|c| (c.label.clone(), c.target.clone()))
                     .collect();
+                drop(crumbs);
                 tracing::debug!(n = hidden.len(), "path_bar: overflow opened");
                 let cb = imp.on_overflow.borrow();
                 if let Some(f) = cb.as_ref() {
