@@ -744,10 +744,13 @@ impl Tracker {
         }
     }
 
+    /// The `under` chain is strictly ancestor-ward (`accept` takes only a container
+    /// whose path lies strictly above the operand), so it has fewer than
+    /// `ops.len()` links; the step bound is a guard, not the normal exit, and needs
+    /// no per-call allocation.
     pub fn covered(&self, i: usize) -> bool {
-        let mut seen = vec![false; self.ops.len()];
         let mut cur = i;
-        loop {
+        for _ in 0..self.ops.len() {
             match &self.ops[cur].state {
                 OpState::Failed {
                     code: Code::Gone,
@@ -756,10 +759,6 @@ impl Tracker {
                 } => {}
                 _ => return false,
             }
-            if seen[cur] {
-                return false;
-            }
-            seen[cur] = true;
             let Some(u) = self.ops[cur].under else {
                 return false;
             };
@@ -768,6 +767,7 @@ impl Tracker {
             }
             cur = u;
         }
+        false
     }
 
     pub fn in_flight(&self) -> Option<usize> {
