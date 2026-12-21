@@ -18,18 +18,29 @@ pub fn path_to_file_uri(path: &Path) -> String {
     uri
 }
 
+/// Decodes a `file:` URI to the absolute path it names on this machine. Per RFC 8089 a
+/// host other than empty, `localhost` or this machine's own name is a remote file, so it
+/// names no local path.
 pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
-    let path_str = if rest.starts_with('/') {
-        rest
-    } else {
-        rest.find('/').map(|i| &rest[i..])?
-    };
+    let slash = rest.find('/')?;
+    let (host, path_str) = rest.split_at(slash);
+    if !is_local_host(host) {
+        return None;
+    }
     let decoded = percent_decode(path_str);
     decoded
         .as_bytes()
         .starts_with(b"/")
         .then(|| PathBuf::from(decoded))
+}
+
+fn is_local_host(host: &str) -> bool {
+    host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || host
+            .as_bytes()
+            .eq_ignore_ascii_case(rustix::system::uname().nodename().to_bytes())
 }
 
 pub fn percent_decode(s: &str) -> OsString {
@@ -106,6 +117,22 @@ mod tests {
             assert_eq!(round_trip(&path).as_os_str().as_bytes(), s.as_bytes());
         }
         assert_eq!(path_to_file_uri(Path::new("/a b")), "file:///a%20b");
+    }
+
+    #[test]
+    fn only_a_local_host_names_a_local_path() {
+        assert_eq!(file_uri_to_path("file:///x"), Some(PathBuf::from("/x")));
+        assert_eq!(
+            file_uri_to_path("file://localhost/x"),
+            Some(PathBuf::from("/x"))
+        );
+        let own = rustix::system::uname();
+        let own = own.nodename().to_string_lossy();
+        assert_eq!(
+            file_uri_to_path(&format!("file://{own}/x")),
+            Some(PathBuf::from("/x"))
+        );
+        assert_eq!(file_uri_to_path("file://otherhost.invalid/x"), None);
     }
 
     #[test]

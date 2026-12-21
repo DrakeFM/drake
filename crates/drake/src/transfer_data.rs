@@ -113,8 +113,12 @@ mod tests {
             Some(PathBuf::from("/home/user/a b.md"))
         );
         assert_eq!(
-            file_uri_to_path("file://host/etc/hostname"),
+            file_uri_to_path("file://localhost/etc/hostname"),
             Some(PathBuf::from("/etc/hostname"))
+        );
+        assert_eq!(
+            file_uri_to_path("file://otherhost.invalid/etc/hostname"),
+            None
         );
         assert_eq!(file_uri_to_path("file:///"), Some(PathBuf::from("/")));
     }

@@ -519,8 +519,12 @@ mod tests {
         let (name, path) = parse_bookmark_line("file:///srv/data Projects").expect("label line");
         assert_eq!(path, PathBuf::from("/srv/data"));
         assert_eq!(name, "Projects");
-        let (_, hostp) = parse_bookmark_line("file://host/srv/data").expect("host form");
+        let (_, hostp) = parse_bookmark_line("file://localhost/srv/data").expect("local host form");
         assert_eq!(hostp, PathBuf::from("/srv/data"));
+        assert!(
+            parse_bookmark_line("file://otherhost.invalid/srv/data").is_none(),
+            "a remote host names no local folder"
+        );
         assert!(parse_bookmark_line("not-a-uri").is_none());
         assert!(!bookmark_line_is("not-a-uri", &PathBuf::from("/x")));
     }
