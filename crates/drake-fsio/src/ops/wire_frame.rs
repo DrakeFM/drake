@@ -29,7 +29,14 @@ pub(crate) fn write_msg(w: &mut impl Write, tag: u8, payload: &[u8]) -> io::Resu
 
 pub(crate) fn read_msg(r: &mut impl Read) -> io::Result<Option<(u8, Vec<u8>)>> {
     let mut tag = [0u8; 1];
-    match r.read(&mut tag)? {
+    // `read_exact` below retries `EINTR` itself; the single tag read must too.
+    let n = loop {
+        match r.read(&mut tag) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            other => break other?,
+        }
+    };
+    match n {
         0 => return Ok(None),
         1 => {}
         _ => unreachable!("read into a 1-byte buffer returns 0 or 1"),
@@ -74,6 +81,30 @@ pub(crate) async fn read_msg_async(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_tag_read_is_retried() {
+        struct InterruptOnce {
+            interrupted: bool,
+            inner: std::io::Cursor<Vec<u8>>,
+        }
+        impl Read for InterruptOnce {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                Read::read(&mut self.inner, buf)
+            }
+        }
+        let mut bytes = Vec::new();
+        write_msg(&mut bytes, 7, b"payload").unwrap();
+        let mut r = InterruptOnce {
+            interrupted: false,
+            inner: std::io::Cursor::new(bytes),
+        };
+        assert_eq!(read_msg(&mut r).unwrap(), Some((7, b"payload".to_vec())));
+    }
 
     const READ_LIMIT: usize = 1 << 20;
 
