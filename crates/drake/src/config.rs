@@ -1022,7 +1022,11 @@ pub(crate) mod tests {
     #[test]
     fn parse_hex_refuses_non_hex_input_without_panicking() {
         assert_eq!(parse_hex("#1a2B3c"), Some((0x1a, 0x2b, 0x3c)));
-        assert_eq!(parse_hex("#a\u{e9}bcd"), None, "six bytes, but not six hex digits");
+        assert_eq!(
+            parse_hex("#a\u{e9}bcd"),
+            None,
+            "six bytes, but not six hex digits"
+        );
         assert_eq!(parse_hex("#+1+2+3"), None, "from_str_radix accepts a sign");
         assert_eq!(parse_hex("#12345"), None);
         assert_eq!(parse_hex("123456"), None);

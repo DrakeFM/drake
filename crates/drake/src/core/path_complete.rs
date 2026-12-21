@@ -6,9 +6,9 @@ pub struct CompletionSplit {
 
 pub fn split_completion_text(text: &str) -> Option<CompletionSplit> {
     let home = std::env::var("HOME").ok();
-    let (read_text, tilde) = match (&home, text.strip_prefix('~')) {
-        (Some(h), Some(rest)) => (format!("{h}{rest}"), true),
-        _ => (text.to_string(), false),
+    let (read_text, tilde) = match tilde_expansion(text, home.as_deref()) {
+        Some(expanded) => (expanded, true),
+        None => (text.to_string(), false),
     };
     let slash_pos = read_text.rfind('/')?;
     let dir_str = read_text[..=slash_pos].to_string();
@@ -30,7 +30,7 @@ pub fn rank_completions(
     let to_display = |full: String| -> String {
         match (split.tilde, &home) {
             (true, Some(h)) => full
-                .strip_prefix(h.as_str())
+                .strip_prefix(h.trim_end_matches('/'))
                 .map(|r| format!("~{r}"))
                 .unwrap_or(full),
             _ => full,
@@ -74,20 +74,43 @@ pub fn pop_segment(typed: &str) -> String {
 }
 
 pub fn display_tilde(path: &std::path::Path) -> String {
-    let text = path.display().to_string();
-    match std::env::var("HOME") {
-        Ok(home) if !home.is_empty() && path.starts_with(&home) => {
-            format!("~{}", &text[home.len()..])
-        }
-        _ => text,
+    display_tilde_with(path, std::env::var("HOME").ok().as_deref())
+}
+
+fn display_tilde_with(path: &std::path::Path, home: Option<&str>) -> String {
+    let Some(home) = home
+        .map(|h| h.trim_end_matches('/'))
+        .filter(|h| !h.is_empty())
+    else {
+        return path.display().to_string();
+    };
+    match path.strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
     }
 }
 
 pub fn expand_tilde(text: &str) -> String {
-    match (std::env::var("HOME").ok(), text.strip_prefix('~')) {
-        (Some(h), Some(rest)) => format!("{h}{rest}"),
-        _ => text.to_string(),
+    expand_tilde_with(text, std::env::var("HOME").ok().as_deref())
+}
+
+fn expand_tilde_with(text: &str, home: Option<&str>) -> String {
+    tilde_expansion(text, home).unwrap_or_else(|| text.to_string())
+}
+
+/// `~` and `~/…` name the home folder; `~name` is another user's and is left alone.
+fn tilde_expansion(text: &str, home: Option<&str>) -> Option<String> {
+    let rest = text.strip_prefix('~')?;
+    if !(rest.is_empty() || rest.starts_with('/')) {
+        return None;
     }
+    let home = home?.trim_end_matches('/');
+    Some(if home.is_empty() && rest.is_empty() {
+        "/".to_string()
+    } else {
+        format!("{home}{rest}")
+    })
 }
 
 pub fn delete_char_range(s: &str, start: usize, end: usize) -> String {
@@ -100,6 +123,39 @@ pub fn delete_char_range(s: &str, start: usize, end: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tilde_display_compares_components_and_never_panics() {
+        let p = std::path::Path::new;
+        assert_eq!(display_tilde_with(p("/home/u/x"), Some("/home/u")), "~/x");
+        assert_eq!(display_tilde_with(p("/home/u"), Some("/home/u")), "~");
+        assert_eq!(
+            display_tilde_with(p("/home/u/\u{e4}"), Some("/home/u//")),
+            "~/\u{e4}"
+        );
+        assert_eq!(
+            display_tilde_with(p("/etc"), Some("/")),
+            "/etc",
+            "a root home shows no tilde"
+        );
+        assert_eq!(
+            display_tilde_with(p("/home/user2"), Some("/home/u")),
+            "/home/user2"
+        );
+    }
+
+    #[test]
+    fn only_a_bare_tilde_or_tilde_slash_expands() {
+        assert_eq!(expand_tilde_with("~", Some("/home/u")), "/home/u");
+        assert_eq!(expand_tilde_with("~/x", Some("/home/u")), "/home/u/x");
+        assert_eq!(expand_tilde_with("~/x", Some("/home/u/")), "/home/u/x");
+        assert_eq!(
+            expand_tilde_with("~foo/x", Some("/home/u")),
+            "~foo/x",
+            "another user's home"
+        );
+        assert_eq!(expand_tilde_with("~/x", None), "~/x");
+    }
 
     #[test]
     fn slashless_text_completes_under_root() {
