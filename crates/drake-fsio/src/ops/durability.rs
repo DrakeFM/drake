@@ -78,7 +78,23 @@ pub(crate) fn sync_rename(src: &Path, dst: &Path) -> io::Result<()> {
 pub(crate) fn create_dir_all(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path).map_err(|e| context(path, &e))?;
     for dir in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
-        sync_dir(dir)?;
+        let fd = match rustix::fs::open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            // Without write permission this process cannot have created an entry
+            // in `dir`, in this call or an earlier failed one: nothing of ours
+            // needs its barrier.
+            Err(rustix::io::Errno::ACCESS)
+                if rustix::fs::access(dir, rustix::fs::Access::WRITE_OK).is_err() =>
+            {
+                continue
+            }
+            Err(e) => return Err(context(dir, &io::Error::from(e))),
+        };
+        sync_dir_fd(fd, dir)?;
     }
     Ok(())
 }
@@ -279,6 +295,32 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn unreadable_unwritable_ancestor_is_not_a_barrier() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let f = Fixture::new();
+        let a = f.0.join("a");
+        fs::create_dir_all(a.join("b")).unwrap();
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o111)).unwrap();
+        let probe = TestProbe::start(None);
+        let result = create_dir_all(&a.join("b/c"));
+        let trace = probe.trace();
+        drop(probe);
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o755)).unwrap();
+        result.unwrap();
+        assert!(
+            trace.contains(&TestEvent::Barrier(a.join("b/c"))),
+            "{trace:?}"
+        );
+        assert!(
+            trace.contains(&TestEvent::Barrier(a.join("b"))),
+            "{trace:?}"
+        );
     }
 
     #[test]
