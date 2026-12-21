@@ -782,7 +782,9 @@ async fn walk_child(
         let Some(total) = sent.checked_add(batch.len()) else {
             return failed("too many records to count in the walk".into());
         };
-        let capped = total >= cap;
+        // Exactly `cap` rows followed by a valid end record is a complete walk;
+        // only a row beyond the cap proves there is more.
+        let capped = total > cap;
         if capped {
             batch.truncate(cap.saturating_sub(sent));
         }
@@ -1527,6 +1529,17 @@ mod tests {
             rows.extend(batch);
         }
         (end, rows)
+    }
+
+    #[test]
+    fn exactly_cap_rows_then_end_is_complete() {
+        let rec = nul(&["a.txt", "1", "2", "f"]);
+        let rec2 = nul(&["b.txt", "1", "2", "f"]);
+        let end0 = nul(&["", "0", "0", "E", "", ""]);
+        let (end, rows) = run_child(&format!("{rec}; {rec2}; {end0}"), 2);
+        assert_eq!((end, rows.len()), (WalkEnd::Complete, 2));
+        let (end, rows) = run_child(&end0, 0);
+        assert_eq!((end, rows.len()), (WalkEnd::Complete, 0));
     }
 
     #[test]
