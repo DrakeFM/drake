@@ -26,10 +26,17 @@ preview-rich = ["dep:webkit6", "dep:poppler-rs", "dep:pulldown-cmark", "dep:synt
 git = []
 # Explicit fault-injection build; never enabled by build/install targets.
 test-hooks = ["drake-fsio/test-hooks"]
+# DRAKE_PERF_SCRIPT: scripted steps for performance measurements on a release
+# build (`--features perf-script`); never enabled by build/install targets.
+perf-script = ["gui"]
 
 [[bin]]
 name = "drake"
 path = "src/main.rs"
+required-features = ["gui"]
+
+[[test]]
+name = "production_build"
 required-features = ["gui"]
 
 [dependencies]

@@ -13,6 +13,9 @@ mod lifecycle;
 mod link_form;
 pub mod path_bar;
 pub mod path_complete;
+// Scripted measurement steps write into a marked fixture folder and inject
+// changes, so only a build made for measuring carries them.
+#[cfg(feature = "perf-script")]
 mod perf_script;
 pub mod popup;
 pub mod preview;
@@ -4252,9 +4255,11 @@ impl DrakeWindow {
         if crate::perf::enabled() && !crate::perf::seen("first-listing") {
             crate::perf::mark_once("first-listing");
             let started = glib::monotonic_time();
+            #[cfg(feature = "perf-script")]
             let script_win = self.downgrade();
             latency::measure(self, started, move |t| {
                 crate::perf::mark_once_ago("first-frame-rows", latency::ago(t.as_ref()));
+                #[cfg(feature = "perf-script")]
                 if let Some(win) = script_win.upgrade() {
                     perf_script::start(&win);
                 }
