@@ -299,6 +299,20 @@ enum Mutation {
     Step(usize),
     Atomic(usize),
 }
+/// The latest compensation record naming a path, as `compensated_matches` needs it.
+#[derive(Debug, Clone)]
+enum CompRef {
+    AtomicFrom {
+        index: usize,
+        state: Identity,
+    },
+    AtomicTo,
+    Restored {
+        step: usize,
+        entry: usize,
+        state: Option<Identity>,
+    },
+}
 #[derive(Debug)]
 pub(crate) struct Journal {
     moves: Vec<AtomicMove>,
@@ -311,7 +325,12 @@ pub(crate) struct Journal {
     reconstructed: BTreeMap<(usize, usize), Option<Identity>>,
     restoring: BTreeSet<(usize, usize)>,
     trash_pending: BTreeSet<usize>,
-    trash_refs: Vec<super::edit::TrashRef>,
+    /// Trash records in the order of each source's last record; a repeated source
+    /// empties its earlier slot, as `retain` followed by `push` would.
+    trash_refs: Vec<Option<super::edit::TrashRef>>,
+    trash_ref_slot: BTreeMap<Vec<u8>, usize>,
+    /// Per path, the latest compensation record that names it, in record order.
+    last_compensation: std::collections::HashMap<Vec<u8>, CompRef>,
     applied: BTreeMap<usize, serde_json::Value>,
     valid_len: u64,
     parts: BTreeSet<Vec<u8>>,
@@ -357,6 +376,8 @@ impl Journal {
             restoring: BTreeSet::new(),
             trash_pending: BTreeSet::new(),
             trash_refs: Vec::new(),
+            trash_ref_slot: BTreeMap::new(),
+            last_compensation: std::collections::HashMap::new(),
             applied: BTreeMap::new(),
             valid_len: PREFIX.len() as u64,
             parts: BTreeSet::new(),
@@ -587,14 +608,19 @@ impl Journal {
                 for p in [src, info, payload] {
                     validate_path(p)?;
                 }
-                self.trash_refs.retain(|e| raw(&e.src) != *src);
-                self.trash_refs.push(super::edit::TrashRef {
+                if let Some(old) = self
+                    .trash_ref_slot
+                    .insert(src.clone(), self.trash_refs.len())
+                {
+                    self.trash_refs[old] = None;
+                }
+                self.trash_refs.push(Some(super::edit::TrashRef {
                     src: path(src),
                     info: path(info),
                     payload: path(payload),
                     dev: *dev,
                     ino: *ino,
-                });
+                }));
             }
             Record::LeafApplied { index, leaf } => {
                 if *index >= MAX_ENTRIES || self.applied.insert(*index, leaf.clone()).is_some() {
@@ -727,11 +753,44 @@ impl Journal {
                 self.settled = Some(disposition.clone());
             }
         }
+        match &record {
+            Record::AtomicRestored { index, state } => {
+                if let Some(m) = self.moves.get(*index) {
+                    // Inserted `to` first: a record naming the path as both keeps `from`.
+                    self.last_compensation
+                        .insert(m.to.clone(), CompRef::AtomicTo);
+                    self.last_compensation.insert(
+                        m.from.clone(),
+                        CompRef::AtomicFrom {
+                            index: *index,
+                            state: state.clone(),
+                        },
+                    );
+                }
+            }
+            Record::Restored { step, entry, state } => {
+                if let Some(e) = self.steps.get(*step).and_then(|s| s.entries.get(*entry)) {
+                    self.last_compensation.insert(
+                        e.path.clone(),
+                        CompRef::Restored {
+                            step: *step,
+                            entry: *entry,
+                            state: state.clone(),
+                        },
+                    );
+                }
+            }
+            _ => (),
+        }
         self.records.push(record);
         Ok(())
     }
     pub(crate) fn settled(&self) -> bool {
         self.settled.is_some()
+    }
+    /// The captured Trash records, one per source, in the order of their last record.
+    fn trash_refs(&self) -> Vec<super::edit::TrashRef> {
+        self.trash_refs.iter().flatten().cloned().collect()
     }
     pub(crate) fn outcome(&self) -> Option<&ResolvedOutcome> {
         self.outcome.as_ref()
@@ -886,6 +945,8 @@ impl Log {
                 restoring: BTreeSet::new(),
                 trash_pending: BTreeSet::new(),
                 trash_refs: Vec::new(),
+                trash_ref_slot: BTreeMap::new(),
+                last_compensation: std::collections::HashMap::new(),
                 applied: BTreeMap::new(),
                 valid_len: PREFIX.len() as u64,
                 parts: BTreeSet::new(),
@@ -2221,7 +2282,7 @@ pub(crate) fn execute(
             edit,
             FileEdit::Trash { .. } | FileEdit::TrashBatch { .. } | FileEdit::TrashExact { .. }
         ) {
-            let captured = log.borrow().journal.trash_refs.clone();
+            let captured = log.borrow().journal.trash_refs();
             let entries = merge_trash_refs(&edit, captured);
             if !entries.is_empty() {
                 edit = FileEdit::TrashExact { entries };
@@ -2997,33 +3058,18 @@ fn compensated_matches(
     original: Option<&Identity>,
     current: Option<&Identity>,
 ) -> bool {
-    j.records
-        .iter()
-        .rev()
-        .find_map(|r| {
-            if let Record::AtomicRestored { index, state } = r {
-                let m = &j.moves[*index];
-                if m.from == p {
-                    return Some(
-                        original.is_some_and(|i| m.before.renamed(i))
-                            && matches(Some(state), current),
-                    );
-                }
-                if m.to == p {
-                    return Some(original.is_none() && current.is_none());
-                }
-            }
-            if let Record::Restored { step, entry, state } = r {
-                let e = &j.steps[*step].entries[*entry];
-                if e.path == p {
-                    return Some(
-                        matches(e.before.as_ref(), original) && matches(state.as_ref(), current),
-                    );
-                }
-            }
-            None
-        })
-        .unwrap_or(false)
+    match j.last_compensation.get(p) {
+        Some(CompRef::AtomicFrom { index, state }) => {
+            original.is_some_and(|i| j.moves[*index].before.renamed(i))
+                && matches(Some(state), current)
+        }
+        Some(CompRef::AtomicTo) => original.is_none() && current.is_none(),
+        Some(CompRef::Restored { step, entry, state }) => {
+            let e = &j.steps[*step].entries[*entry];
+            matches(e.before.as_ref(), original) && matches(state.as_ref(), current)
+        }
+        None => false,
+    }
 }
 fn describe_edit(edit: &FileEdit) -> serde_json::Value {
     use super::edit::Provenance;
@@ -4048,6 +4094,71 @@ mod tests {
             fs::metadata(&link).unwrap().ino()
         );
         assert!(!j.exists());
+    }
+
+    #[test]
+    fn duplicate_trash_ref_keeps_retain_push_order() {
+        let f = Fixture::new();
+        let edit = FileEdit::MkDir {
+            path: f.p("unused"),
+            created: Cell::new(false),
+        };
+        let mut log = Log::begin(Uuid::new_v4(), Direction::Undo, &edit, None).unwrap();
+        let record = |src: &str, ino: u64| Record::TrashRef {
+            src: raw(&f.p(src)),
+            info: raw(&f.p(&format!("info-{src}-{ino}"))),
+            payload: raw(&f.p(&format!("payload-{src}-{ino}"))),
+            dev: 1,
+            ino,
+        };
+        for r in [
+            record("a", 1),
+            record("b", 2),
+            record("c", 3),
+            record("a", 4),
+            record("b", 5),
+        ] {
+            log.append(r).unwrap();
+        }
+        let order = |refs: Vec<super::super::edit::TrashRef>| -> Vec<(PathBuf, u64)> {
+            refs.into_iter().map(|r| (r.src, r.ino)).collect()
+        };
+        let expected = vec![(f.p("c"), 3), (f.p("a"), 4), (f.p("b"), 5)];
+        assert_eq!(order(log.journal.trash_refs()), expected);
+        let parsed = Journal::parse(&fs::read(&log.path).unwrap()).unwrap();
+        assert_eq!(order(parsed.trash_refs()), expected);
+    }
+
+    /// Journal parse cost with many Trash records; run with --ignored --nocapture.
+    #[test]
+    #[ignore = "opt-in timing; not a gate"]
+    fn trash_ref_parse_timing() {
+        let f = Fixture::new();
+        let edit = FileEdit::MkDir {
+            path: f.p("unused"),
+            created: Cell::new(false),
+        };
+        let log = Log::begin(Uuid::new_v4(), Direction::Undo, &edit, None).unwrap();
+        let mut bytes = fs::read(&log.path).unwrap();
+        for n in 0..100_000_u64 {
+            let r = Record::TrashRef {
+                src: raw(&f.p(&format!("src-{n:06}"))),
+                info: raw(&f.p(&format!("info-{n:06}"))),
+                payload: raw(&f.p(&format!("payload-{n:06}"))),
+                dev: 1,
+                ino: n,
+            };
+            bytes.extend_from_slice(&serde_json::to_vec(&r).unwrap());
+            bytes.extend_from_slice(b"\0\0");
+        }
+        let started = std::time::Instant::now();
+        let parsed = Journal::parse(&bytes).unwrap();
+        println!(
+            "Journal::parse: {} trash refs, {} bytes in {:?}",
+            parsed.trash_refs().len(),
+            bytes.len(),
+            started.elapsed()
+        );
     }
 
     #[test]
