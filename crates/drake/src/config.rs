@@ -1006,7 +1006,7 @@ fn rgba(color: &str, alpha: f32) -> String {
 
 fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
     let s = s.strip_prefix('#')?;
-    if s.len() != 6 {
+    if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let r = u8::from_str_radix(&s[0..2], 16).ok()?;
@@ -1018,6 +1018,15 @@ fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn parse_hex_refuses_non_hex_input_without_panicking() {
+        assert_eq!(parse_hex("#1a2B3c"), Some((0x1a, 0x2b, 0x3c)));
+        assert_eq!(parse_hex("#a\u{e9}bcd"), None, "six bytes, but not six hex digits");
+        assert_eq!(parse_hex("#+1+2+3"), None, "from_str_radix accepts a sign");
+        assert_eq!(parse_hex("#12345"), None);
+        assert_eq!(parse_hex("123456"), None);
+    }
 
     #[test]
     fn chrome_line_nord_and_authored_borders() {
