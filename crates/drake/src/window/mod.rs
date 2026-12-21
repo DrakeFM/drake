@@ -1,4 +1,5 @@
 pub mod actions;
+mod app_catalogue;
 mod bookmarks;
 mod bulk;
 mod col_widths;
@@ -178,16 +179,28 @@ type MetadataHook = Rc<dyn Fn(&[FileEntry])>;
 /// A status message's button: its label and what it runs.
 type StatusAction<'a> = (&'a str, Box<dyn Fn()>);
 
-enum OpenWithLaunch {
-    Gio,
-    Terminal(Result<(), String>),
-}
-
-fn plan_open_with(id: &str, name: &str, exe: &Path, paths: &[PathBuf]) -> OpenWithLaunch {
-    if !app_needs_terminal(id) {
-        return OpenWithLaunch::Gio;
+/// Opens `paths` with the application `id`, in a terminal when its desktop
+/// entry asks for one. Runs off the main loop: finding the application reads
+/// every `.desktop` file.
+fn open_with(id: &str, paths: &[PathBuf]) -> Result<(), String> {
+    use gtk4::gio::prelude::AppInfoExt;
+    let Some(app) = gio::AppInfo::all()
+        .into_iter()
+        .find(|a| a.id().as_deref() == Some(id))
+    else {
+        return Err(crate::strings::msg_open_with_failed(
+            id,
+            crate::strings::ERR_APP_NOT_INSTALLED,
+        ));
+    };
+    let name = app.name().to_string();
+    if app_needs_terminal(id) {
+        return launch_in_terminal(&name, &app.executable(), paths);
     }
-    OpenWithLaunch::Terminal(launch_in_terminal(name, exe, paths))
+    tracing::debug!(app = %name, "open-with: launching via GIO");
+    let files: Vec<gio::File> = paths.iter().map(gio::File::for_path).collect();
+    app.launch(&files, gio::AppLaunchContext::NONE)
+        .map_err(|e| crate::strings::msg_open_with_failed(&name, e))
 }
 
 fn app_needs_terminal(id: &str) -> bool {
@@ -1927,6 +1940,9 @@ impl DrakeWindow {
                 let _s = crate::perf::span("selection-paths");
                 win.selected_paths()
             };
+            // The Open-with picker of this selection should find its answers
+            // ready; the first path's type stands for the selection.
+            app_catalogue::prefetch(Self::content_type_of(&paths[..paths.len().min(1)]).as_deref());
             win.dispatch(Command::SetSelection {
                 window_id: None,
                 paths,
@@ -4776,16 +4792,8 @@ impl DrakeWindow {
                 if paths.is_empty() {
                     return;
                 }
-                let Some(app) = gio::AppInfo::all()
-                    .into_iter()
-                    .find(|a| a.id().as_deref() == Some(id.as_str()))
-                else {
-                    return;
-                };
-
-                let name = app.name().to_string();
-                let exe = app.executable();
-                let (tx, rx) = async_channel::bounded::<OpenWithLaunch>(1);
+                let name = app_catalogue::name_of(&id).unwrap_or_else(|| id.clone());
+                let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
                 {
                     let (id, name, paths) = (id.clone(), name.clone(), paths.clone());
                     win.submit_effect(
@@ -4794,39 +4802,27 @@ impl DrakeWindow {
                         None,
                         strings::msg_opening_with(&name),
                         async move {
-                            let plan = tokio::task::spawn_blocking(move || {
-                                plan_open_with(&id, &name, &exe, &paths)
-                            })
-                            .await
-                            .unwrap_or_else(|e| OpenWithLaunch::Terminal(Err(e.to_string())));
-                            let _ = tx.send(plan).await;
+                            // Finding the application reads every `.desktop` file.
+                            let launched =
+                                tokio::task::spawn_blocking(move || open_with(&id, &paths))
+                                    .await
+                                    .unwrap_or_else(|e| Err(e.to_string()));
+                            let _ = tx.send(launched).await;
                             crate::core::effect::EffectState::Done(
                                 crate::core::effect::EffectOutcome::Unit,
                             )
                         },
                     );
                 }
-                tracing::debug!(app = %id, n = paths.len(), "open-with: launch check submitted");
+                tracing::debug!(app = %id, n = paths.len(), "open-with: launch submitted");
                 let weak = win.downgrade();
                 glib::spawn_future_local(async move {
-                    let Ok(plan) = rx.recv().await else { return };
+                    let Ok(launched) = rx.recv().await else {
+                        return;
+                    };
                     let Some(win) = weak.upgrade() else { return };
-                    match plan {
-                        OpenWithLaunch::Terminal(Ok(())) => {}
-                        OpenWithLaunch::Terminal(Err(msg)) => {
-                            win.show_status_message(&msg, tracing::Level::WARN);
-                        }
-                        OpenWithLaunch::Gio => {
-                            tracing::debug!(app = %name, "open-with: launching via GIO");
-                            let files: Vec<gio::File> =
-                                paths.iter().map(gio::File::for_path).collect();
-                            if let Err(e) = app.launch(&files, gio::AppLaunchContext::NONE) {
-                                win.show_status_message(
-                                    &crate::strings::msg_open_with_failed(&name, e),
-                                    tracing::Level::WARN,
-                                );
-                            }
-                        }
+                    if let Err(msg) = launched {
+                        win.show_status_message(&msg, tracing::Level::WARN);
                     }
                 });
             });
@@ -5553,68 +5549,28 @@ impl DrakeWindow {
 
     fn build_open_with_picker(targets: &[PathBuf]) -> crate::window::popup::list::List {
         use crate::window::popup::list::{List, Row, RowState};
-        use gtk4::gio::prelude::*;
 
-        let name_key = |a: &gio::AppInfo| a.display_name().to_lowercase();
         let ctype = Self::content_type_of(targets);
-        let default_id = ctype
-            .as_deref()
-            .and_then(|t| gio::AppInfo::default_for_type(t, false))
-            .and_then(|a| a.id());
-
-        let mut all: Vec<gio::AppInfo> = gio::AppInfo::all()
-            .into_iter()
-            .filter(gio::prelude::AppInfoExt::should_show)
-            .collect();
-        all.sort_by_key(name_key);
-
-        let make_row = |app: &gio::AppInfo, divider: bool| -> Option<Row> {
-            let id = app.id()?;
-            let mut row = Row::new(id.as_str(), app.display_name().as_str());
-            if divider {
+        let (all, for_type) = app_catalogue::known(ctype.as_deref());
+        let rows =
+            app_catalogue::picker_rows(all.as_deref().unwrap_or_default(), for_type.as_ref());
+        let mut picker = List::picker("search apps…");
+        if all.is_none() && rows.is_empty() {
+            // The first answer is still on its way; the next opening has it.
+            return picker
+                .row(Row::new("", strings::LBL_LOADING_APPLICATIONS).state(RowState::Disabled));
+        }
+        for r in rows {
+            let mut row = Row::new(r.id, r.name);
+            if r.divider_above {
                 row = row.divider_above();
             }
-            if default_id.as_ref() == Some(&id) {
+            if r.default {
                 row = row
                     .meta(strings::LBL_OPEN_WITH_DEFAULT)
                     .state(RowState::Current);
             }
-            Some(row)
-        };
-
-        let mut picker = List::picker("search apps…");
-
-        let recommended: Vec<gio::AppInfo> = match ctype.as_deref() {
-            Some(t) => {
-                let mut r: Vec<gio::AppInfo> = gio::AppInfo::recommended_for_type(t)
-                    .into_iter()
-                    .filter(gio::prelude::AppInfoExt::should_show)
-                    .collect();
-                r.sort_by_key(name_key);
-                r
-            }
-            None => Vec::new(),
-        };
-        let rec_ids: std::collections::HashSet<glib::GString> = recommended
-            .iter()
-            .filter_map(gio::prelude::AppInfoExt::id)
-            .collect();
-
-        for app in &recommended {
-            if let Some(row) = make_row(app, false) {
-                picker = picker.row(row);
-            }
-        }
-        let mut first_rest = true;
-        for app in &all {
-            if app.id().is_some_and(|id| rec_ids.contains(&id)) {
-                continue;
-            }
-            let divider = first_rest && !recommended.is_empty();
-            if let Some(row) = make_row(app, divider) {
-                picker = picker.row(row);
-                first_rest = false;
-            }
+            picker = picker.row(row);
         }
         picker
     }

@@ -239,6 +239,8 @@ pub const LBL_LINK_NAME: &str = "Link name";
 pub const LBL_FILE_NAME_NO_EXT: &str = "File name (without extension)";
 pub const LBL_DEFAULT_PASTED_IMAGE_STEM: &str = "pasted-image";
 pub const LBL_LOADING_SIDEBAR: &str = "Loading sidebar";
+pub const LBL_LOADING_APPLICATIONS: &str = "Loading applications";
+pub const ERR_APP_NOT_INSTALLED: &str = "it is no longer installed";
 
 pub fn ttl_window(marker: &str, path: &std::path::Path) -> String {
     format!("Drake {} — {}", marker, path.display())
