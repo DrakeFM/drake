@@ -733,11 +733,6 @@ impl Journal {
     pub(crate) fn settled(&self) -> bool {
         self.settled.is_some()
     }
-    fn pending_trash_records(&self) -> bool {
-        self.moves
-            .iter()
-            .any(|m| m.trash_record.is_some() && m.done && m.after.is_some())
-    }
     pub(crate) fn outcome(&self) -> Option<&ResolvedOutcome> {
         self.outcome.as_ref()
     }
@@ -2359,18 +2354,20 @@ pub fn take_over(journal_id: Uuid) -> TakeOver {
             .filter(|o| o.retry.is_none() && !j.compensation_started())
             .cloned(),
     };
+    // "Resolved" is returned only once a durable `Settled` record exists; cleanup
+    // happens only through `retire`, which removes the journal last. A settled
+    // remnant is cleanup-only for the next scan.
     match resolved {
         Some(o)
-            if j.pending_trash_records()
-                && matches!(
-                    o.disposition.as_str(),
-                    "committed" | "rolled-back" | "kept" | "cancelled"
-                ) =>
+            if matches!(
+                o.disposition.as_str(),
+                "committed" | "rolled-back" | "kept" | "cancelled"
+            ) =>
         {
             if !matches!(claim.current(), Ok(Current::Same)) {
                 return TakeOver::Retained;
             }
-            let settle_and_retire = || -> io::Result<()> {
+            let settle = || -> io::Result<Log> {
                 let mut log = Log {
                     file: claim.file().try_clone()?,
                     path: path.clone(),
@@ -2385,29 +2382,24 @@ pub fn take_over(journal_id: Uuid) -> TakeOver {
                         disposition: o.disposition.clone(),
                     })?;
                 }
-                log.retire()?;
-                journal_claim::remove_abandon_record(&path);
-                Ok(())
+                Ok(log)
             };
-            match settle_and_retire() {
-                Ok(()) => TakeOver::Resolved(o),
+            match settle() {
+                Ok(log) => {
+                    if let Err(e) = log.retire() {
+                        tracing::warn!(journal = %path.display(), "takeover settled the reversal; cleanup pending: {e}");
+                    }
+                    TakeOver::Resolved(o)
+                }
                 Err(e) => {
-                    tracing::warn!(journal = %path.display(), "takeover kept the journal: trash record cleanup pending: {e}");
+                    tracing::warn!(journal = %path.display(), "takeover kept the journal: settlement not durable: {e}");
                     TakeOver::Retained
                 }
             }
         }
-        Some(o) => {
-            if matches!(claim.current(), Ok(Current::Same)) {
-                let staging = path.with_extension("reversal");
-                let _ = super::staging::discard_staging_durable(&staging);
-                let _ = fs::remove_file(&path);
-                journal_claim::remove_abandon_record(&path);
-                let _ = durability::sync_parent(&path);
-            }
-            TakeOver::Resolved(o)
-        }
-        None => TakeOver::Retained,
+        // An outcome whose disposition is no settlement (`failed`) cannot be made
+        // durable as `Settled`; the journal stays for recovery.
+        Some(_) | None => TakeOver::Retained,
     }
 }
 
@@ -3670,6 +3662,51 @@ mod tests {
             }
             _ => panic!("the superseding committed outcome must win over the prior failure"),
         }
+    }
+
+    #[test]
+    fn takeover_keeps_a_settled_journal_while_staging_remains() {
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let f = Fixture::new();
+        let dir = f.p("made");
+        fs::create_dir(&dir).unwrap();
+        let id = Uuid::new_v4();
+        let mut edit = FileEdit::MkDir {
+            path: dir.clone(),
+            created: Cell::new(true),
+        };
+        let log = Rc::new(RefCell::new(
+            Log::begin(id, Direction::Undo, &edit, None).unwrap(),
+        ));
+        ACTIVE.with(|a| *a.borrow_mut() = Some(log.clone()));
+        edit.undo(&mut ()).unwrap();
+        ACTIVE.with(|a| *a.borrow_mut() = None);
+        log.borrow_mut()
+            .write_outcome("committed", Breakage::None, None, &edit)
+            .unwrap();
+        let journal = log.borrow().path.clone();
+        let staging = log.borrow().staging.clone();
+        drop(log);
+        let locked = staging.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("private"), b"copy").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+
+        assert!(matches!(take_over_after_drop(id), TakeOver::Resolved(_)));
+        assert!(journal.exists(), "the journal outlives its staging");
+        assert!(Journal::parse(&fs::read(&journal).unwrap())
+            .unwrap()
+            .settled());
+        assert!(locked.join("private").exists());
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        let scan = super::super::recovery::scan_after_drop();
+        assert!(scan.jobs.is_empty());
+        drop(scan);
+        assert!(!journal.exists());
+        assert!(!staging.exists());
     }
 
     #[test]
