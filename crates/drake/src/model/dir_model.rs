@@ -1539,7 +1539,7 @@ pub(crate) fn request_thumbnail(entry: &FileEntry, window_id: u32) -> Option<Thu
                 h,
                 gdk4::MemoryFormat::R8g8b8a8,
                 &glib::Bytes::from_owned(bytes),
-                (width * 4) as usize,
+                width as usize * 4,
             )
             .upcast::<gdk4::Texture>();
             THUMB_CACHE.with(|cache| {
@@ -1566,6 +1566,9 @@ pub(crate) fn request_thumbnail(entry: &FileEntry, window_id: u32) -> Option<Thu
 
 const THUMB_WRITE_BUCKET: &str = "x-large";
 const THUMB_READ_BUCKETS: [&str; 2] = ["x-large", "large"];
+/// The edge of the largest XDG thumbnail size (`xx-large`); a cached file
+/// claiming more is not a thumbnail, and its size would drive the decode buffer.
+const THUMB_MAX_PX: u32 = 1024;
 
 /// The deadline bounds Background permit use on a hung mount; `spawn_blocking` itself cannot be reclaimed.
 fn thumb_decode_deadline() -> std::time::Duration {
@@ -1666,6 +1669,13 @@ fn read_cached_png(cache_path: &Path, mtime: u64) -> Option<(u32, u32, Vec<u8>)>
     if cached_mtime != Some(mtime) {
         return None;
     }
+    let header = reader.info();
+    if header.width > THUMB_MAX_PX
+        || header.height > THUMB_MAX_PX
+        || header.bit_depth != png::BitDepth::Eight
+    {
+        return None;
+    }
 
     let mut buf = vec![0u8; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).ok()?;
@@ -1675,7 +1685,7 @@ fn read_cached_png(cache_path: &Path, mtime: u64) -> Option<(u32, u32, Vec<u8>)>
     let rgba = match info.color_type {
         png::ColorType::Rgba => bytes.to_vec(),
         png::ColorType::Rgb => {
-            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            let mut out = Vec::with_capacity(w as usize * h as usize * 4);
             for px in bytes.as_chunks::<3>().0 {
                 out.extend_from_slice(px);
                 out.push(255);
@@ -1878,6 +1888,41 @@ fn private_scratch_dir(base: &Path) -> std::io::Result<PathBuf> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    fn cached_png(dir: &Path, name: &str, w: u32, h: u32, depth: png::BitDepth) -> PathBuf {
+        let path = dir.join(name);
+        let file = std::fs::File::create(&path).expect("create png");
+        let mut enc = png::Encoder::new(file, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(depth);
+        enc.add_text_chunk("Thumb::MTime".into(), "7".into())
+            .expect("text chunk");
+        let mut writer = enc.write_header().expect("header");
+        let bytes_per_px = if depth == png::BitDepth::Sixteen {
+            8
+        } else {
+            4
+        };
+        writer
+            .write_image_data(&vec![0u8; (w * h * bytes_per_px) as usize])
+            .expect("image data");
+        path
+    }
+
+    #[test]
+    fn a_cached_thumbnail_larger_than_any_bucket_or_not_8_bit_is_ignored() {
+        let dir = std::env::temp_dir().join(format!("drake-thumb-dims-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let fits = cached_png(&dir, "fits.png", 256, 256, png::BitDepth::Eight);
+        let huge = cached_png(&dir, "huge.png", 2048, 2048, png::BitDepth::Eight);
+        let wide = cached_png(&dir, "wide.png", 64, 64, png::BitDepth::Sixteen);
+        let read = |p: &Path| read_cached_png(p, 7).map(|(w, h, rgba)| (w, h, rgba.len()));
+        let (fits, huge, wide) = (read(&fits), read(&huge), read(&wide));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(fits, Some((256, 256, 256 * 256 * 4)));
+        assert_eq!(huge, None, "the header's size was decoded unchecked");
+        assert_eq!(wide, None, "16-bit samples were taken for 8-bit RGBA");
+    }
 
     #[test]
     fn scratch_folders_are_private_and_never_shared() {
