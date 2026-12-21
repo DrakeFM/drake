@@ -140,14 +140,14 @@ impl RowsView {
             let _a = crate::perf::accumulate("detail-bind-info-request");
             crate::model::file_info::request(&entry, window_id);
         });
-        factory.connect_unbind(|_, item| {
+        factory.connect_unbind(move |_, item| {
             let _a = crate::perf::accumulate("detail-unbind");
             let item = item.downcast_ref::<gtk4::ListItem>().unwrap();
             if let Some(row) = item.child().and_downcast::<DetailRow>() {
                 if let Some(entry) = row.entry() {
                     entry.unbind_info();
                     if !entry.info_bound() {
-                        crate::model::file_info::release(&entry.path());
+                        crate::model::file_info::release(&entry.path(), window_id);
                     }
                 }
                 row.unbind();

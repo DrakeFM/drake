@@ -24,21 +24,58 @@ fn tool_deadline() -> Duration {
 static CACHE: LazyLock<Mutex<Option<rusqlite::Connection>>> =
     LazyLock::new(|| Mutex::new(crate::db::open_info_cache().ok()));
 
+/// Extractions in flight, one per window and path: windows showing the same path each
+/// get their own, so one window's unbind never cancels another's.
+#[derive(Default)]
+struct Pending(HashMap<(u32, PathBuf), EffectId>);
+
+impl Pending {
+    /// Records a new extraction; false when this window already has one for `path`.
+    fn claim(&mut self, window_id: u32, path: &Path, id: EffectId) -> bool {
+        match self.0.entry((window_id, path.to_path_buf())) {
+            std::collections::hash_map::Entry::Occupied(_) => false,
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(id);
+                true
+            }
+        }
+    }
+
+    /// Forgets this window's extraction for `path`, returning it for cancellation.
+    fn release(&mut self, window_id: u32, path: &Path) -> Option<EffectId> {
+        self.0.remove(&(window_id, path.to_path_buf()))
+    }
+
+    /// True, and forgotten, when `id` is still this window's extraction for `path`.
+    fn finish(&mut self, window_id: u32, path: &Path, id: EffectId) -> bool {
+        let key = (window_id, path.to_path_buf());
+        if self.0.get(&key) == Some(&id) {
+            self.0.remove(&key);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Forgets every extraction of the window, returning them for cancellation.
+    fn cancel_window(&mut self, window_id: u32) -> Vec<EffectId> {
+        let ids = self
+            .0
+            .iter()
+            .filter(|((w, _), _)| *w == window_id)
+            .map(|(_, id)| *id)
+            .collect();
+        self.0.retain(|(w, _), _| *w != window_id);
+        ids
+    }
+}
+
 thread_local! {
-    static PENDING: RefCell<HashMap<PathBuf, (EffectId, u32)>> = RefCell::new(HashMap::new());
+    static PENDING: RefCell<Pending> = RefCell::new(Pending::default());
 }
 
 pub fn cancel_window(window_id: u32) {
-    let ids: Vec<EffectId> = PENDING.with(|p| {
-        let mut p = p.borrow_mut();
-        let ids = p
-            .values()
-            .filter(|(_, w)| *w == window_id)
-            .map(|(id, _)| *id)
-            .collect();
-        p.retain(|_, (_, w)| *w != window_id);
-        ids
-    });
+    let ids = PENDING.with(|p| p.borrow_mut().cancel_window(window_id));
     if !ids.is_empty() {
         tracing::debug!(
             window_id,
@@ -51,8 +88,8 @@ pub fn cancel_window(window_id: u32) {
     }
 }
 
-pub fn release(path: &std::path::Path) {
-    let id = PENDING.with(|p| p.borrow_mut().remove(path).map(|(id, _)| id));
+pub fn release(path: &std::path::Path, window_id: u32) {
+    let id = PENDING.with(|p| p.borrow_mut().release(window_id, path));
     if let Some(id) = id {
         tracing::debug!(path = %path.display(), "info: released on unbind");
         crate::SCHEDULER.cancel(id);
@@ -64,11 +101,10 @@ pub fn request(entry: &FileEntry, window_id: u32) {
         return;
     }
     let path = entry.path();
-    if PENDING.with(|p| p.borrow().contains_key(&path)) {
+    let eid = crate::SCHEDULER.next_id();
+    if !PENDING.with(|p| p.borrow_mut().claim(window_id, &path, eid)) {
         return;
     }
-    let eid = crate::SCHEDULER.next_id();
-    PENDING.with(|p| p.borrow_mut().insert(path.clone(), (eid, window_id)));
 
     let mime = entry.mime_type();
     let is_dir = entry.is_dir();
@@ -100,15 +136,7 @@ pub fn request(entry: &FileEntry, window_id: u32) {
     let entry = entry.clone();
     gtk4::glib::spawn_future_local(async move {
         let result = rx.recv().await;
-        let current = PENDING.with(|p| {
-            let mut p = p.borrow_mut();
-            if p.get(&entry.path()).is_some_and(|(id, _)| *id == eid) {
-                p.remove(&entry.path());
-                true
-            } else {
-                false
-            }
-        });
+        let current = PENDING.with(|p| p.borrow_mut().finish(window_id, &entry.path(), eid));
         if current {
             if let Ok(info) = result {
                 entry.set_info(if info.is_empty() {
@@ -342,6 +370,25 @@ fn group_thousands(n: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn two_windows_keep_their_own_extraction_for_one_path() {
+        let path = Path::new("/r/shared.txt");
+        let mut p = Pending::default();
+        assert!(p.claim(1, path, EffectId(10)));
+        assert!(
+            p.claim(2, path, EffectId(20)),
+            "the second window gets its own"
+        );
+        assert_eq!(p.release(1, path), Some(EffectId(10)));
+        assert!(
+            p.finish(2, path, EffectId(20)),
+            "window 1's unbind left window 2's alone"
+        );
+        assert!(p.claim(3, path, EffectId(30)));
+        assert_eq!(p.cancel_window(4), Vec::<EffectId>::new());
+        assert_eq!(p.cancel_window(3), vec![EffectId(30)]);
+    }
+
     use super::*;
 
     #[test]

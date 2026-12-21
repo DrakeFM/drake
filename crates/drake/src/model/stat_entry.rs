@@ -181,7 +181,7 @@ fn fold_batch(batch: FoldBatch) {
                 && !entry.info().is_empty();
             entry.set_meta(stat.size, stat.mtime);
             if info_stale {
-                super::file_info::release(&stat.path);
+                super::file_info::release(&stat.path, window_id);
                 entry.set_info(String::new());
                 if entry.info_bound() {
                     super::file_info::request(&entry, window_id);
