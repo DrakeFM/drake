@@ -237,7 +237,13 @@ fn edit_file(file: &Path, edit: &Edit) -> std::io::Result<Vec<(String, PathBuf)>
     let name = file
         .file_name()
         .ok_or_else(|| std::io::Error::other("bookmarks file has no name"))?;
-    if !matches!(edit, Edit::Load) {
+    if matches!(edit, Edit::Load) {
+        // A missing folder holds no bookmarks; loading creates nothing.
+        match std::fs::symlink_metadata(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            _ => (),
+        }
+    } else {
         std::fs::create_dir_all(dir)?;
     }
     let _lock = lock(dir, name)?;
@@ -478,6 +484,17 @@ mod tests {
             .expect("reap task");
         assert!(still_waiting, "took a failed wait as the helper's exit");
         assert!(exited, "reap returned before the exit was observed");
+    }
+
+    #[test]
+    fn load_without_config_dir_returns_nothing() {
+        let root = std::env::temp_dir().join(format!("drake-bookmarks-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("gtk-3.0");
+        let loaded = edit_file(&dir.join("bookmarks"), &Edit::Load);
+        let created = dir.exists();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(matches!(loaded.as_deref(), Ok([])), "{loaded:?}");
+        assert!(!created, "a load creates nothing");
     }
 
     #[test]
