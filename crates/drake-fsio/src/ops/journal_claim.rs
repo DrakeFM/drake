@@ -172,7 +172,8 @@ pub fn write_abandon_record(journal_id: Uuid, record: &AbandonRecord) {
         let file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         file.write_all_at(text.as_bytes(), 0)?;
         file.sync_all()?;
-        fs::rename(&tmp, &path)
+        fs::rename(&tmp, &path)?;
+        super::durability::sync_parent(&path)
     })();
     if let Err(e) = written {
         let _ = fs::remove_file(&tmp);
@@ -235,6 +236,31 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("drake-claim-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn abandon_record_is_made_durable() {
+        let base = scratch();
+        super::super::recovery::set_jobs_base_for_test(base.clone());
+        let jobs = super::super::recovery::jobs_dir_for_test();
+        let id = Uuid::new_v4();
+        let probe = super::super::durability::TestProbe::start(None);
+        write_abandon_record(
+            id,
+            &AbandonRecord {
+                pid: 1,
+                job_id: Uuid::new_v4(),
+                killed_at: std::time::SystemTime::now(),
+            },
+        );
+        let trace = probe.trace();
+        drop(probe);
+        assert!(record_path(id).exists());
+        assert!(
+            trace.contains(&super::super::durability::TestEvent::Barrier(jobs)),
+            "{trace:?}"
+        );
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
