@@ -91,8 +91,13 @@ pub fn encode_request(operands: &[Operand]) -> Vec<u8> {
     buf
 }
 
+/// Splits NUL-terminated fields off a byte stream. Read fields are skipped by
+/// `start` rather than drained one by one, which would shift the rest of the
+/// buffer per field; `push` compacts once at least half the buffer is consumed,
+/// so the cost is linear in the bytes pushed.
 pub struct FieldReader {
     buf: Vec<u8>,
+    start: usize,
 }
 
 impl Default for FieldReader {
@@ -103,28 +108,36 @@ impl Default for FieldReader {
 
 impl FieldReader {
     pub fn new() -> Self {
-        Self { buf: Vec::new() }
+        Self {
+            buf: Vec::new(),
+            start: 0,
+        }
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
+        if self.start > 0 && self.start >= self.buf.len() / 2 {
+            self.buf.drain(..self.start);
+            self.start = 0;
+        }
         self.buf.extend_from_slice(bytes);
     }
 
     pub fn field(&mut self, max: usize) -> Result<Option<Vec<u8>>, WireError> {
-        match self.buf.iter().position(|&b| b == 0) {
-            Some(end) if end > max => Err(WireError::TooLong),
-            Some(end) => {
-                let field = self.buf[..end].to_vec();
-                self.buf.drain(..=end);
+        let unread = &self.buf[self.start..];
+        match unread.iter().position(|&b| b == 0) {
+            Some(len) if len > max => Err(WireError::TooLong),
+            Some(len) => {
+                let field = unread[..len].to_vec();
+                self.start += len + 1;
                 Ok(Some(field))
             }
-            None if self.buf.len() > max => Err(WireError::TooLong),
+            None if unread.len() > max => Err(WireError::TooLong),
             None => Ok(None),
         }
     }
 
     pub fn pending(&self) -> usize {
-        self.buf.len()
+        self.buf.len() - self.start
     }
 }
 
@@ -769,6 +782,53 @@ mod tests {
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
+    }
+
+    #[test]
+    fn field_reader_keeps_fields_split_across_pushes() {
+        let mut r = FieldReader::new();
+        r.push(b"aaaa\0b");
+        assert_eq!(r.field(16), Ok(Some(b"aaaa".to_vec())));
+        assert_eq!(r.field(16), Ok(None));
+        assert_eq!(r.pending(), 1);
+        // Most of the buffer is consumed: this push compacts it.
+        r.push(b"c\0dd");
+        assert_eq!(r.field(16), Ok(Some(b"bc".to_vec())));
+        assert_eq!(r.pending(), 2);
+        r.push(b"\0\0");
+        assert_eq!(r.field(16), Ok(Some(b"dd".to_vec())));
+        assert_eq!(r.field(16), Ok(Some(Vec::new())));
+        assert_eq!(r.field(16), Ok(None));
+        assert_eq!(r.pending(), 0);
+        // The length limit counts only the unread field.
+        r.push(b"xyz");
+        assert_eq!(r.field(2), Err(WireError::TooLong));
+        let mut r = FieldReader::new();
+        r.push(b"0123456789\0ab\0");
+        assert_eq!(r.field(10), Ok(Some(b"0123456789".to_vec())));
+        assert_eq!(r.field(2), Ok(Some(b"ab".to_vec())));
+    }
+
+    /// Request decoding cost; run with --ignored --nocapture.
+    #[test]
+    #[ignore = "opt-in timing; not a gate"]
+    fn trash_request_decode_timing() {
+        let operands: Vec<Operand> = (0..100_000)
+            .map(|i| Operand {
+                path: PathBuf::from(format!("/home/user/folder/file-{i:06}.txt")),
+                expect: None,
+            })
+            .collect();
+        let bytes = encode_request(&operands);
+        let started = std::time::Instant::now();
+        let decoded = decode_request(&bytes).expect("decodes");
+        println!(
+            "decode_request: {} operands, {} bytes in {:?}",
+            decoded.len(),
+            bytes.len(),
+            started.elapsed()
+        );
+        assert_eq!(decoded.len(), operands.len());
     }
 
     fn id(i: usize) -> Frame {
