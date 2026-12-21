@@ -254,6 +254,29 @@ mod tests {
     }
 
     #[test]
+    fn victim_with_a_fifo_can_be_staged() {
+        let root = std::env::temp_dir().join(format!("drake-fifo-victim-{}", uuid::Uuid::new_v4()));
+        let victim = root.join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            victim.join("pipe"),
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_bits_truncate(0o600),
+            0,
+        )
+        .unwrap();
+        let store = root.join("store");
+        let staged = match stage_victim(&store, &victim, slot_name(0)) {
+            Ok(staged) => staged,
+            Err(e) => panic!("{}", e.message),
+        };
+        assert!(!victim.exists());
+        assert!(fs::symlink_metadata(staged.blob_path(&store).join("pipe")).is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn corrupt_backup_store_is_not_a_consumed_backup() {
         let root =
             std::env::temp_dir().join(format!("drake-corrupt-store-{}", uuid::Uuid::new_v4()));

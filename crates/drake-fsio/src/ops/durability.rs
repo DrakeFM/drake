@@ -133,11 +133,53 @@ pub(crate) fn sync_contents(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn sync_tree(path: &Path) -> io::Result<()> {
-    sync_tree_at(rustix::fs::CWD, path, path, 0)?;
+    let mut fs_synced = false;
+    sync_tree_at(rustix::fs::CWD, path, path, 0, &mut fs_synced)?;
     sync_parent(path)
 }
 
-fn sync_tree_at(parent: impl AsFd, name: &Path, path: &Path, depth: usize) -> io::Result<()> {
+/// Covers a node this process cannot open or list with one filesystem-wide
+/// barrier per tree, at least as strong as the per-file `fsync` it replaces.
+/// `parent` is the directory holding `path`, except at the root of the walk,
+/// where the root's parent directory is opened so the barrier reaches the
+/// filesystem that holds `path`.
+fn sync_unreadable(
+    parent: impl AsFd,
+    path: &Path,
+    depth: usize,
+    fs_synced: &mut bool,
+) -> io::Result<()> {
+    if *fs_synced {
+        return Ok(());
+    }
+    checkpoint(path)?;
+    let synced = if depth == 0 {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let fd = rustix::fs::open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| context(dir, &io::Error::from(e)))?;
+        rustix::fs::syncfs(fd)
+    } else {
+        rustix::fs::syncfs(parent)
+    };
+    synced.map_err(|e| context(path, &io::Error::from(e)))?;
+    *fs_synced = true;
+    Ok(())
+}
+
+fn sync_tree_at(
+    parent: impl AsFd,
+    name: &Path,
+    path: &Path,
+    depth: usize,
+    fs_synced: &mut bool,
+) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     if depth >= 128 {
         return Err(io::Error::other(format!(
@@ -148,21 +190,20 @@ fn sync_tree_at(parent: impl AsFd, name: &Path, path: &Path, depth: usize) -> io
     let st = rustix::fs::statat(parent.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW)
         .map_err(|e| context(path, &io::Error::from(e)))?;
     let kind = FileType::from_raw_mode(st.st_mode);
-    if kind == FileType::Symlink {
-        return Ok(());
-    }
+    // Symlinks, FIFOs, sockets and devices hold no data to sync; their entry is
+    // covered by the parent's `fsync`.
     if kind != FileType::Directory && kind != FileType::RegularFile {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("cannot sync special file {}", path.display()),
-        ));
+        return Ok(());
     }
     let mut flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     if kind == FileType::Directory {
         flags |= OFlags::DIRECTORY;
     }
-    let fd = rustix::fs::openat(parent, name, flags, Mode::empty())
-        .map_err(|e| context(path, &io::Error::from(e)))?;
+    let fd = match rustix::fs::openat(parent.as_fd(), name, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::ACCESS) => return sync_unreadable(parent, path, depth, fs_synced),
+        Err(e) => return Err(context(path, &io::Error::from(e))),
+    };
     let opened = rustix::fs::fstat(&fd).map_err(|e| context(path, &io::Error::from(e)))?;
     if opened.st_dev != st.st_dev || opened.st_ino != st.st_ino || opened.st_mode != st.st_mode {
         return Err(io::Error::other(format!(
@@ -171,8 +212,13 @@ fn sync_tree_at(parent: impl AsFd, name: &Path, path: &Path, depth: usize) -> io
         )));
     }
     if kind == FileType::Directory {
-        let entries =
-            rustix::fs::Dir::read_from(&fd).map_err(|e| context(path, &io::Error::from(e)))?;
+        let entries = match rustix::fs::Dir::read_from(&fd) {
+            Ok(entries) => entries,
+            Err(rustix::io::Errno::ACCESS) => {
+                return sync_unreadable(parent, path, depth, fs_synced)
+            }
+            Err(e) => return Err(context(path, &io::Error::from(e))),
+        };
         for entry in entries {
             let entry = entry.map_err(|e| context(path, &io::Error::from(e)))?;
             let name = entry.file_name();
@@ -185,6 +231,7 @@ fn sync_tree_at(parent: impl AsFd, name: &Path, path: &Path, depth: usize) -> io
                 Path::new(std::ffi::OsStr::from_bytes(name.to_bytes())),
                 &child,
                 depth + 1,
+                fs_synced,
             )?;
         }
     }
@@ -321,6 +368,36 @@ mod tests {
             trace.contains(&TestEvent::Barrier(a.join("b"))),
             "{trace:?}"
         );
+    }
+
+    #[test]
+    fn tree_barrier_accepts_fifos_and_unreadable_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        let tree = f.0.join("tree");
+        fs::create_dir(&tree).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            tree.join("pipe"),
+            FileType::Fifo,
+            Mode::from_bits_truncate(0o600),
+            0,
+        )
+        .unwrap();
+        fs::write(tree.join("plain"), b"x").unwrap();
+        sync_tree(&tree).unwrap();
+        if !rustix::process::geteuid().is_root() {
+            let locked = tree.join("locked");
+            fs::write(&locked, b"secret").unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            let sealed = tree.join("sealed");
+            fs::create_dir(&sealed).unwrap();
+            fs::write(sealed.join("inner"), b"y").unwrap();
+            fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000)).unwrap();
+            let result = sync_tree(&tree);
+            fs::set_permissions(&sealed, fs::Permissions::from_mode(0o700)).unwrap();
+            result.unwrap();
+        }
     }
 
     #[test]
