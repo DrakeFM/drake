@@ -796,11 +796,30 @@ fn parse_v2(
     let mut completed_entries = Vec::new();
     // `done` counts only as the last record: anything after it reopens the job.
     let mut done = false;
-    for rec in bytes
-        .split(|&b| b == 0)
-        .collect::<Vec<_>>()
-        .split(|f| f.is_empty())
-    {
+    // One pass over the fields, one reused record buffer: the parse never holds a
+    // slice per field of the whole journal.
+    let mut fields = bytes.split(|&b| b == 0).peekable();
+    let mut buf: Vec<&[u8]> = Vec::new();
+    let mut ended = false;
+    while !ended {
+        buf.clear();
+        // A record is complete when its fields end in the empty field of a `\0\0`
+        // separator; the final record of a journal cut short by a crash is not.
+        let mut complete = false;
+        loop {
+            match fields.next() {
+                Some(f) if !f.is_empty() => buf.push(f),
+                Some(_) => {
+                    complete = fields.peek().is_some();
+                    break;
+                }
+                None => {
+                    ended = true;
+                    break;
+                }
+            }
+        }
+        let rec = buf.as_slice();
         let Some(&tag) = rec.first() else { continue };
         done = tag == b"done";
         if tag == b"v" {
@@ -814,7 +833,13 @@ fn parse_v2(
                 _ => None,
             };
         } else if tag == b"leaf" {
-            if let Some(leaf) = parse_v2_leaf(rec) {
+            let leaf = parse_v2_leaf(rec);
+            if leaf.is_none() && complete {
+                // A written leaf that does not parse is corruption, not a torn
+                // write: skipping it would let rollback or keep discard its backups.
+                return None;
+            }
+            if let Some(leaf) = leaf {
                 leaves.push(leaf);
                 // A parsed committed/residual leaf closes the current source's
                 // intent interval. Sources run serially within a job.
@@ -976,6 +1001,11 @@ fn parse_v2_leaf(rec: &[&[u8]]) -> Option<Leaf> {
         let mut i = 4;
         let n_staged: usize = std::str::from_utf8(rec.get(i)?).ok()?.parse().ok()?;
         i += 1;
+        // A count comes from the journal: it must fit in the fields that remain,
+        // so no allocation exceeds the record's own length.
+        if n_staged > rec.len().saturating_sub(i) / 2 {
+            return None;
+        }
         let mut staged = Vec::with_capacity(n_staged);
         for _ in 0..n_staged {
             let slot = std::str::from_utf8(rec.get(i)?).ok()?.to_string();
@@ -985,6 +1015,9 @@ fn parse_v2_leaf(rec: &[&[u8]]) -> Option<Leaf> {
         }
         let n_added: usize = std::str::from_utf8(rec.get(i)?).ok()?.parse().ok()?;
         i += 1;
+        if n_added > rec.len().saturating_sub(i) {
+            return None;
+        }
         let mut added = Vec::with_capacity(n_added);
         for _ in 0..n_added {
             added.push(bytes_to_path(rec.get(i)?));
@@ -993,6 +1026,9 @@ fn parse_v2_leaf(rec: &[&[u8]]) -> Option<Leaf> {
         if tag == b"partial-move" {
             let n_deleted: usize = std::str::from_utf8(rec.get(i)?).ok()?.parse().ok()?;
             i += 1;
+            if n_deleted > rec.len().saturating_sub(i) {
+                return None;
+            }
             let mut deleted = Vec::with_capacity(n_deleted);
             for _ in 0..n_deleted {
                 deleted.push(bytes_to_path(rec.get(i)?));
@@ -1763,6 +1799,87 @@ mod tests {
         drop(log);
         assert!(!dir.join(format!("{id}.journal")).exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn corrupt_leaf_count_is_retained_not_allocated() {
+        let root = std::env::temp_dir().join(format!("drake-corrupt-count-{}", Uuid::new_v4()));
+        set_jobs_base_for_test(root.join("data"));
+        let corrupt = Uuid::new_v4();
+        let mut log = RecoveryLog::begin(corrupt, JobKind::Copy);
+        let huge = (usize::MAX / 2).to_string();
+        let mut rec = b"leaf\0/src/dir\0/dst/dir\0merged\0".to_vec();
+        rec.extend_from_slice(huge.as_bytes());
+        rec.extend_from_slice(b"\0");
+        log.write_record(&rec).unwrap();
+        log.abandon_without_cleanup();
+        let valid = Uuid::new_v4();
+        let mut log = RecoveryLog::begin(valid, JobKind::Copy);
+        log.record_leaf(&Leaf::created(root.join("src"), root.join("dst")))
+            .unwrap();
+        log.abandon_without_cleanup();
+
+        let scan = scan_after_drop();
+        let stem = |j: &IncompleteJob| {
+            j.journal
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_owned)
+        };
+        assert!(scan.jobs.iter().any(|j| stem(j) == Some(valid.to_string())));
+        assert!(!scan
+            .jobs
+            .iter()
+            .any(|j| stem(j) == Some(corrupt.to_string())));
+        drop(scan);
+        assert!(jobs_dir().join(format!("{corrupt}.journal")).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn malformed_complete_leaf_retains_the_journal_and_its_staging() {
+        let root = std::env::temp_dir().join(format!("drake-malformed-leaf-{}", Uuid::new_v4()));
+        set_jobs_base_for_test(root.join("data"));
+        let id = Uuid::new_v4();
+        let mut log = RecoveryLog::begin(id, JobKind::Copy);
+        let staging = log.staging_dir();
+        fs::create_dir(&staging).unwrap();
+        fs::write(staging.join("000000"), b"backup").unwrap();
+        log.record_leaf(&Leaf::created(root.join("src"), root.join("dst")))
+            .unwrap();
+        log.write_record(b"leaf\0/src/x\0/dst/x\0bogus\0").unwrap();
+        log.abandon_without_cleanup();
+        assert!(find_by_id(id).is_none(), "a corrupt journal is not offered");
+        assert!(jobs_dir().join(format!("{id}.journal")).exists());
+        assert_eq!(fs::read(staging.join("000000")).unwrap(), b"backup");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn torn_final_leaf_is_skipped_and_the_job_offered() {
+        use std::io::Write as _;
+        for torn in [
+            &b"leaf\0/src/x\0/dst/x\0repl"[..],
+            b"leaf\0/src/x\0/dst/x\0replaced\0",
+        ] {
+            let root = std::env::temp_dir().join(format!("drake-torn-leaf-{}", Uuid::new_v4()));
+            set_jobs_base_for_test(root.join("data"));
+            let id = Uuid::new_v4();
+            let mut log = RecoveryLog::begin(id, JobKind::Copy);
+            log.record_leaf(&Leaf::created(root.join("src"), root.join("dst")))
+                .unwrap();
+            log.abandon_without_cleanup();
+            OpenOptions::new()
+                .append(true)
+                .open(jobs_dir().join(format!("{id}.journal")))
+                .unwrap()
+                .write_all(torn)
+                .unwrap();
+            let job = find_by_id(id).expect("a torn final record keeps the job offered");
+            assert_eq!(job.leaves.len(), 1);
+            drop(job);
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
