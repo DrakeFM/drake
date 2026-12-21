@@ -1,9 +1,23 @@
 use rusqlite::{params, Connection, Result};
 use std::path::Path;
 
+/// The database file in Drake's data folder, created on demand. Without a home folder
+/// or a writable data folder there is none, and callers carry on without stored state.
+fn db_path() -> Result<std::path::PathBuf> {
+    let cant_open = |message: String| {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+            Some(message),
+        )
+    };
+    xdg::BaseDirectories::with_prefix("drake")
+        .map_err(|e| cant_open(format!("no data folder: {e}")))?
+        .place_data_file("drake.db")
+        .map_err(|e| cant_open(format!("cannot create the data folder: {e}")))
+}
+
 pub fn open() -> Result<Connection> {
-    let xdg = xdg::BaseDirectories::with_prefix("drake").expect("xdg init");
-    let db_path = xdg.place_data_file("drake.db").expect("data dir");
+    let db_path = db_path()?;
     let conn = Connection::open(db_path)?;
     // WAL lets main-thread reads see committed snapshots during cache writes;
     // the timeout covers rare writer contention.
@@ -38,8 +52,7 @@ fn size_key(size: u64) -> i64 {
 
 /// The file-info cache has its own connection because `Connection` is `Send` but not `Sync`.
 pub fn open_info_cache() -> Result<Connection> {
-    let xdg = xdg::BaseDirectories::with_prefix("drake").expect("xdg init");
-    let db_path = xdg.place_data_file("drake.db").expect("data dir");
+    let db_path = db_path()?;
     let conn = Connection::open(db_path)?;
     conn.busy_timeout(std::time::Duration::from_millis(500))?;
     conn.execute_batch("PRAGMA journal_mode=WAL;")?;
