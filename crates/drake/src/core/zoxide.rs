@@ -178,6 +178,9 @@ fn submit_add_with(program: OsString, dir: &Path, max_pending: usize, deadline: 
     if !start {
         return;
     }
+    // Made before the future, so an effect dropped before its first poll
+    // still releases the flag.
+    let mut running = Running::new(&ADD);
     let id = crate::SCHEDULER.next_id();
     crate::SCHEDULER.submit(
         crate::core::effect::EffectMeta {
@@ -189,32 +192,54 @@ fn submit_add_with(program: OsString, dir: &Path, max_pending: usize, deadline: 
             window: None,
         },
         async move {
-            // Dropping the effect resets `running` so later submissions can start.
-            struct Running;
-            impl Drop for Running {
-                fn drop(&mut self) {
-                    probe("effect ended");
-                    if let Ok(mut q) = ADD.lock() {
-                        q.running = false;
-                    }
-                }
-            }
-            let _running = Running;
             probe("effect started");
-            loop {
-                let batch = match ADD.lock() {
-                    Ok(mut q) if !q.pending.is_empty() => std::mem::take(&mut q.pending),
-                    Ok(mut q) => {
-                        q.running = false;
-                        break;
-                    }
-                    Err(_) => break,
-                };
+            while let Some(batch) = running.next_batch() {
                 run_add(&program, &batch, deadline).await;
             }
             crate::core::effect::EffectState::Done(crate::core::effect::EffectOutcome::Unit)
         },
     );
+}
+
+/// Owns the add queue's `running` flag for one effect. Dropping the effect
+/// releases the flag so later submissions can start.
+struct Running {
+    queue: &'static Mutex<AddQueue>,
+    /// Cleared once `next_batch` released the flag: by then another effect may
+    /// own it, and this guard's drop must leave it alone.
+    holds: bool,
+}
+
+impl Running {
+    fn new(queue: &'static Mutex<AddQueue>) -> Self {
+        Self { queue, holds: true }
+    }
+
+    /// The folders waiting now; `None` ends the effect and releases the flag
+    /// in the same critical section that finds the queue empty.
+    fn next_batch(&mut self) -> Option<Vec<PathBuf>> {
+        match self.queue.lock() {
+            Ok(mut q) if !q.pending.is_empty() => Some(std::mem::take(&mut q.pending)),
+            Ok(mut q) => {
+                q.running = false;
+                self.holds = false;
+                None
+            }
+            Err(_) => None,
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        probe("effect ended");
+        if !self.holds {
+            return;
+        }
+        if let Ok(mut q) = self.queue.lock() {
+            q.running = false;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -447,6 +472,31 @@ mod tests {
             "one more drops the oldest"
         );
         assert_eq!(rels(&p), ["/b", "/c", "/d"]);
+    }
+
+    #[test]
+    fn an_ended_effect_never_releases_the_flag_of_the_next_one() {
+        static QUEUE: Mutex<AddQueue> = Mutex::new(AddQueue {
+            running: true,
+            pending: Vec::new(),
+        });
+        let mut first = Running::new(&QUEUE);
+        assert!(first.next_batch().is_none(), "the queue is empty");
+        // A submission between the empty check and the first effect's end
+        // starts a second effect.
+        let starts = |q: &Mutex<AddQueue>| {
+            let mut q = q.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            !std::mem::replace(&mut q.running, true)
+        };
+        assert!(starts(&QUEUE), "the second submission starts an effect");
+        let second = Running::new(&QUEUE);
+        drop(first);
+        assert!(
+            !starts(&QUEUE),
+            "a third submission started beside the running second effect"
+        );
+        drop(second);
+        assert!(starts(&QUEUE), "the second effect's end releases the flag");
     }
 
     #[test]
