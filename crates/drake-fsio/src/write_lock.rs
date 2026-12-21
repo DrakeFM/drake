@@ -49,7 +49,9 @@ impl WriteLock {
     pub fn rekey(&self, from: Uuid, to: Uuid) {
         let mut by_job = self.by_job.lock().unwrap();
         if let Some(paths) = by_job.remove(&from) {
-            by_job.insert(to, paths);
+            // Merged, as in `rekey_paths`: replacing would orphan `to`'s paths in
+            // `locked`, where no release could reach them.
+            by_job.entry(to).or_default().extend(paths);
         }
     }
 
@@ -115,6 +117,20 @@ impl Drop for WriteGuard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rekey_onto_a_live_job_merges() {
+        let lock = WriteLock::new();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let pa = vec![PathBuf::from("/w/a")];
+        let pb = vec![PathBuf::from("/w/b")];
+        assert!(lock.try_register_job(a, &pa));
+        assert!(lock.try_register_job(b, &pb));
+        lock.rekey(a, b);
+        lock.release_job(b);
+        assert!(!lock.is_blocked(&pa));
+        assert!(!lock.is_blocked(&pb));
+    }
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
