@@ -76,20 +76,19 @@ pub fn home_candidate() -> PathBuf {
 }
 
 fn home_or_root() -> (PathBuf, Option<String>) {
-    if let Ok(home) = std::env::var("HOME") {
-        let p = PathBuf::from(&home);
-        if std::fs::metadata(&p).is_ok_and(|m| m.is_dir()) {
-            return (p, None);
-        }
-        return (
+    home_or_root_from(std::env::var_os("HOME"))
+}
+
+/// The folder a failed open falls back to. It is not probed here: callers run on the
+/// main loop, and the window's own navigation probes it like any other folder.
+fn home_or_root_from(home: Option<std::ffi::OsString>) -> (PathBuf, Option<String>) {
+    match home.filter(|h| !h.is_empty()) {
+        Some(home) => (PathBuf::from(home), None),
+        None => (
             PathBuf::from("/"),
-            Some(format!("$HOME ({home}) is unreachable; opened / instead")),
-        );
+            Some("$HOME is not set; opened / instead".into()),
+        ),
     }
-    (
-        PathBuf::from("/"),
-        Some("$HOME is not set; opened / instead".into()),
-    )
 }
 
 fn fallback_home(reason: String) -> (PathBuf, Option<String>) {
@@ -104,6 +103,18 @@ fn fallback_home(reason: String) -> (PathBuf, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_home_fallback_is_named_not_probed() {
+        let unreachable = std::ffi::OsString::from("/nonexistent/drake-home");
+        assert_eq!(
+            home_or_root_from(Some(unreachable)),
+            (PathBuf::from("/nonexistent/drake-home"), None),
+            "the window's navigation reports an unreachable home"
+        );
+        assert_eq!(home_or_root_from(None).0, PathBuf::from("/"));
+        assert_eq!(home_or_root_from(Some("".into())).0, PathBuf::from("/"));
+    }
 
     #[test]
     fn open_reveals_a_file_and_keeps_a_dir() {
