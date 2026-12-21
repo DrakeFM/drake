@@ -827,6 +827,45 @@ impl Log {
             .append(true)
             .create_new(true)
             .open(&p)?;
+        let mut staging_created = false;
+        Self::init_new(
+            file,
+            p.clone(),
+            staging.clone(),
+            id,
+            direction,
+            edit,
+            &mut staging_created,
+        )
+        .map_err(|e| {
+            use std::fmt::Write as _;
+            // Nothing is mutated before `begin` returns `Ok`, so what this call
+            // created holds no recovery information. Staging goes first and the
+            // journal last, as in `retire`, so no staging outlives its journal.
+            let mut message = e.to_string();
+            if staging_created {
+                if let Err(c) = super::staging::discard_staging_durable(&staging) {
+                    let _ = write!(message, "; cleanup: {c}");
+                    return io::Error::new(e.kind(), message);
+                }
+            }
+            if let Err(c) = fs::remove_file(&p) {
+                let _ = write!(message, "; cleanup: {c}");
+            } else if let Err(c) = durability::sync_parent(&p) {
+                let _ = write!(message, "; cleanup: {c}");
+            }
+            io::Error::new(e.kind(), message)
+        })
+    }
+    fn init_new(
+        file: fs::File,
+        p: PathBuf,
+        staging: PathBuf,
+        id: Uuid,
+        direction: Direction,
+        edit: &FileEdit,
+        staging_created: &mut bool,
+    ) -> io::Result<Self> {
         rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
         let mut log = Self {
             file,
@@ -862,6 +901,7 @@ impl Log {
         })?;
         durability::sync_parent(&log.path)?;
         fs::create_dir(&log.staging)?;
+        *staging_created = true;
         fs::set_permissions(&log.staging, fs::Permissions::from_mode(0o700))?;
         durability::sync_node(&log.staging)?;
         if let FileEdit::PastedBytes { data, .. } = edit {
@@ -1095,6 +1135,28 @@ impl Drop for Scope {
             *n = n.saturating_sub(1);
         });
     }
+}
+
+/// Whether a reversal journal holds no complete record after its prefix. `Log::begin`
+/// appends the header as the first record and `execute` mutates nothing before
+/// `begin` returns, so such a journal is the remnant of an interrupted `begin`.
+pub(crate) fn headerless(bytes: &[u8]) -> bool {
+    bytes
+        .strip_prefix(PREFIX)
+        .is_some_and(|rest| !rest.windows(2).any(|w| w == b"\0\0"))
+}
+
+/// Removes the remnant of an interrupted `Log::begin` held under the caller's
+/// claim: staging first and the journal last, as in `Log::retire`.
+pub(crate) fn retire_headerless(journal: &Path) -> io::Result<()> {
+    super::staging::discard_staging_durable(&journal.with_extension("reversal")).map_err(error)?;
+    match fs::remove_file(journal) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    journal_claim::remove_abandon_record(journal);
+    durability::sync_parent(journal)
 }
 
 pub(crate) fn active() -> bool {
@@ -3816,6 +3878,47 @@ mod tests {
         assert!(link.is_dir(), "the directory at the link path stays");
         assert_eq!(fs::read(link.join("kept")).unwrap(), b"user data");
         assert_eq!(fs::read(&target).unwrap(), b"linked bytes");
+    }
+
+    #[test]
+    fn failed_log_init_removes_journal_and_staging() {
+        let f = Fixture::new();
+        let p = f.p("made");
+        fs::create_dir(&p).unwrap();
+        let edit = FileEdit::MkDir {
+            path: p,
+            created: Cell::new(true),
+        };
+        let dir = super::super::recovery::jobs_dir();
+        let id = Uuid::new_v4();
+        let staging = dir.join(format!("{id}.reversal"));
+        let probe = durability::TestProbe::start(Some((staging.clone(), 5)));
+        assert!(Log::begin(id, Direction::Undo, &edit, None).is_err());
+        drop(probe);
+        assert!(!dir.join(format!("{id}.journal")).exists());
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn headerless_reversal_journal_is_retired_by_scan() {
+        let _f = Fixture::new();
+        let dir = super::super::recovery::jobs_dir_for_test();
+        let id = Uuid::new_v4();
+        let journal = dir.join(format!("{id}.journal"));
+        let staging = dir.join(format!("{id}.reversal"));
+        fs::write(&journal, PREFIX).unwrap();
+        fs::create_dir(&staging).unwrap();
+        let torn = Uuid::new_v4();
+        let torn_journal = dir.join(format!("{torn}.journal"));
+        let mut bytes = PREFIX.to_vec();
+        bytes.extend_from_slice(b"{\"Header\":{\"id\"");
+        fs::write(&torn_journal, bytes).unwrap();
+        let scan = super::super::recovery::scan_after_drop();
+        assert!(scan.jobs.is_empty(), "{:?}", scan.jobs.len());
+        drop(scan);
+        assert!(!journal.exists());
+        assert!(!staging.exists());
+        assert!(!torn_journal.exists());
     }
 
     #[test]

@@ -94,6 +94,7 @@ impl RecoveryLog {
             staging,
             startup_error: None,
         };
+        let mut created = false;
         let init = (|| -> std::io::Result<()> {
             let kind_str: &[u8] = match kind {
                 JobKind::Copy => b"copy",
@@ -105,6 +106,7 @@ impl RecoveryLog {
                 .create_new(true)
                 .write(true)
                 .open(&log.path)?;
+            created = true;
             rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
                 .map_err(std::io::Error::from)?;
             log.file = Some(file);
@@ -120,7 +122,19 @@ impl RecoveryLog {
             Ok(())
         })();
         if let Err(e) = init {
-            log.startup_error = Some(e.to_string());
+            let mut message = e.to_string();
+            if created {
+                // No transfer mutation precedes a successful `ensure_ready`, so the
+                // journal this call created holds no recovery information.
+                log.file = None;
+                let cleanup = fs::remove_file(&log.path)
+                    .and_then(|()| super::durability::sync_parent(&log.path));
+                if let Err(c) = cleanup {
+                    use std::fmt::Write as _;
+                    let _ = write!(message, "; cleanup: {c}");
+                }
+            }
+            log.startup_error = Some(message);
         }
         log
     }
@@ -653,10 +667,17 @@ pub fn scan_incomplete() -> Scan {
                 continue;
             }
         };
-        let parsed = claim
-            .bytes(MAX_TRANSFER_JOURNAL)
-            .ok()
-            .and_then(|bytes| parse_journal(&p, &bytes));
+        let bytes = claim.bytes(MAX_TRANSFER_JOURNAL).ok();
+        if bytes.as_deref().is_some_and(super::reversal::headerless) {
+            if let Err(e) = super::reversal::retire_headerless(&p) {
+                tracing::warn!(
+                    "cannot remove interrupted reversal journal {}: {e}",
+                    p.display()
+                );
+            }
+            continue;
+        }
+        let parsed = bytes.and_then(|bytes| parse_journal(&p, &bytes));
         if let Some((mut job, reversal_settled)) = parsed {
             job.claim = Some(claim);
             if job.reversal.is_some() && reversal_settled {
@@ -1725,6 +1746,23 @@ mod tests {
             .unwrap();
         log.finish().unwrap();
         assert!(find_by_id(clean).is_none());
+    }
+
+    #[test]
+    fn failed_journal_init_leaves_no_journal() {
+        let root = std::env::temp_dir().join(format!("drake-failed-init-{}", Uuid::new_v4()));
+        set_jobs_base_for_test(root.join("data"));
+        let dir = jobs_dir();
+        let id = Uuid::new_v4();
+        // The first barrier on the jobs dir belongs to its creation, the second
+        // makes the header and kind records durable.
+        let probe = super::super::durability::TestProbe::start_after(dir.clone(), 5, 1);
+        let log = RecoveryLog::begin(id, JobKind::Copy);
+        drop(probe);
+        assert!(log.ensure_ready().is_err());
+        drop(log);
+        assert!(!dir.join(format!("{id}.journal")).exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
