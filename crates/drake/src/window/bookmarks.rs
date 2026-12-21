@@ -203,6 +203,7 @@ async fn run_edit(edit: BookmarkEdit, stuck: &Arc<Stuck>) -> Outcome {
 }
 
 async fn probe_all(paths: Vec<PathBuf>) -> Vec<Probe> {
+    let n = paths.len();
     let slots = Arc::new(tokio::sync::Semaphore::new(PROBES_AT_ONCE));
     let mut set = tokio::task::JoinSet::new();
     for (i, path) in paths.into_iter().enumerate() {
@@ -218,8 +219,13 @@ async fn probe_all(paths: Vec<PathBuf>) -> Vec<Probe> {
             out.push(pair);
         }
     }
-    out.sort_by_key(|(i, _)| *i);
-    let mut probes = vec![Probe::Timeout; out.len().max(out.last().map_or(0, |(i, _)| i + 1))];
+    place(n, out)
+}
+
+/// One probe per path, in path order. A path whose probe task failed counts
+/// as unchecked (`Timeout`), so it is kept rather than hidden.
+fn place(n: usize, out: Vec<(usize, Probe)>) -> Vec<Probe> {
+    let mut probes = vec![Probe::Timeout; n];
     for (i, probe) in out {
         if let Some(slot) = probes.get_mut(i) {
             *slot = probe;
@@ -322,6 +328,16 @@ mod tests {
         assert!(!refuses(&BookmarkEdit::Load, true));
         assert!(refuses(&add("/a"), true));
         assert!(!refuses(&add("/a"), false));
+    }
+
+    #[test]
+    fn a_failed_last_probe_keeps_its_path() {
+        let probes = place(3, vec![(1, Probe::NotFound), (0, Probe::DirOk)]);
+        assert_eq!(probes.len(), 3, "a path lost its probe");
+        assert!(matches!(
+            probes.as_slice(),
+            [Probe::DirOk, Probe::NotFound, Probe::Timeout]
+        ));
     }
 
     #[test]
