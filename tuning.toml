@@ -72,7 +72,7 @@ min_px = { type = "i32", value = 150, doc = "Narrowest the sidebar fits itself t
 max_px = { type = "i32", value = 360, doc = "Widest the sidebar fits itself to." }
 fit_slack_px = { type = "i32", value = 16, doc = "Room added to the widest entry when fitting." }
 slide = { type = "ms", value = 180, doc = "Sidebar open/shut animation." }
-bookmark_edit = { type = "ms", value = 3000, doc = "One bookmark edit in its helper (lock, read, write) before the helper is killed; the next edit waits until it is reaped." }
+bookmark_edit = { type = "ms", value = 3000, doc = "One bookmark edit in its helper (lock, read, write) before the helper is killed. Until it is reaped, edits are refused and the sidebar reload waits." }
 bookmark_lock_wait = { type = "ms", value = 2000, doc = "How long a bookmark helper retries the bookmark file lock held by another Drake process before it gives up." }
 
 [preview]

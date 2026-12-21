@@ -1020,11 +1020,35 @@ fn window_identity_bookmarks() {
                 fs::metadata(&file)?.file_type().is_fifo(),
                 "the stuck edit replaced the file",
             )?;
+            // Once the killed helper is reaped, the sidebar reloads: its helper
+            // opens the FIFO for reading, which lets a non-blocking writer in.
+            let reloaded = root.join("reloaded");
+            fs::create_dir(&reloaded)?;
+            let mut fresh = saved.clone();
+            fresh.extend_from_slice(format!("{}\n", bookmark_uri(&reloaded)).as_bytes());
+            let mut writer = None;
+            wait_until("the reload opened the bookmarks", DEFAULT_WAIT, || {
+                writer = rustix::fs::open(
+                    &file,
+                    rustix::fs::OFlags::WRONLY
+                        | rustix::fs::OFlags::NONBLOCK
+                        | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                )
+                .ok()
+                .map(File::from);
+                Ok(writer.is_some())
+            })?;
+            if let Some(mut writer) = writer {
+                writer.write_all(&fresh)?;
+            }
+            wait_until("the reload shows the file", DEFAULT_WAIT, || {
+                Ok(favorites_contain(fm.run.inspect()?, &reloaded))
+            })?;
             fs::remove_file(&file)?;
-            File::create(&file)?.write_all(&saved)?;
+            File::create(&file)?.write_all(&fresh)?;
             let last = root.join("last");
             fs::create_dir(&last)?;
-            // The timed-out load is not retried, so only this edit runs now.
             fm.run
                 .control("bookmark", json!({"op": "add", "path": path_text(&last)}))?;
             wait_until(

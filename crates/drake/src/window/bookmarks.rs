@@ -1,7 +1,6 @@
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
 
 use gtk4::glib;
@@ -10,14 +9,77 @@ use gtk4::subclass::prelude::*;
 use super::sidebar::{BookmarkEdit, SidebarData};
 use super::DrakeWindow;
 use crate::core::path::Probe;
-use crate::ops::bookmarks::{Edit, EditError};
+use crate::ops::bookmarks::{Edit, EditError, Stuck};
 use crate::strings;
+
+/// The bookmark requests of all windows, run one at a time. `W` is the
+/// requester's handle; tests use a plain value.
+struct Queue<W> {
+    items: VecDeque<(BookmarkEdit, W)>,
+    busy: bool,
+    /// A main-loop task waits for the stuck helper's reap.
+    waiting: bool,
+}
+
+impl<W> Default for Queue<W> {
+    fn default() -> Self {
+        Self {
+            items: VecDeque::new(),
+            busy: false,
+            waiting: false,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Next<W> {
+    Idle,
+    Run(W),
+    /// Start a task that waits for the reap and then asks again.
+    AwaitReap,
+}
+
+/// Whether a new request is refused at once rather than queued. While a
+/// timed-out helper has not exited, an edit is refused; a load waits for
+/// the reap, since it changes nothing and the sidebar needs it.
+fn refuses(edit: &BookmarkEdit, stuck: bool) -> bool {
+    stuck && !matches!(edit, BookmarkEdit::Load)
+}
+
+impl<W> Queue<W> {
+    /// The next step. While a timed-out helper has not exited no second one
+    /// starts: queued edits get their one terminal answer now, through
+    /// `refused`, instead of waiting for that exit; queued loads stay and run
+    /// once the helper is reaped.
+    fn next(&mut self, stuck: bool, refused: &mut Vec<W>) -> (Next<W>, Option<BookmarkEdit>) {
+        if self.busy {
+            return (Next::Idle, None);
+        }
+        if stuck {
+            let (loads, edits): (VecDeque<_>, VecDeque<_>) = self
+                .items
+                .drain(..)
+                .partition(|(edit, _)| matches!(edit, BookmarkEdit::Load));
+            refused.extend(edits.into_iter().map(|(_, w)| w));
+            self.items = loads;
+            if self.items.is_empty() || self.waiting {
+                return (Next::Idle, None);
+            }
+            self.waiting = true;
+            return (Next::AwaitReap, None);
+        }
+        let Some((edit, w)) = self.items.pop_front() else {
+            return (Next::Idle, None);
+        };
+        self.busy = true;
+        (Next::Run(w), Some(edit))
+    }
+}
 
 #[derive(Default)]
 struct Runner {
-    queue: VecDeque<(BookmarkEdit, glib::WeakRef<DrakeWindow>)>,
-    busy: bool,
-    stuck: Arc<AtomicBool>,
+    queue: Queue<glib::WeakRef<DrakeWindow>>,
+    stuck: Arc<Stuck>,
 }
 
 thread_local! {
@@ -29,10 +91,11 @@ const PROBES_AT_ONCE: usize = 8;
 pub(super) fn request(win: &DrakeWindow, edit: BookmarkEdit) {
     let refused = RUNNER.with(|r| {
         let mut r = r.borrow_mut();
-        if r.stuck.load(SeqCst) {
+        if refuses(&edit, r.stuck.is_set()) {
             return true;
         }
         r.queue
+            .items
             .push_back((edit, glib::prelude::ObjectExt::downgrade(win)));
         false
     });
@@ -44,29 +107,31 @@ pub(super) fn request(win: &DrakeWindow, edit: BookmarkEdit) {
 }
 
 fn run_next() {
-    // While a timed-out helper has not exited, no second one starts: queued
-    // edits get their one terminal answer now instead of waiting for that exit.
     let mut refused = Vec::new();
-    let next = RUNNER.with(|r| {
+    let (next, edit, stuck) = RUNNER.with(|r| {
         let mut r = r.borrow_mut();
-        if r.busy {
-            return None;
-        }
-        if r.stuck.load(SeqCst) {
-            refused.extend(r.queue.drain(..).map(|(_, win)| win));
-            return None;
-        }
-        let (edit, win) = r.queue.pop_front()?;
-        r.busy = true;
-        Some((edit, win, r.stuck.clone()))
+        let stuck = r.stuck.clone();
+        let (next, edit) = r.queue.next(stuck.is_set(), &mut refused);
+        (next, edit, stuck)
     });
     for win in refused {
         if let Some(win) = win.upgrade().filter(|w| !w.imp().closed.get()) {
             win.show_status_message(strings::MSG_BOOKMARKS_UNAVAILABLE, tracing::Level::WARN);
         }
     }
-    let Some((edit, requester, stuck)) = next else {
-        return;
+    let (requester, edit) = match (next, edit) {
+        (Next::Run(requester), Some(edit)) => (requester, edit),
+        (Next::AwaitReap, _) => {
+            // Waiting on a watch channel does no I/O; the reap itself runs
+            // on the tokio runtime.
+            glib::spawn_future_local(async move {
+                stuck.cleared().await;
+                RUNNER.with(|r| r.borrow_mut().queue.waiting = false);
+                run_next();
+            });
+            return;
+        }
+        _ => return,
     };
     let was_load = matches!(edit, BookmarkEdit::Load);
     let fail_msg: fn(String) -> String = match edit {
@@ -93,14 +158,14 @@ fn run_next() {
     glib::spawn_future_local(async move {
         let result = rx.recv().await;
         deliver(&requester, result, fail_msg, was_load);
-        RUNNER.with(|r| r.borrow_mut().busy = false);
+        RUNNER.with(|r| r.borrow_mut().queue.busy = false);
         run_next();
     });
 }
 
 type Outcome = Result<(Vec<(String, PathBuf)>, HashSet<PathBuf>, Vec<PathBuf>), EditError>;
 
-async fn run_edit(edit: BookmarkEdit, stuck: &Arc<AtomicBool>) -> Outcome {
+async fn run_edit(edit: BookmarkEdit, stuck: &Arc<Stuck>) -> Outcome {
     let mut not_pinned = Vec::new();
     let edit = match edit {
         BookmarkEdit::Load => Edit::Load,
@@ -205,6 +270,7 @@ fn deliver(
                 RUNNER.with(|r| {
                     r.borrow_mut()
                         .queue
+                        .items
                         .push_front((BookmarkEdit::Load, requester.clone()));
                 });
             }
@@ -214,9 +280,60 @@ fn deliver(
                 RUNNER.with(|r| {
                     r.borrow_mut()
                         .queue
+                        .items
                         .push_front((BookmarkEdit::Load, requester.clone()));
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn add(name: &str) -> BookmarkEdit {
+        BookmarkEdit::Add(PathBuf::from(name))
+    }
+
+    #[test]
+    fn reload_after_timeout_waits_for_the_reap_and_then_runs() {
+        let mut q = Queue::<u32>::default();
+        // The timed-out edit queued its reload; another window's edit follows.
+        q.items.push_back((BookmarkEdit::Load, 1));
+        q.items.push_back((add("/a"), 2));
+        let mut refused = Vec::new();
+        let (next, edit) = q.next(true, &mut refused);
+        assert_eq!(next, Next::AwaitReap);
+        assert!(edit.is_none());
+        assert_eq!(refused, [2], "the edit gets its terminal answer at once");
+        // Asking again while still stuck starts no second waiter.
+        let (next, _) = q.next(true, &mut refused);
+        assert_eq!(next, Next::Idle);
+        // The reap clears stuck; the waiter asks again.
+        q.waiting = false;
+        let (next, edit) = q.next(false, &mut refused);
+        assert_eq!(next, Next::Run(1));
+        assert!(matches!(edit, Some(BookmarkEdit::Load)));
+    }
+
+    #[test]
+    fn a_load_requested_while_stuck_is_queued_and_an_edit_is_refused() {
+        assert!(!refuses(&BookmarkEdit::Load, true));
+        assert!(refuses(&add("/a"), true));
+        assert!(!refuses(&add("/a"), false));
+    }
+
+    #[test]
+    fn edits_run_in_order_one_at_a_time() {
+        let mut q = Queue::<u32>::default();
+        q.items.push_back((add("/a"), 1));
+        q.items.push_back((add("/b"), 2));
+        let mut refused = Vec::new();
+        assert_eq!(q.next(false, &mut refused).0, Next::Run(1));
+        assert_eq!(q.next(false, &mut refused).0, Next::Idle);
+        q.busy = false;
+        assert_eq!(q.next(false, &mut refused).0, Next::Run(2));
+        assert_eq!(refused, Vec::<u32>::new());
     }
 }
