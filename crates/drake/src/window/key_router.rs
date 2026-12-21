@@ -763,7 +763,7 @@ impl DrakeWindow {
             }
             _ if DRAKE.is_transition(hit.action) => {
                 match self.dispatch(Command::ModeTransition {
-                    window_id: None,
+                    window_id: self.window_id(),
                     action: action.to_string(),
                 }) {
                     CommandResult::Error { message } => {

@@ -100,66 +100,66 @@ pub enum Command {
     },
 
     ClipCut {
-        window_id: Option<u32>,
+        window_id: u32,
         paths: Vec<PathBuf>,
     },
     ClipCopy {
-        window_id: Option<u32>,
+        window_id: u32,
         paths: Vec<PathBuf>,
     },
     Paste {
-        window_id: Option<u32>,
+        window_id: u32,
         destination: PathBuf,
     },
     ClearClipboard {
-        window_id: Option<u32>,
+        window_id: u32,
     },
     PasteBytes {
-        window_id: Option<u32>,
+        window_id: u32,
         path: PathBuf,
         bytes: Vec<u8>,
     },
 
     ShelfAdd {
-        window_id: Option<u32>,
+        window_id: u32,
         paths: Vec<PathBuf>,
     },
     ShelfRemove {
-        window_id: Option<u32>,
+        window_id: u32,
         paths: Vec<PathBuf>,
     },
     ShelfClear {
-        window_id: Option<u32>,
+        window_id: u32,
     },
     ShelfSync {
-        window_id: Option<u32>,
+        window_id: u32,
         paths: Vec<PathBuf>,
     },
 
     Navigate {
-        window_id: Option<u32>,
+        window_id: u32,
         path: PathBuf,
         #[serde(default)]
         already_resolved: bool,
     },
     SetView {
-        window_id: Option<u32>,
+        window_id: u32,
         kind: ViewKind,
     },
     SetFlatView {
-        window_id: Option<u32>,
+        window_id: u32,
         on: bool,
     },
     FocusFile {
-        window_id: Option<u32>,
+        window_id: u32,
         path: PathBuf,
     },
     SetSelection {
-        window_id: Option<u32>,
+        window_id: u32,
         paths: Vec<PathBuf>,
     },
     Refresh {
-        window_id: Option<u32>,
+        window_id: u32,
     },
 
     OpenWindow {
@@ -177,34 +177,36 @@ pub enum Command {
     },
 
     ModeTransition {
-        window_id: Option<u32>,
+        window_id: u32,
         action: String,
     },
 
     CancelJob {
-        window_id: Option<u32>,
+        window_id: u32,
         id: Uuid,
     },
     ListJobs {
-        window_id: Option<u32>,
+        window_id: u32,
     },
 
     Undo {
-        window_id: Option<u32>,
+        window_id: u32,
     },
     Redo {
-        window_id: Option<u32>,
+        window_id: u32,
     },
 
     Snapshot {
-        window_id: Option<u32>,
+        window_id: u32,
     },
     UndoHistory {
-        window_id: Option<u32>,
+        window_id: u32,
     },
 }
 
 impl Command {
+    /// The window the command addresses; `None` for commands that address
+    /// no window (file operations, opening a window).
     pub fn window_id(&self) -> Option<u32> {
         match self {
             Self::ClipCut { window_id, .. }
@@ -228,8 +230,9 @@ impl Command {
             | Self::Undo { window_id, .. }
             | Self::Redo { window_id, .. }
             | Self::Snapshot { window_id, .. }
-            | Self::UndoHistory { window_id, .. } => *window_id,
-            Self::CloseWindow { window_id } | Self::Action { window_id, .. } => Some(*window_id),
+            | Self::UndoHistory { window_id, .. }
+            | Self::CloseWindow { window_id }
+            | Self::Action { window_id, .. } => Some(*window_id),
             Self::Trash { .. }
             | Self::TrashExpecting { .. }
             | Self::Copy { .. }
@@ -271,8 +274,9 @@ impl Command {
             | Self::Undo { window_id, .. }
             | Self::Redo { window_id, .. }
             | Self::Snapshot { window_id, .. }
-            | Self::UndoHistory { window_id, .. } => *window_id = Some(id),
-            Self::CloseWindow { window_id } | Self::Action { window_id, .. } => *window_id = id,
+            | Self::UndoHistory { window_id, .. }
+            | Self::CloseWindow { window_id }
+            | Self::Action { window_id, .. } => *window_id = id,
             Self::Trash { .. }
             | Self::TrashExpecting { .. }
             | Self::Copy { .. }
@@ -330,10 +334,27 @@ mod tests {
         action.set_window_id(3);
         assert_eq!(action.window_id(), Some(3));
 
-        let mut undo = Command::Undo { window_id: None };
-        assert_eq!(undo.window_id(), None);
+        let mut undo = Command::Undo { window_id: 1 };
+        assert_eq!(undo.window_id(), Some(1));
         undo.set_window_id(3);
         assert_eq!(undo.window_id(), Some(3));
+    }
+
+    #[test]
+    fn window_commands_refuse_a_missing_window_id() {
+        for json in [
+            r#"{"op":"undo"}"#,
+            r#"{"op":"undo","window_id":null}"#,
+            r#"{"op":"navigate","path":"/tmp"}"#,
+            r#"{"op":"snapshot","window_id":null}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Command>(json).is_err(),
+                "{json} parsed without a window id"
+            );
+        }
+        let undo: Command = serde_json::from_str(r#"{"op":"undo","window_id":2}"#).unwrap();
+        assert_eq!(undo.window_id(), Some(2));
     }
 
     #[test]

@@ -1349,7 +1349,7 @@ impl DrakeWindow {
                     if let Some(win) = w2.upgrade() {
                         tracing::debug!(?path, "shelf: remove one");
                         win.dispatch(Command::ShelfRemove {
-                            window_id: None,
+                            window_id: win.window_id(),
                             paths: vec![path],
                         });
                     }
@@ -1944,7 +1944,7 @@ impl DrakeWindow {
             // ready; the first path's type stands for the selection.
             app_catalogue::prefetch(Self::content_type_of(&paths[..paths.len().min(1)]).as_deref());
             win.dispatch(Command::SetSelection {
-                window_id: None,
+                window_id: win.window_id(),
                 paths,
             });
         });
@@ -2136,7 +2136,7 @@ impl DrakeWindow {
                 }
 
                 win.dispatch(Command::SetSelection {
-                    window_id: None,
+                    window_id: win.window_id(),
                     paths: win.selected_paths(),
                 });
                 win.mark_first_listing_frame();
@@ -3397,7 +3397,7 @@ impl DrakeWindow {
         let started = glib::monotonic_time();
         self.apply_view(next);
         self.dispatch(Command::SetView {
-            window_id: None,
+            window_id: self.window_id(),
             kind: to_core_view(next),
         });
         latency::trace(self, "view-toggle", started);
@@ -3410,7 +3410,7 @@ impl DrakeWindow {
         tracing::info!(on, reason, "flat: switch");
         self.imp().flat_view.set(on);
         self.dispatch(Command::SetFlatView {
-            window_id: None,
+            window_id: self.window_id(),
             on,
         });
         if let Some(btn) = self.imp().flat_btn.borrow().as_ref() {
@@ -4479,7 +4479,7 @@ impl DrakeWindow {
 
     pub fn set_view(&self, kind: ViewKind) {
         self.dispatch(Command::SetView {
-            window_id: None,
+            window_id: self.window_id(),
             kind: to_core_view(kind),
         });
     }
@@ -4490,7 +4490,7 @@ impl DrakeWindow {
             self.focus_active_view(i);
         }
         self.dispatch(Command::FocusFile {
-            window_id: None,
+            window_id: self.window_id(),
             path: path.to_path_buf(),
         });
     }
@@ -6550,7 +6550,7 @@ impl DrakeWindow {
 
     fn refresh_status_total(&self) {
         self.dispatch(Command::SetSelection {
-            window_id: None,
+            window_id: self.window_id(),
             paths: self.selected_paths(),
         });
         self.recount_dot_entries();
@@ -6692,7 +6692,9 @@ impl DrakeWindow {
         glib::idle_add_local_once(move || {
             let Some(win) = win.upgrade() else { return };
             win.imp().refresh_pending.set(false);
-            win.dispatch(Command::Refresh { window_id: None });
+            win.dispatch(Command::Refresh {
+                window_id: win.window_id(),
+            });
         });
     }
 
@@ -7254,7 +7256,7 @@ impl DrakeWindow {
             paths
         );
         self.dispatch(Command::ClipCut {
-            window_id: None,
+            window_id: self.window_id(),
             paths,
         });
     }
@@ -7275,7 +7277,7 @@ impl DrakeWindow {
             paths
         );
         self.dispatch(Command::ClipCopy {
-            window_id: None,
+            window_id: self.window_id(),
             paths,
         });
     }
@@ -7839,11 +7841,15 @@ impl DrakeWindow {
             self.show_status_message(strings::MSG_CANT_UNDO_PERM_DELETE, tracing::Level::WARN);
             return;
         }
-        self.dispatch(Command::Undo { window_id: None });
+        self.dispatch(Command::Undo {
+            window_id: self.window_id(),
+        });
     }
 
     pub fn redo(&self) {
-        self.dispatch(Command::Redo { window_id: None });
+        self.dispatch(Command::Redo {
+            window_id: self.window_id(),
+        });
     }
 
     pub fn launch_file(&self, path: PathBuf) {

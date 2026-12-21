@@ -66,7 +66,7 @@ fn run(win: &DrakeWindow, step: &str) {
                 win.recursive_leave_hit_view();
             } else {
                 let _ = win.dispatch(crate::core::Command::ModeTransition {
-                    window_id: None,
+                    window_id: win.window_id(),
                     action: action.into(),
                 });
             }
@@ -144,11 +144,13 @@ fn run(win: &DrakeWindow, step: &str) {
             win.recursive_fold_enqueue(Some(EDIT), changes);
         }
         "undo" => {
-            let _ = win.dispatch(crate::core::Command::Undo { window_id: None });
+            let _ = win.dispatch(crate::core::Command::Undo {
+                window_id: win.window_id(),
+            });
         }
         "recursive-confirm" => {
             let _ = win.dispatch(crate::core::Command::ModeTransition {
-                window_id: None,
+                window_id: win.window_id(),
                 action: "mode.recursive-confirm".into(),
             });
         }
@@ -277,7 +279,7 @@ fn recursive_step(win: &DrakeWindow, term: &str) {
         "mode.search-recursive",
     ] {
         let _ = win.dispatch(Command::ModeTransition {
-            window_id: None,
+            window_id: win.window_id(),
             action: action.into(),
         });
     }

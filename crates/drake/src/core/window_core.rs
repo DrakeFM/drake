@@ -1430,7 +1430,7 @@ mod tests {
             dispatch(
                 &core,
                 Command::ModeTransition {
-                    window_id: None,
+                    window_id: 0,
                     action: action.into(),
                 },
             )
@@ -1504,7 +1504,7 @@ mod tests {
         let res = dispatch(
             &core,
             Command::Navigate {
-                window_id: None,
+                window_id: 0,
                 path: nonexistent_dir(),
                 already_resolved: false,
             },
@@ -1526,7 +1526,7 @@ mod tests {
         let forged = dispatch(
             &core,
             Command::Navigate {
-                window_id: None,
+                window_id: 0,
                 path: nonexistent_dir(),
                 already_resolved: true,
             },
@@ -1540,7 +1540,7 @@ mod tests {
 
     #[test]
     fn navigate_deserializes_without_already_resolved_as_false() {
-        let json = r#"{"op":"navigate","window_id":null,"path":"/tmp"}"#;
+        let json = r#"{"op":"navigate","window_id":0,"path":"/tmp"}"#;
         let cmd: Command = serde_json::from_str(json)
             .expect("a navigate message without already_resolved must parse");
         match cmd {

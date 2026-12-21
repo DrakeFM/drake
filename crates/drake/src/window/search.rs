@@ -379,7 +379,7 @@ impl DrakeWindow {
         tracing::debug!(target: "drake::search", why, "search: end");
         self.imp().search_keep_cursor.set(true);
         let result = self.dispatch(Command::ModeTransition {
-            window_id: None,
+            window_id: self.window_id(),
             action: "mode.search-cancel".into(),
         });
         if !matches!(result, crate::core::CommandResult::Ok) {

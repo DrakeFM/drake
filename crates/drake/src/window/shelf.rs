@@ -184,7 +184,7 @@ impl DrakeWindow {
         }
         tracing::debug!(?origin, n = paths.len(), "shelf: add");
         self.dispatch(Command::ShelfAdd {
-            window_id: None,
+            window_id: self.window_id(),
             paths,
         });
     }
@@ -227,7 +227,9 @@ impl DrakeWindow {
             .action(Role::Destructive, strings::LBL_SHELF_CLEAR, move || {
                 let Some(win) = win.upgrade() else { return };
                 tracing::debug!("shelf: cleared by the user");
-                win.dispatch(Command::ShelfClear { window_id: None });
+                win.dispatch(Command::ShelfClear {
+                    window_id: win.window_id(),
+                });
             })
             .present(self);
     }
@@ -246,7 +248,7 @@ impl DrakeWindow {
     fn restore_shelf_entries(&self, paths: Vec<PathBuf>) {
         let n = paths.len();
         self.dispatch(Command::ShelfAdd {
-            window_id: None,
+            window_id: self.window_id(),
             paths: paths.clone(),
         });
         let win = self.downgrade();
@@ -258,7 +260,7 @@ impl DrakeWindow {
                 if let Some(win) = win.upgrade() {
                     tracing::debug!(n = paths.len(), "shelf: restored entries removed again");
                     win.dispatch(Command::ShelfRemove {
-                        window_id: None,
+                        window_id: win.window_id(),
                         paths: paths.clone(),
                     });
                 }
@@ -281,7 +283,7 @@ impl DrakeWindow {
                 let Some(win) = win.upgrade() else { return };
                 tracing::debug!(n = paths.len(), "shelf: undone entries added back");
                 win.dispatch(Command::ShelfAdd {
-                    window_id: None,
+                    window_id: win.window_id(),
                     paths: paths.clone(),
                 });
             })
@@ -403,7 +405,7 @@ impl DrakeWindow {
             };
             tracing::debug!(items = paths.len(), "shelf: loaded");
             win.dispatch(Command::ShelfSync {
-                window_id: None,
+                window_id: win.window_id(),
                 paths,
             });
             if let Some(file) = file {
@@ -464,7 +466,7 @@ impl DrakeWindow {
             let Ok(paths) = rx.recv().await else { return };
             let Some(win) = win.upgrade() else { return };
             win.dispatch(Command::ShelfSync {
-                window_id: None,
+                window_id: win.window_id(),
                 paths,
             });
         });

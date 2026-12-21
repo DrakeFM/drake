@@ -1655,6 +1655,10 @@ fn check_recursive_ops(b: &mut Bindings) -> Result<()> {
         let id = b.run.job(op, values)?;
         b.run.terminal(&id, "ok").map(drop)
     };
+    let window_job = |b: &mut Bindings, op: &str| -> Result<()> {
+        let id = b.run.window_job(op, Value::Null)?;
+        b.run.terminal(&id, "ok").map(drop)
+    };
     let mark = |b: &mut Bindings, name: &str| -> Result<()> {
         cursor_to(b, name)?;
         tap("space")?;
@@ -1736,7 +1740,7 @@ fn check_recursive_ops(b: &mut Bindings) -> Result<()> {
         Ok(!names(b)?.iter().any(|n| n == "x3.txt"))
     })?;
     idle(b)?;
-    job(b, "undo", json!({"window_id": null}))?;
+    window_job(b, "undo")?;
     b.settle_for("move undone: back in place", secs(10), |b| {
         Ok(names(b)? == order)
     })?;
@@ -1757,15 +1761,15 @@ fn check_recursive_ops(b: &mut Bindings) -> Result<()> {
     b.settle_for("renamed twice", secs(10), |b| {
         Ok(has(b, "x4c.txt")? && !has(b, "x4b.txt")?)
     })?;
-    job(b, "undo", json!({"window_id": null}))?;
+    window_job(b, "undo")?;
     b.settle_for("undo: x4b", secs(10), |b| has(b, "x4b.txt"))?;
-    job(b, "undo", json!({"window_id": null}))?;
+    window_job(b, "undo")?;
     b.settle_for("undo: x4", secs(10), |b| Ok(names(b)? == order))?;
-    job(b, "redo", json!({"window_id": null}))?;
+    window_job(b, "redo")?;
     b.settle_for("redo: x4b", secs(10), |b| {
         Ok(has(b, "x4b.txt")? && paths(b)?.len() == 6)
     })?;
-    job(b, "undo", json!({"window_id": null}))?;
+    window_job(b, "undo")?;
     b.settle_for("undo again: x4", secs(10), |b| Ok(names(b)? == order))?;
     // A folder rename carries the hit below it.
     job(

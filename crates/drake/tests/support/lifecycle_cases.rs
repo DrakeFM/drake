@@ -151,7 +151,7 @@ mod lifecycle {
                 window_core::dispatch(
                     &self.core,
                     CoreCommand::SetSelection {
-                        window_id: None,
+                        window_id: 0,
                         paths: vec![self.root.join("unrelated")],
                     }
                 ),
@@ -173,7 +173,7 @@ mod lifecycle {
                 window_core::dispatch(
                     &self.core,
                     CoreCommand::CancelJob {
-                        window_id: None,
+                        window_id: 0,
                         id: self.id,
                     }
                 ),

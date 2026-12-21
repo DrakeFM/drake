@@ -610,7 +610,7 @@ mod graceful_stop {
             run.terminal(&id, "ok")?;
             require(!source.exists(), "forward move left its source")?;
             run.arm("compensation")?;
-            let id = run.job("undo", Value::Null)?;
+            let id = run.window_job("undo", Value::Null)?;
             wait_until("undo under way", secs(120), || {
                 run.inspect()?;
                 require(
@@ -887,7 +887,7 @@ mod graceful_stop {
             let target = fs.mount.join("pasted.bin");
             fs.arm()?;
             let bytes: Vec<u8> = (0..16).flat_map(|_| 0..=255u8).collect();
-            let id = run.job(
+            let id = run.window_job(
                 "paste_bytes",
                 json!({"path": path_text(&target), "bytes": bytes}),
             )?;

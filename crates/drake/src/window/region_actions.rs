@@ -378,7 +378,9 @@ impl DrakeWindow {
             .as_ref()
             .is_some_and(|c| c.kind == ClipKind::Cut);
         if is_cut {
-            self.dispatch(Command::ClearClipboard { window_id: None });
+            self.dispatch(Command::ClearClipboard {
+                window_id: self.window_id(),
+            });
             self.imp()
                 .dir_model
                 .mark_cut(&std::collections::HashSet::new());

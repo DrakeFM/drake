@@ -146,7 +146,9 @@ fn navigation() {
                     None
                 } else {
                     let wire = run.wire.clone().unwrap_or_default();
-                    let request = json!({"op": "navigate", "path": path_text(&a)});
+                    let window = run.window_id()?;
+                    let request =
+                        json!({"op": "navigate", "window_id": window, "path": path_text(&a)});
                     let (sender, receiver) = mpsc::channel();
                     let worker = std::thread::spawn(move || {
                         let _ = sender.send(exchange(&wire, &request));
@@ -223,7 +225,7 @@ fn reversal() {
             let before = run.inspect()?["history_depth"].as_i64().unwrap_or(-1);
             let before_bytes = files(&pair)?;
             run.arm("reversal")?;
-            let id = run.job(direction, json!({"window_id": null}))?;
+            let id = run.window_job(direction, json!({}))?;
             run.reached()?;
             require(
                 files(&pair)? == before_bytes,
@@ -312,7 +314,7 @@ fn reversal() {
         // release before terminal: that would hide a checkpoint deadlock.
         for attempt in 0..2 {
             run.arm("reversal")?;
-            let id = run.job("undo", json!({"window_id": null}))?;
+            let id = run.window_job("undo", json!({}))?;
             run.reached()?;
             run.held_row(&id, true)?;
             require(
@@ -332,7 +334,7 @@ fn reversal() {
             run.record("held-reversal-cancel", json!({"attempt": attempt}))?;
         }
         // The cancelled reservation and channel must not capture the next job.
-        let id = run.job("undo", json!({"window_id": null}))?;
+        let id = run.window_job("undo", json!({}))?;
         run.terminal(&id, "ok")?;
         require(
             fs::read(&source)? == b"A fixture\n",
@@ -394,7 +396,7 @@ fn transfer() {
                 .all(|p| p.as_str().is_some_and(|p| p.contains(&b_text))),
             "foreign folder selection",
         )?;
-        let undo = run.job("undo", json!({"window_id": null}))?;
+        let undo = run.window_job("undo", json!({}))?;
         run.terminal(&undo, "ok")?;
         require(
             fs::read(fs.backing.join(name))? == b"ORIGINAL\n",

@@ -364,6 +364,13 @@ impl Run {
         Ok(text(&result["id"], "job id")?.to_owned())
     }
 
+    /// Starts a job with a command addressed to this window: `values` gets
+    /// the window's id. Returns the job's id.
+    pub fn window_job(&mut self, op: &str, values: Value) -> Result<String> {
+        let window = self.window_id()?;
+        self.job(op, with(values, "window_id", window)?)
+    }
+
     /// Waits up to 45 s for the one terminal event of job `id`, checks its
     /// outcome, waits for the job and its row to go, records it, and returns
     /// the event.
@@ -410,8 +417,10 @@ impl Run {
         if gui {
             self.control("path", json!({"text": target}))?;
         } else {
+            let window = self.window_id()?;
             require(
-                self.command("navigate", json!({"path": target}))?["result"] == "ok",
+                self.command("navigate", json!({"window_id": window, "path": target}))?["result"]
+                    == "ok",
                 "IPC navigation failed",
             )?;
         }
@@ -579,11 +588,12 @@ impl Run {
 
     fn cancel_jobs(&mut self) -> Result<()> {
         let jobs = array(&self.inspect()?["jobs"], "jobs")?.clone();
+        let window = self.window_id()?;
         for job in jobs {
             if !truthy(&job["reversal"]) {
                 self.command(
                     "cancel_job",
-                    json!({"window_id": null, "id": job["id"].clone()}),
+                    json!({"window_id": window, "id": job["id"].clone()}),
                 )?;
             }
         }

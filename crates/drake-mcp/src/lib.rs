@@ -49,12 +49,39 @@ impl Manager {
         }
     }
 
+    /// The window a tool acts on: the one asked for, or else the only open
+    /// window.
+    async fn window(&self, requested: Option<u32>) -> Result<u32, String> {
+        if let Some(id) = requested {
+            return Ok(id);
+        }
+        let ids: Vec<u32> = self.list_windows().await?.iter().map(|w| w.id).collect();
+        pick_window(&ids)
+    }
+
     async fn dispatch(&self, command: Command) -> CommandResult {
         match request(&WireCmd::Cmd { command }).await {
             Ok(DaemonReply::Cmd { result }) => result,
             Ok(DaemonReply::Error { message }) => CommandResult::error(message),
             Ok(_) => CommandResult::error("unexpected reply from draked"),
             Err(e) => CommandResult::error(request_failed(e)),
+        }
+    }
+}
+
+/// Without an explicit `window_id` a tool acts on the only open window; with
+/// several open, guessing one would act on a window the caller did not choose.
+fn pick_window(ids: &[u32]) -> Result<u32, String> {
+    match ids {
+        [] => Err("no drake window; call open_window first".into()),
+        [only] => Ok(*only),
+        several => {
+            let list: Vec<String> = several.iter().map(u32::to_string).collect();
+            Err(format!(
+                "{} drake windows are open (ids {}); pass window_id to choose one",
+                several.len(),
+                list.join(", ")
+            ))
         }
     }
 }
@@ -80,7 +107,7 @@ impl DrakeServer {
         }
     }
 
-    async fn resolve(&self, window_id: Option<u32>, input: &str) -> Result<PathBuf, String> {
+    async fn resolve(&self, window_id: u32, input: &str) -> Result<PathBuf, String> {
         let p = PathBuf::from(input);
         if p.is_absolute() {
             return Ok(p);
@@ -89,7 +116,7 @@ impl DrakeServer {
         Ok(cwd.join(p))
     }
 
-    async fn window_cwd(&self, window_id: Option<u32>) -> Result<PathBuf, String> {
+    async fn window_cwd(&self, window_id: u32) -> Result<PathBuf, String> {
         match self.manager.dispatch(Command::Snapshot { window_id }).await {
             CommandResult::State { snapshot } => Ok(snapshot.cwd),
             CommandResult::Error { message } => Err(message),
@@ -188,9 +215,7 @@ impl DrakeServer {
         for id in ids {
             let line = match self
                 .manager
-                .dispatch(Command::Snapshot {
-                    window_id: Some(id),
-                })
+                .dispatch(Command::Snapshot { window_id: id })
                 .await
             {
                 CommandResult::State { snapshot } => {
@@ -223,12 +248,11 @@ impl DrakeServer {
 
     #[tool]
     async fn get_state(&self, params: Parameters<OptWindowIdParam>) -> String {
-        match self
-            .run(Command::Snapshot {
-                window_id: params.0.window_id,
-            })
-            .await
-        {
+        let window_id = match self.manager.window(params.0.window_id).await {
+            Ok(id) => id,
+            Err(e) => return format!("error: {e}"),
+        };
+        match self.run(Command::Snapshot { window_id }).await {
             Ok(r) => format_result(&r),
             Err(e) => format!("error: {e}"),
         }
@@ -236,12 +260,11 @@ impl DrakeServer {
 
     #[tool]
     async fn undo_history(&self, params: Parameters<OptWindowIdParam>) -> String {
-        match self
-            .run(Command::UndoHistory {
-                window_id: params.0.window_id,
-            })
-            .await
-        {
+        let window_id = match self.manager.window(params.0.window_id).await {
+            Ok(id) => id,
+            Err(e) => return format!("error: {e}"),
+        };
+        match self.run(Command::UndoHistory { window_id }).await {
             Ok(r) => format_result(&r),
             Err(e) => format!("error: {e}"),
         }
@@ -249,7 +272,10 @@ impl DrakeServer {
 
     #[tool]
     async fn navigate(&self, params: Parameters<PathParam>) -> String {
-        let wid = params.0.window_id;
+        let wid = match self.manager.window(params.0.window_id).await {
+            Ok(id) => id,
+            Err(e) => return format!("error: {e}"),
+        };
         let path = match self.resolve(wid, &params.0.path).await {
             Ok(p) => p,
             Err(e) => return format!("error: {e}"),
@@ -275,7 +301,10 @@ impl DrakeServer {
             "thumb" | "thumbnail" => ViewKind::Thumb,
             other => return format!("error: unknown view {other:?} — use 'detail' or 'thumb'"),
         };
-        let wid = params.0.window_id;
+        let wid = match self.manager.window(params.0.window_id).await {
+            Ok(id) => id,
+            Err(e) => return format!("error: {e}"),
+        };
         match self
             .run(Command::SetView {
                 window_id: wid,
@@ -290,7 +319,10 @@ impl DrakeServer {
 
     #[tool]
     async fn focus_file(&self, params: Parameters<PathParam>) -> String {
-        let wid = params.0.window_id;
+        let wid = match self.manager.window(params.0.window_id).await {
+            Ok(id) => id,
+            Err(e) => return format!("error: {e}"),
+        };
         let path = match self.resolve(wid, &params.0.path).await {
             Ok(p) => p,
             Err(e) => return format!("error: {e}"),
@@ -309,12 +341,11 @@ impl DrakeServer {
 
     #[tool]
     async fn undo(&self, params: Parameters<OptWindowIdParam>) -> String {
-        match self
-            .run(Command::Undo {
-                window_id: params.0.window_id,
-            })
-            .await
-        {
+        let window_id = match self.manager.window(params.0.window_id).await {
+            Ok(id) => id,
+            Err(e) => return format!("error: {e}"),
+        };
+        match self.run(Command::Undo { window_id }).await {
             Ok(r) => format_result(&r),
             Err(e) => format!("error: {e}"),
         }
@@ -322,12 +353,11 @@ impl DrakeServer {
 
     #[tool]
     async fn redo(&self, params: Parameters<OptWindowIdParam>) -> String {
-        match self
-            .run(Command::Redo {
-                window_id: params.0.window_id,
-            })
-            .await
-        {
+        let window_id = match self.manager.window(params.0.window_id).await {
+            Ok(id) => id,
+            Err(e) => return format!("error: {e}"),
+        };
+        match self.run(Command::Redo { window_id }).await {
             Ok(r) => format_result(&r),
             Err(e) => format!("error: {e}"),
         }
@@ -335,14 +365,38 @@ impl DrakeServer {
 
     #[tool]
     async fn list_jobs(&self, params: Parameters<OptWindowIdParam>) -> String {
-        match self
-            .run(Command::ListJobs {
-                window_id: params.0.window_id,
-            })
-            .await
-        {
+        let window_id = match self.manager.window(params.0.window_id).await {
+            Ok(id) => id,
+            Err(e) => return format!("error: {e}"),
+        };
+        match self.run(Command::ListJobs { window_id }).await {
             Ok(r) => format_result(&r),
             Err(e) => format!("error: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_window;
+
+    #[test]
+    fn the_only_window_is_picked() {
+        assert_eq!(pick_window(&[7]), Ok(7));
+    }
+
+    #[test]
+    fn no_window_asks_to_open_one() {
+        assert_eq!(
+            pick_window(&[]),
+            Err("no drake window; call open_window first".to_string())
+        );
+    }
+
+    #[test]
+    fn several_windows_are_listed_and_none_is_guessed() {
+        let message = pick_window(&[3, 9, 12]).unwrap_err();
+        assert!(message.contains("ids 3, 9, 12"), "{message}");
+        assert!(message.contains("pass window_id"), "{message}");
     }
 }

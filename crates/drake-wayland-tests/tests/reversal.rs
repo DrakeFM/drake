@@ -298,7 +298,7 @@ fn cancel_reversal(
     let before = run.inspect()?["history_depth"].clone();
     run.arm("compensation")?;
     let held: Result<String> = (|| {
-        let id = run.job(direction, Value::Null)?;
+        let id = run.window_job(direction, Value::Null)?;
         progress_until(run, &id, Some(0.35))?;
         run.screenshot_sized(&format!("{name}-transfer"), width, 680)?;
         require(
@@ -485,7 +485,7 @@ fn packages(run: &mut Run, fs: &mut Target, hold_only: bool) -> Result<()> {
         return run.record("B5-pass", json!({"checksums": true}));
     }
     for direction in ["undo", "redo"] {
-        let id = run.job(direction, Value::Null)?;
+        let id = run.window_job(direction, Value::Null)?;
         progress_until(run, &id, Some(0.2))?;
         run.screenshot(&format!("A-{direction}"))?;
         run.terminal(&id, "ok")?;
@@ -505,14 +505,14 @@ fn packages(run: &mut Run, fs: &mut Target, hold_only: bool) -> Result<()> {
         require(empty(&source)?, "cancelled undo left source remnants")?;
         run.record(&format!("{name}-pass"), json!({"checksums": true}))?;
     }
-    let id = run.job("undo", Value::Null)?;
+    let id = run.window_job("undo", Value::Null)?;
     run.terminal(&id, "ok")?;
     check_tree(&source, &expected)?;
     require(empty(&target)?, "successful undo left target")?;
     cancel_reversal(run, "redo", "B3-redo", 1600, false)?;
     check_tree(&source, &expected)?;
     require(empty(&target)?, "cancelled redo left target remnants")?;
-    let id = run.job("redo", Value::Null)?;
+    let id = run.window_job("redo", Value::Null)?;
     run.terminal(&id, "ok")?;
     check_tree(&target, &expected)?;
     run.record("B3-pass", json!({"checksums": true}))?;
@@ -531,12 +531,12 @@ fn instant(run: &mut Run) -> Result<()> {
         json!({"path": path_text(&file), "new_name": "renamed.txt"}),
     )?;
     run.terminal(&id, "ok")?;
-    let id = run.job("undo", Value::Null)?;
+    let id = run.window_job("undo", Value::Null)?;
     run.terminal(&id, "ok")?;
     require(fs::read_to_string(&file)? == "small fixture", "rename undo")?;
     let id = run.job("trash", json!({"paths": [path_text(&file)]}))?;
     run.terminal(&id, "ok")?;
-    let id = run.job("undo", Value::Null)?;
+    let id = run.window_job("undo", Value::Null)?;
     run.terminal(&id, "ok")?;
     require(fs::read_to_string(&file)? == "small fixture", "trash undo")?;
     run.record(
@@ -570,7 +570,7 @@ fn blocked(run: &mut Run, fs: &mut Hangfs) -> Result<()> {
     let source = a.join(name);
     require(digest(&source)? == expected, "initial cross-device move")?;
     fs.arm()?;
-    let id = run.job("undo", Value::Null)?;
+    let id = run.window_job("undo", Value::Null)?;
     fs.reached()?;
     progress_until(run, &id, None)?;
     run.control("cancel", json!({"id": id}))?;

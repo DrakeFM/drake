@@ -138,7 +138,7 @@ impl DrakeWindow {
             let Some(win) = win.upgrade() else { return };
             tracing::debug!(job_id = %id, reversal, "jobs-bar: cancel requested");
             win.dispatch(Command::CancelJob {
-                window_id: None,
+                window_id: win.window_id(),
                 id,
             });
         }));
@@ -246,7 +246,9 @@ impl DrakeWindow {
         }
         let was_cut_paste = self.imp().cut_paste_jobs.borrow_mut().remove(&id);
         if was_cut_paste && matches!(result, JobResult::Ok) {
-            self.dispatch(Command::ClearClipboard { window_id: None });
+            self.dispatch(Command::ClearClipboard {
+                window_id: self.window_id(),
+            });
         }
         let created = self.imp().new_item_jobs.borrow_mut().remove(&id);
         if let Some((path, follow_up)) = created.filter(|_| matches!(result, JobResult::Ok)) {

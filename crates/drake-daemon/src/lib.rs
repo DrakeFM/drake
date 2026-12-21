@@ -89,25 +89,19 @@ impl DaemonState {
             .collect()
     }
 
-    pub async fn find_window(&self, window_id: Option<u32>) -> Option<WindowEntry> {
+    pub async fn find_window(&self, window_id: u32) -> Option<WindowEntry> {
         let wins = self.windows.lock().await;
-        match window_id {
-            Some(id) => wins.iter().find(|w| w.id == id).cloned(),
-            None => wins.last().cloned(),
-        }
+        wins.iter().find(|w| w.id == window_id).cloned()
     }
 
     pub async fn dispatch_to_window(
         &self,
-        window_id: Option<u32>,
+        window_id: u32,
         mut cmd: drake_core::command::Command,
     ) -> drake_core::command::CommandResult {
         use drake_core::command::CommandResult;
         let Some(w) = self.find_window(window_id).await else {
-            return match window_id {
-                Some(id) => CommandResult::error(format!("no drake window with id {id}")),
-                None => CommandResult::error("no active drake window; call open_window first"),
-            };
+            return CommandResult::error(format!("no drake window with id {window_id}"));
         };
         cmd.set_window_id(w.local_id);
         match send_window_cmd(&w.sock, &cmd).await {
@@ -127,7 +121,7 @@ impl DaemonState {
 
     pub async fn close(&self, window_id: u32) -> drake_core::command::CommandResult {
         self.dispatch_to_window(
-            Some(window_id),
+            window_id,
             drake_core::command::Command::CloseWindow { window_id },
         )
         .await
@@ -374,12 +368,18 @@ async fn dispatch(cmd: WireCmd, state: &DaemonState) -> DaemonReply {
             result: state.close(window_id).await,
         },
 
-        WireCmd::Cmd { command } => {
-            let id = command.window_id();
-            DaemonReply::Cmd {
+        // A command that names no window is refused: routing it to whichever
+        // window registered last would act on a window the caller never chose.
+        WireCmd::Cmd { command } => match command.window_id() {
+            Some(id) => DaemonReply::Cmd {
                 result: state.dispatch_to_window(id, command).await,
-            }
-        }
+            },
+            None => DaemonReply::Cmd {
+                result: drake_core::command::CommandResult::error(
+                    "this command names no window; draked routes only window commands",
+                ),
+            },
+        },
     }
 }
 
@@ -549,7 +549,7 @@ mod tests {
         assert_ne!(first, again, "a re-registration must not keep the old id");
         let ids: Vec<u32> = block(state.list()).into_iter().map(|w| w.id).collect();
         assert_eq!(ids, vec![again]);
-        assert!(block(state.find_window(Some(first))).is_none());
+        assert!(block(state.find_window(first)).is_none());
     }
 
     #[test]
@@ -560,7 +560,7 @@ mod tests {
         block(state.unregister(std::path::Path::new("/s/a")));
         let ids: Vec<u32> = block(state.list()).into_iter().map(|w| w.id).collect();
         assert_eq!(ids, vec![b]);
-        assert!(block(state.find_window(Some(a))).is_none());
+        assert!(block(state.find_window(a)).is_none());
     }
 
     #[test]
@@ -584,14 +584,34 @@ mod tests {
         let dir = scratch("unreachable");
         let state = DaemonState::new();
         let id = block(state.register(10, 1, dir.join("gone.sock"), None));
-        let result = block(state.dispatch_to_window(
-            Some(id),
-            Command::Refresh {
-                window_id: Some(id),
-            },
-        ));
+        let result = block(state.dispatch_to_window(id, Command::Refresh { window_id: id }));
         assert!(matches!(result, CommandResult::Error { .. }));
         assert!(block(state.list()).is_empty());
+    }
+
+    #[test]
+    fn a_command_without_a_window_id_is_refused_not_routed() {
+        let dir = scratch("no-window-id");
+        let state = DaemonState::new();
+        // Routing to this window would fail to reach it and drop its registration.
+        let id = block(state.register(10, 7, dir.join("w.sock"), None));
+        let undo =
+            format!(r#"{{"protocol":{DAEMON_PROTOCOL},"cmd":"Cmd","command":{{"op":"undo"}}}}"#);
+        let reply = block(reply_for(&undo, &state));
+        assert!(matches!(reply, DaemonReply::Error { .. }), "{reply:?}");
+        let trash = format!(
+            r#"{{"protocol":{DAEMON_PROTOCOL},"cmd":"Cmd","command":{{"op":"trash","paths":["/x"]}}}}"#
+        );
+        let reply = block(reply_for(&trash, &state));
+        let DaemonReply::Cmd {
+            result: CommandResult::Error { message },
+        } = reply
+        else {
+            panic!("expected a refusal, got {reply:?}");
+        };
+        assert!(message.contains("names no window"), "{message}");
+        let ids: Vec<u32> = block(state.list()).into_iter().map(|w| w.id).collect();
+        assert_eq!(ids, vec![id], "a window was contacted");
     }
 
     #[test]
@@ -660,7 +680,8 @@ mod tests {
         let sock = dir.join("w.sock");
         let server = fake_window(&sock, 7, dir.to_path_buf());
         let public = block(state.register(10, 7, sock, None));
-        let result = block(state.dispatch_to_window(None, Command::Snapshot { window_id: None }));
+        let result =
+            block(state.dispatch_to_window(public, Command::Snapshot { window_id: public }));
         let _ = server.join();
         match result {
             CommandResult::State { snapshot } => assert_eq!(snapshot.window_id, public),
@@ -756,7 +777,7 @@ mod tests {
                 std::time::Duration::from_secs(2),
                 send_window_cmd_within(
                     &sock,
-                    &Command::Snapshot { window_id: None },
+                    &Command::Snapshot { window_id: 1 },
                     std::time::Duration::from_millis(100),
                     1 << 20,
                 ),
