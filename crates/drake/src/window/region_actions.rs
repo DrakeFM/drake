@@ -148,6 +148,19 @@ impl DrakeWindow {
         }
     }
 
+    fn enter_file_view(&self) {
+        let node = self
+            .imp()
+            .regions
+            .borrow()
+            .iter()
+            .find(|r| r.name() == "file-view")
+            .cloned();
+        if let Some(node) = node {
+            node.enter(true);
+        }
+    }
+
     fn run_find_action(&self, action: &str) -> bool {
         #[cfg(feature = "preview-rich")]
         {
@@ -159,7 +172,14 @@ impl DrakeWindow {
                 "find.next" => panel.find_step(true),
                 "find.previous" => panel.find_step(false),
                 // binding: cancel (preview.find) — close the bar, focus back where it was
-                "cancel" => panel.close_find(),
+                "cancel" => match panel.cancel_find() {
+                    super::preview::FindCancel::NotOpen => false,
+                    super::preview::FindCancel::FocusKept => true,
+                    super::preview::FindCancel::FocusLost => {
+                        self.enter_file_view();
+                        true
+                    }
+                },
                 _ => false,
             }
         }
@@ -458,26 +478,20 @@ impl DrakeWindow {
                 self.set_theater_mode(false);
                 true
             }
-            // binding: cancel (preview) — an open find bar closes first (focus
-            // stays on the control it is on), then focus back to the file view
+            // binding: cancel (preview) — an open find bar closes first (from a
+            // control of the bar, focus back where Ctrl+F was pressed; from
+            // another control, focus stays on it), then focus back to the file view
             "cancel" => {
                 #[cfg(feature = "preview-rich")]
-                if panel
-                    .as_ref()
-                    .is_some_and(super::preview::PreviewPanel::dismiss_find)
-                {
-                    return true;
+                match panel.as_ref().map_or(
+                    super::preview::FindCancel::NotOpen,
+                    super::preview::PreviewPanel::cancel_find,
+                ) {
+                    super::preview::FindCancel::NotOpen | super::preview::FindCancel::FocusLost => {
+                    }
+                    super::preview::FindCancel::FocusKept => return true,
                 }
-                let node = self
-                    .imp()
-                    .regions
-                    .borrow()
-                    .iter()
-                    .find(|r| r.name() == "file-view")
-                    .cloned();
-                if let Some(node) = node {
-                    node.enter(true);
-                }
+                self.enter_file_view();
                 true
             }
             // binding: copy.selection (preview) — the document's selection, through

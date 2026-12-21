@@ -1691,14 +1691,37 @@ fn pdf_find() {
             Ok(!truthy(&f["open"]) && !truthy(&f["no_text"]) && truthy(&f["entry_visible"]))
         })?;
 
+        // Esc on a button of the bar closes it like Esc in its entry: focus
+        // goes back to where Ctrl+F was pressed.
+        show_in_preview(b, "find.pdf")?;
+        chord(&["ctrl"], "f")?;
+        b.settle("find open", |b| Ok(b.key("scope")? == "preview.find"))?;
+        tap("Tab")?;
+        b.settle("Tab: a button of the bar", |b| {
+            let s = b.state()?;
+            Ok(s["scope"] == "preview" && truthy(&find(b)?["focus_in_bar"]))
+        })?;
+        let on = b.state()?;
+        tap("Escape")?;
+        b.settle(
+            "Esc on a bar button: closed, focus back in the file view",
+            |b| Ok(!truthy(&find(b)?["open"]) && b.key("scope")? == "file-view"),
+        )?;
+        b.run.record(
+            "pdf-find-esc-from-bar",
+            json!({"focus": on["focus_name"], "label": on["focus_label"]}),
+        )?;
+
         // Esc on another control of the preview closes the bar first, focus
         // staying there; the next Esc goes to the file view.
-        show_in_preview(b, "find.pdf")?;
         chord(&["ctrl"], "f")?;
         b.settle("find open", |b| Ok(b.key("scope")? == "preview.find"))?;
         for _ in 0..10 {
             let s = b.state()?;
-            if s["scope"] != "preview.find" && s["focus_region"] == "preview" {
+            if s["focus_region"] == "preview"
+                && s["scope"] != "preview.find"
+                && !truthy(&find(b)?["focus_in_bar"])
+            {
                 break;
             }
             tap("Tab")?;
@@ -1706,8 +1729,10 @@ fn pdf_find() {
         }
         let on = b.state()?;
         require(
-            on["focus_region"] == "preview" && on["scope"] != "preview.find",
-            format!("no other preview control: {on}"),
+            on["focus_region"] == "preview"
+                && on["scope"] != "preview.find"
+                && !truthy(&find(b)?["focus_in_bar"]),
+            format!("no preview control outside the bar: {on}"),
         )?;
         tap("Escape")?;
         b.settle("Esc closes the bar, focus stays", |b| {

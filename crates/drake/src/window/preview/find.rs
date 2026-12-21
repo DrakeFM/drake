@@ -230,9 +230,12 @@ impl FindBar {
         self.search();
     }
 
-    pub(super) fn close(&self) {
+    /// Closes the bar and puts focus back where it was when the bar opened.
+    /// False when that widget is gone or unmapped: hiding the focused control
+    /// leaves focus wherever GTK moves it, and the caller picks a place.
+    pub(super) fn close(&self) -> bool {
         if !self.is_open() {
-            return;
+            return true;
         }
         self.hide();
         let back = self
@@ -241,10 +244,11 @@ impl FindBar {
             .borrow_mut()
             .take()
             .and_then(|w| w.upgrade());
-        if let Some(w) = back.filter(gtk4::prelude::WidgetExt::is_mapped) {
-            w.grab_focus();
-        }
-        tracing::debug!("preview: find closed");
+        let restored = back
+            .filter(gtk4::prelude::WidgetExt::is_mapped)
+            .is_some_and(|w| w.grab_focus());
+        tracing::debug!(restored, "preview: find closed");
+        restored
     }
 
     pub(super) fn hide(&self) {
@@ -325,6 +329,12 @@ impl FindBar {
         if had_focus && self.is_open() {
             self.entry.grab_focus();
         }
+    }
+
+    /// Whether keyboard focus is on one of the bar's own controls.
+    pub(super) fn has_focus_within(&self) -> bool {
+        let focus = self.revealer.root().and_then(|r| r.focus());
+        focus.is_some_and(|f| f.is_ancestor(&self.revealer))
     }
 
     fn entry_has_focus(&self) -> bool {
@@ -451,6 +461,7 @@ impl FindBar {
             "entry_visible": self.entry.get_visible(),
             "notice": if self.notice.get_visible() { self.notice.text().to_string() } else { String::new() },
             "no_text": self.state.no_text.get(),
+            "focus_in_bar": self.has_focus_within(),
         })
     }
 

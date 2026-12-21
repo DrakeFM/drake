@@ -789,6 +789,19 @@ fn sniffs_as_text(path: &Path) -> bool {
     is_text_mime(&mime)
 }
 
+/// What Esc did to the preview's find bar.
+#[cfg(feature = "preview-rich")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindCancel {
+    /// The bar was closed already.
+    NotOpen,
+    /// The bar closed; focus is on a live control.
+    FocusKept,
+    /// The bar closed from its own focused control and the place focus came
+    /// from is gone.
+    FocusLost,
+}
+
 #[derive(Clone)]
 pub struct PreviewPanel {
     overlay: gtk4::Overlay,
@@ -1707,23 +1720,25 @@ impl PreviewPanel {
         true
     }
 
+    /// Esc for the find bar. From one of the bar's own controls (its entry or
+    /// a button) the bar closes and focus goes back to where Ctrl+F was
+    /// pressed; from another control of the preview the bar closes and focus
+    /// stays on that control.
     #[cfg(feature = "preview-rich")]
-    pub fn close_find(&self) -> bool {
+    pub fn cancel_find(&self) -> FindCancel {
         if !self.ctx.find.is_open() {
-            return false;
+            return FindCancel::NotOpen;
         }
-        self.ctx.find.close();
-        true
-    }
-
-    #[cfg(feature = "preview-rich")]
-    pub fn dismiss_find(&self) -> bool {
-        if !self.ctx.find.is_open() {
-            return false;
+        if self.ctx.find.has_focus_within() {
+            return if self.ctx.find.close() {
+                FindCancel::FocusKept
+            } else {
+                FindCancel::FocusLost
+            };
         }
         self.ctx.find.hide();
         tracing::debug!("preview: find closed from the preview region");
-        true
+        FindCancel::FocusKept
     }
 
     #[cfg(all(feature = "preview-rich", feature = "test-hooks"))]
