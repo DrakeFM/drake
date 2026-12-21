@@ -6,6 +6,7 @@ pub enum HelperMode {
     StatBatch,
     ProbeDir(PathBuf),
     ReadDir(PathBuf),
+    ReadLink(PathBuf),
     WalkDir { path: PathBuf, hidden: bool },
     MutateOne,
     TrashBatch,
@@ -22,6 +23,7 @@ impl HelperMode {
             HelperMode::StatBatch => "--stat-batch",
             HelperMode::ProbeDir(_) => "--probe-dir",
             HelperMode::ReadDir(_) => "--read-dir",
+            HelperMode::ReadLink(_) => "--read-link",
             HelperMode::WalkDir { .. } => "--walk-dir",
             HelperMode::MutateOne => "--mutate-one",
             HelperMode::TrashBatch => "--trash-batch",
@@ -54,6 +56,7 @@ pub fn from_flag<'a>(
         "--reversal-job" => HelperMode::ReversalJob,
         "--probe-dir" => return Some(path_arg(rest, "--probe-dir").map(HelperMode::ProbeDir)),
         "--read-dir" => return Some(path_arg(rest, "--read-dir").map(HelperMode::ReadDir)),
+        "--read-link" => return Some(path_arg(rest, "--read-link").map(HelperMode::ReadLink)),
         "--walk-dir" => {
             const USAGE: &str = "--walk-dir requires a mode (all|visible) and a path";
             let hidden = match rest.next().and_then(|m| m.to_str()) {
@@ -79,6 +82,7 @@ pub fn run(mode: HelperMode) -> i32 {
         HelperMode::StatBatch => super::stat_helper::run(),
         HelperMode::ProbeDir(path) => super::stat_helper::run_probe(&path),
         HelperMode::ReadDir(path) => super::stat_helper::run_read_dir(&path),
+        HelperMode::ReadLink(path) => super::stat_helper::run_read_link(&path),
         HelperMode::WalkDir { path, hidden } => super::walk_helper::run_walk_dir(&path, hidden),
         HelperMode::MutateOne => crate::ops::mutate_helper::run(),
         HelperMode::TrashBatch => crate::ops::trash_batch::child::run(),
@@ -148,6 +152,14 @@ mod tests {
             from_flag("--probe-dir", &mut [&p].into_iter()),
             Some(Ok(HelperMode::ProbeDir("/mnt/x".into())))
         );
+        assert_eq!(
+            from_flag("--read-link", &mut [&p].into_iter()),
+            Some(Ok(HelperMode::ReadLink("/mnt/x".into())))
+        );
+        assert!(matches!(
+            from_flag("--read-link", &mut [].iter()),
+            Some(Err(_))
+        ));
         assert_eq!(
             from_flag("--read-dir", &mut [&p].into_iter()),
             Some(Ok(HelperMode::ReadDir("/mnt/x".into())))

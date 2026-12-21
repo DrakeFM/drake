@@ -287,6 +287,13 @@ impl DrakeWindow {
                 self.confirm_and_delete_selected();
                 true
             }
+            // binding: link.edit (file-view) — the link form for the symbolic link at the cursor
+            ("link", "edit") => {
+                if let Some(path) = self.focused_path() {
+                    self.request_link_edit(path);
+                }
+                true
+            }
             // binding: media.play-pause (file-view) — before the list's own Space
             ("media", "play-pause") => {
                 super::preview::toggle_media_playback();

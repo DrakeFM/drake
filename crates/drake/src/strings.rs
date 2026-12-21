@@ -12,6 +12,7 @@ pub const LBL_MENU_OPEN: &str = "Open";
 pub const LBL_MENU_OPEN_WITH: &str = "Open with";
 pub const LBL_OPEN_WITH_DEFAULT: &str = "default";
 pub const LBL_MENU_RENAME: &str = "Rename";
+pub const LBL_MENU_EDIT_LINK: &str = "Edit link…";
 pub const LBL_MENU_CUT: &str = "Cut";
 pub const LBL_MENU_COPY: &str = "Copy";
 pub const LBL_MENU_COPY_CONTENTS: &str = "Copy Contents";
@@ -232,6 +233,8 @@ pub const LBL_PLACE_TRASH: &str = "Trash";
 pub const TTL_PASTE_IMAGE: &str = "Paste Image";
 pub const TTL_NEW_SYMLINK: &str = "New Symlink";
 pub const TTL_NEW_HARDLINK: &str = "New Hardlink";
+pub const TTL_EDIT_LINK: &str = "Edit Link";
+pub const MSG_LINK_UNREADABLE: &str = "The link could not be read";
 
 pub const LBL_TARGET_PATH: &str = "Target path";
 pub fn msg_menu_items(n: usize) -> String {

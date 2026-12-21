@@ -1634,7 +1634,10 @@ mod tests {
                 "{why}"
             );
         }
-        assert!(core.borrow().jobs.is_empty(), "a refused edit started a job");
+        assert!(
+            core.borrow().jobs.is_empty(),
+            "a refused edit started a job"
+        );
     }
 
     #[test]

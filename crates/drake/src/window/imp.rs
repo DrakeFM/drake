@@ -288,6 +288,8 @@ pub struct DrakeWindow {
     pub header_return: RefCell<Option<std::path::PathBuf>>,
     pub menu_targets: RefCell<Option<Vec<std::path::PathBuf>>>,
     pub menu_row: RefCell<Option<std::path::PathBuf>>,
+    /// The latest "Edit link…" request: a target read for an older one is stale.
+    pub link_edit_gen: Cell<u64>,
     pub status_msg_gen: Cell<u64>,
     pub status_active: Cell<bool>,
     pub status_hovered: Cell<bool>,
@@ -447,6 +449,7 @@ impl Default for DrakeWindow {
             header_return: RefCell::new(None),
             menu_targets: RefCell::new(None),
             menu_row: RefCell::new(None),
+            link_edit_gen: Cell::new(0),
             status_msg_gen: Cell::new(0),
             status_active: Cell::new(false),
             status_hovered: Cell::new(false),

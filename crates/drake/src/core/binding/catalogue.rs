@@ -496,6 +496,7 @@ const ACTIONS: &[ActionDef] = &[
     reg("view.refresh", WINDOW, "refresh"),
     reg("file.trash", WINDOW, "trash"),
     reg("file.delete", FILE_VIEW, "delete-permanently"),
+    act("link.edit", FILE_VIEW),
     reg("copy", WINDOW, "copy"),
     reg("cut", WINDOW, "cut"),
     reg("paste", WINDOW, "paste"),

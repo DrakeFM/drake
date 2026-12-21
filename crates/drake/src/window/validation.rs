@@ -251,6 +251,9 @@ impl DrakeWindow {
                     "path_text": self.imp().path_bar.borrow().as_ref().and_then(super::path_bar::PathBar::validation_text),
                     "path_editing": self.imp().path_bar.borrow().as_ref().is_some_and(super::path_bar::PathBar::is_editing),
                 });
+                state["keys"]["focus_text"] = json!(gtk4::prelude::GtkWindowExt::focus(self)
+                    .and_then(|w| w.downcast::<gtk4::Editable>().ok())
+                    .map(|e| e.text().to_string()));
                 state["model_loaded"] = json!(model.is_loaded());
                 state["listings_held"] = json!(crate::ops::wayland_test::held_listings());
                 state["marks_gen"] = json!(self.imp().marks_gen.get());

@@ -92,6 +92,58 @@ async fn stat_batch(paths: &[PathBuf], access: bool, follow: bool) -> Vec<Stat> 
     }
 }
 
+/// The raw target of the symbolic link `path`, read by a killable child
+/// within the stat deadline; `None` when `path` is no link or the read
+/// failed or timed out.
+pub async fn read_link_via_helper(path: &Path) -> Option<PathBuf> {
+    use tokio::io::AsyncReadExt;
+    use tokio::process::Command;
+
+    let mut child = Command::new(crate::headless::headless_exe())
+        .arg("--read-link")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| tracing::warn!("read-link: helper spawn failed: {e}"))
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let exchange = async {
+        let mut out = Vec::new();
+        stdout
+            .take(READ_LINK_LIMIT)
+            .read_to_end(&mut out)
+            .await
+            .ok()?;
+        let status = child.wait().await.ok()?;
+        status.success().then_some(out)
+    };
+    let out = tokio::time::timeout(stat_deadline(), exchange)
+        .await
+        .ok()??;
+    (!out.is_empty()).then(|| bytes_to_path(&out))
+}
+
+/// Linux's `PATH_MAX`: no link target is longer.
+pub(crate) const READ_LINK_LIMIT: u64 = 4096;
+
+/// `--read-link`: writes the raw target of the link at `path`.
+pub fn run_read_link(path: &Path) -> i32 {
+    use std::io::Write;
+    match std::fs::read_link(path) {
+        Ok(target) => {
+            let mut out = std::io::stdout().lock();
+            if out.write_all(path_bytes(&target)).is_err() || out.flush().is_err() {
+                return 1;
+            }
+            0
+        }
+        Err(_) => 1,
+    }
+}
+
 pub async fn stat_one(path: &Path) -> Option<(u64, i64)> {
     stat_paths(std::slice::from_ref(&path.to_path_buf()))
         .await

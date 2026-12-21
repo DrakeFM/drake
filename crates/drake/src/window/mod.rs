@@ -5366,6 +5366,13 @@ impl DrakeWindow {
                         "file.rename",
                     ));
                 }
+                if one && entry.link_kind() != crate::model::file_entry::LinkKind::No {
+                    open.push(keyed(
+                        Row::new("edit-link", strings::LBL_MENU_EDIT_LINK)
+                            .icon("insert-link-symbolic"),
+                        "link.edit",
+                    ));
+                }
                 if one && (self.imp().flat_view.get() || self.search_hit_view_shown()) {
                     open.push(
                         Row::new("show-in-folder", strings::LBL_MENU_SHOW_IN_FOLDER)
@@ -5512,12 +5519,14 @@ impl DrakeWindow {
                 return self.show_link_form(
                     crate::window::actions::LinkKind::Symbolic,
                     target_dir.to_path_buf(),
+                    None,
                 )
             }
             "new-hardlink" => {
                 return self.show_link_form(
                     crate::window::actions::LinkKind::Hard,
                     target_dir.to_path_buf(),
+                    None,
                 )
             }
             "open-terminal" => return self.open_terminal(target_dir.to_path_buf()),
@@ -5527,6 +5536,12 @@ impl DrakeWindow {
             let cwd = self.imp().dir_model.current_path();
             tracing::debug!(window_id = self.window_id(), path = %cwd.display(), "context menu: pin open folder");
             self.request_bookmark_edit(sidebar::BookmarkEdit::Add(cwd));
+            return;
+        }
+        if id == "edit-link" {
+            if let Some(path) = self.operation_targets().into_iter().next() {
+                self.request_link_edit(path);
+            }
             return;
         }
         if id == "show-in-folder" {
@@ -5584,7 +5599,119 @@ impl DrakeWindow {
         picker
     }
 
-    fn show_link_form(&self, kind: crate::window::actions::LinkKind, base: PathBuf) {
+    /// Opens the link form to edit the symbolic link at `path`. Its raw
+    /// target is read by a helper first; a file that is no symbolic link, a
+    /// failed read, a newer request or a closed window open nothing.
+    pub(crate) fn request_link_edit(&self, path: PathBuf) {
+        let Some(entry) = self.entry_of(&path) else {
+            return;
+        };
+        if entry.link_kind() == crate::model::file_entry::LinkKind::No {
+            tracing::debug!(path = %path.display(), "edit link: not a symbolic link");
+            return;
+        }
+        let Some(base) = path.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        let asked = self.imp().link_edit_gen.get().wrapping_add(1);
+        self.imp().link_edit_gen.set(asked);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let link = path.clone();
+        crate::SCHEDULER.submit(
+            crate::core::effect::EffectMeta {
+                id: crate::SCHEDULER.next_id(),
+                class: crate::core::effect::EffectClass::Read,
+                priority: crate::core::effect::Priority::Interactive,
+                deadline: None,
+                label: strings::msg_loading_path(&path),
+                window: Some(self.window_id()),
+            },
+            async move {
+                let _ = tx.send(crate::headless::stat_helper::read_link_via_helper(&link).await);
+                crate::core::effect::EffectState::Done(crate::core::effect::EffectOutcome::Unit)
+            },
+        );
+        let weak = self.downgrade();
+        glib::spawn_future_local(async move {
+            let target = rx.await.ok().flatten();
+            let Some(win) = weak.upgrade().filter(|w| !w.imp().closed.get()) else {
+                return;
+            };
+            if win.imp().link_edit_gen.get() != asked {
+                tracing::debug!("edit link: a newer request replaced this one");
+                return;
+            }
+            let Some(target) = target else {
+                win.show_status_message(strings::MSG_LINK_UNREADABLE, tracing::Level::WARN);
+                return;
+            };
+            tracing::debug!(path = %path.display(), target = %target.display(), "edit link: form");
+            win.show_link_form(
+                crate::window::actions::LinkKind::Symbolic,
+                base,
+                Some(link_form::Editing {
+                    link_path: path,
+                    target,
+                }),
+            );
+        });
+    }
+
+    /// The edit form's confirm: one `EditLink` for what the fields ask, or
+    /// nothing when they are as they were. False keeps the form open.
+    fn apply_link_edit(
+        &self,
+        editing: &link_form::Editing,
+        base: &Path,
+        name: &str,
+        target: &str,
+    ) -> bool {
+        let (new_name, new_target) = match link_form::edit_request(editing, name, target) {
+            link_form::EditRequest::Unchanged => return true,
+            link_form::EditRequest::Apply {
+                new_name,
+                new_target,
+            } => (new_name, new_target),
+        };
+        let new_link_path = base.join(&new_name);
+        tracing::debug!(link = %editing.link_path.display(), new = %new_link_path.display(),
+            target = %new_target.display(), "link form: editing link");
+        match self.dispatch(Command::EditLink {
+            window_id: self.window_id(),
+            link_path: editing.link_path.clone(),
+            old_target: editing.target.clone(),
+            new_link_path: new_link_path.clone(),
+            new_target,
+        }) {
+            CommandResult::JobStarted { id } => {
+                if base == self.imp().dir_model.current_path() {
+                    *self.imp().pending_reveal.borrow_mut() = Some((
+                        base.to_path_buf(),
+                        new_link_path,
+                        self.imp().marks_gen.get(),
+                    ));
+                } else {
+                    self.imp()
+                        .new_item_jobs
+                        .borrow_mut()
+                        .insert(id, (new_link_path, NewItemFollowUp::Reveal));
+                }
+                true
+            }
+            CommandResult::Error { message } => {
+                self.show_status_message(&message, tracing::Level::WARN);
+                false
+            }
+            _ => true,
+        }
+    }
+
+    fn show_link_form(
+        &self,
+        kind: crate::window::actions::LinkKind,
+        base: PathBuf,
+        editing: Option<link_form::Editing>,
+    ) {
         use crate::window::popup::{
             actions::{ActionGate, Role},
             stack::{FieldRef, Stack},
@@ -5637,6 +5764,7 @@ impl DrakeWindow {
                 target_ref.clone(),
                 name_ref.clone(),
             );
+            let editing = editing.clone();
             move || {
                 let Some(win) = win.upgrade() else {
                     return true;
@@ -5646,6 +5774,9 @@ impl DrakeWindow {
                 }
                 let target_str = target_ref.text().trim().to_string();
                 let name_str = name_ref.text().trim().to_string();
+                if let Some(editing) = &editing {
+                    return win.apply_link_edit(editing, &base, &name_str, &target_str);
+                }
                 let target_path = PathBuf::from(crate::window::path_bar::expand_tilde(&target_str));
                 let target_path = match kind {
                     crate::window::actions::LinkKind::Hard if target_path.is_relative() => {
@@ -5692,37 +5823,49 @@ impl DrakeWindow {
                 }
             }
         };
-        Surface::centred(match kind {
-            crate::window::actions::LinkKind::Symbolic => strings::TTL_NEW_SYMLINK,
-            crate::window::actions::LinkKind::Hard => strings::TTL_NEW_HARDLINK,
-        })
-        .body(Body::Stack(
-            Stack::new()
-                .key_value(
-                    strings::LBL_FIELD_LINK_FOLDER,
-                    crate::core::path_complete::display_tilde(&base),
-                )
-                .field_ref(
-                    strings::LBL_FIELD_TARGET,
-                    "",
-                    Some(strings::LBL_TARGET_PATH.to_string()),
-                    None,
-                    &target_ref,
-                )
-                .field_ref(
-                    strings::LBL_FIELD_NAME,
-                    "",
-                    Some(strings::LBL_LINK_NAME_PLACEHOLDER.to_string()),
-                    None,
-                    &name_ref,
-                ),
-        ))
-        .note_line(&name_note)
-        .note_line(&target_note)
-        .action_close(Role::Cancel, strings::LBL_CANCEL)
-        .action_check(Role::Primary, strings::LBL_CREATE, create)
-        .gate(&create_gate)
-        .present(self);
+        let (title, confirm) = match (&editing, kind) {
+            (Some(_), _) => (strings::TTL_EDIT_LINK, strings::LBL_SAVE),
+            (None, crate::window::actions::LinkKind::Symbolic) => {
+                (strings::TTL_NEW_SYMLINK, strings::LBL_CREATE)
+            }
+            (None, crate::window::actions::LinkKind::Hard) => {
+                (strings::TTL_NEW_HARDLINK, strings::LBL_CREATE)
+            }
+        };
+        let (target_text, name_text) = editing.as_ref().map_or_else(Default::default, |e| {
+            (
+                e.target.to_string_lossy().into_owned(),
+                e.name().to_string_lossy().into_owned(),
+            )
+        });
+        Surface::centred(title)
+            .body(Body::Stack(
+                Stack::new()
+                    .key_value(
+                        strings::LBL_FIELD_LINK_FOLDER,
+                        crate::core::path_complete::display_tilde(&base),
+                    )
+                    .field_ref(
+                        strings::LBL_FIELD_TARGET,
+                        target_text,
+                        Some(strings::LBL_TARGET_PATH.to_string()),
+                        None,
+                        &target_ref,
+                    )
+                    .field_ref(
+                        strings::LBL_FIELD_NAME,
+                        name_text,
+                        Some(strings::LBL_LINK_NAME_PLACEHOLDER.to_string()),
+                        None,
+                        &name_ref,
+                    ),
+            ))
+            .note_line(&name_note)
+            .note_line(&target_note)
+            .action_close(Role::Cancel, strings::LBL_CANCEL)
+            .action_check(Role::Primary, confirm, create)
+            .gate(&create_gate)
+            .present(self);
         let (Some(target), Some(name)) = (target_ref.entry(), name_ref.entry()) else {
             tracing::warn!("link form: the surface was not presented");
             return;
@@ -5743,7 +5886,8 @@ impl DrakeWindow {
             }),
         );
 
-        let name_touched = std::rc::Rc::new(std::cell::Cell::new(false));
+        // An edited link keeps its name unless the user changes it.
+        let name_touched = std::rc::Rc::new(std::cell::Cell::new(editing.is_some()));
         let autofill = {
             let (state, name, target, name_touched) = (
                 state.clone(),
@@ -5798,10 +5942,15 @@ impl DrakeWindow {
                     tracing::debug!("link form: the folder's names stay unknown");
                     return;
                 };
+                // The edited link's own name is not taken from itself.
+                let own = editing
+                    .as_ref()
+                    .map(|e| e.name().to_string_lossy().into_owned());
                 *state.taken.borrow_mut() = Some(
                     entries
                         .into_iter()
                         .map(|(n, _)| n.to_string_lossy().into_owned())
+                        .filter(|n| own.as_ref() != Some(n))
                         .collect(),
                 );
                 autofill();

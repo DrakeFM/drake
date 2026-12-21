@@ -35,6 +35,55 @@ pub(crate) struct Input<'a> {
     pub target_fact: TargetFact,
 }
 
+/// The link an edit form was opened for: its path and raw target, as read
+/// when the form opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Editing {
+    pub link_path: std::path::PathBuf,
+    pub target: std::path::PathBuf,
+}
+
+impl Editing {
+    pub(crate) fn name(&self) -> &std::ffi::OsStr {
+        self.link_path.file_name().unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EditRequest {
+    /// Name and target as they were: Confirm closes the form, nothing runs.
+    Unchanged,
+    Apply {
+        new_name: std::ffi::OsString,
+        new_target: std::path::PathBuf,
+    },
+}
+
+/// What the edit form's fields ask for. A field still showing its original
+/// text keeps the original bytes, so a non-UTF-8 name or target the user did
+/// not touch survives unchanged; an edited target has its `~` expanded.
+pub(crate) fn edit_request(editing: &Editing, name: &str, target: &str) -> EditRequest {
+    let old_name = editing.name();
+    let new_name = if name == old_name.to_string_lossy() {
+        old_name.to_os_string()
+    } else {
+        std::ffi::OsString::from(name)
+    };
+    let new_target = if target == editing.target.to_string_lossy() {
+        editing.target.clone()
+    } else {
+        std::path::PathBuf::from(crate::window::path_bar::expand_tilde(target))
+    };
+    if new_name == old_name && new_target == editing.target {
+        EditRequest::Unchanged
+    } else {
+        EditRequest::Apply {
+            new_name,
+            new_target,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub taken: std::cell::RefCell<Option<HashSet<String>>>,
@@ -149,6 +198,68 @@ mod tests {
             taken,
             target_fact: TargetFact::Exists { is_dir: false },
         }
+    }
+
+    fn editing(link: &[u8], target: &[u8]) -> Editing {
+        use std::os::unix::ffi::OsStrExt;
+        Editing {
+            link_path: std::path::Path::new("/d").join(std::ffi::OsStr::from_bytes(link)),
+            target: std::ffi::OsStr::from_bytes(target).into(),
+        }
+    }
+
+    #[test]
+    fn an_untouched_edit_form_changes_nothing() {
+        let e = editing(b"link", b"../target");
+        assert_eq!(
+            edit_request(&e, "link", "../target"),
+            EditRequest::Unchanged
+        );
+        let raw = editing(b"caf\xe9", b"t\xfe");
+        assert_eq!(
+            edit_request(&raw, "caf\u{fffd}", "t\u{fffd}"),
+            EditRequest::Unchanged,
+            "lossy text of untouched non-UTF-8 fields is the original"
+        );
+    }
+
+    #[test]
+    fn an_edited_field_is_applied_and_the_other_keeps_its_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = editing(b"caf\xe9", b"t\xfe");
+        match edit_request(&raw, "caf\u{fffd}", "new/target") {
+            EditRequest::Apply {
+                new_name,
+                new_target,
+            } => {
+                assert_eq!(
+                    new_name.as_bytes(),
+                    b"caf\xe9",
+                    "untouched name keeps its bytes"
+                );
+                assert_eq!(new_target, std::path::Path::new("new/target"));
+            }
+            EditRequest::Unchanged => panic!("an edited field changed nothing"),
+        }
+        match edit_request(&raw, "renamed", "t\u{fffd}") {
+            EditRequest::Apply {
+                new_name,
+                new_target,
+            } => {
+                assert_eq!(new_name, "renamed");
+                assert_eq!(new_target.as_os_str().as_bytes(), b"t\xfe");
+            }
+            EditRequest::Unchanged => panic!("an edited field changed nothing"),
+        }
+        let relative = editing(b"link", b"old");
+        assert_eq!(
+            edit_request(&relative, "link", "../new"),
+            EditRequest::Apply {
+                new_name: "link".into(),
+                new_target: "../new".into()
+            },
+            "a relative target stays relative"
+        );
     }
 
     #[test]

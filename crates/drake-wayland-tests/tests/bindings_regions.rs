@@ -1900,6 +1900,162 @@ fn menu_popups() {
     });
 }
 
+/// Whether a mapped label reads `text` (a menu row, a form's title).
+fn shows_label(b: &mut Bindings, text: &str) -> bool {
+    b.run.control("label", json!({"text": text})).is_ok()
+}
+
+/// Opens the context menu on `name` and reports whether it offers
+/// "Edit link…"; the menu is left open.
+fn menu_offers_edit_link(b: &mut Bindings, name: &str) -> Result<bool> {
+    select(b, name)?;
+    tap("Menu")?;
+    b.settle(&format!("context menu on {name}"), |b| scope_is(b, "menu"))?;
+    pause(0.3); // the popover's surface takes keys a moment after it maps
+    Ok(shows_label(b, "Edit link…"))
+}
+
+/// From an open context menu, jumps to "Edit link…" by its first letter
+/// (the only row starting with E) and runs it.
+fn edit_link_from_menu(b: &mut Bindings) -> Result<()> {
+    keys(&["e"])?;
+    pause(0.1);
+    tap("Return")?;
+    b.settle("edit link form", |b| {
+        Ok(scope_is(b, "popup.link.target")? && shows_label(b, "Edit Link"))
+    })
+}
+
+fn link_of(path: &Path) -> Result<String> {
+    Ok(fs::read_link(path)?.to_string_lossy().into_owned())
+}
+
+/// Replaces the focused field's text.
+fn field_text(text: &str) -> Result<()> {
+    chord(&["ctrl"], "a")?;
+    keys(&[text])
+}
+
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn edit_link() {
+    // "Edit link…": offered for symbolic links only, the link form prefilled
+    // with the name and the raw target, rename and retarget as one undoable
+    // step, a broken link retargeted, an untouched form changing nothing.
+    session("edit_link", MODE, |b| {
+        ensure_in_a(b)?;
+        let a = b.run.a.clone();
+        fs::write(a.join("target.txt"), "target\n")?;
+        fs::write(a.join("other.txt"), "other\n")?;
+        std::os::unix::fs::symlink("target.txt", a.join("link"))?;
+        std::os::unix::fs::symlink("missing-target", a.join("broken"))?;
+        fs::hard_link(a.join("target.txt"), a.join("hard"))?;
+        tap("F5")?;
+        b.settle("links listed", |b| {
+            Ok(has_name(b, "link")? && has_name(b, "broken")? && has_name(b, "hard")?)
+        })?;
+        pause(1.0); // any earlier config reload's refresh has landed
+
+        for (name, offered) in [("other.txt", false), ("hard", false), ("broken", true)] {
+            let got = menu_offers_edit_link(b, name)?;
+            require(
+                got == offered,
+                format!("Edit link… offered on {name}: {got}"),
+            )?;
+            tap("Escape")?;
+            b.settle("menu closed", |b| scope_is(b, "file-view"))?;
+        }
+
+        // The menu entry: the form opens prefilled, the target first. An open
+        // form keeps the window's size, so the capture size is set before.
+        b.run.screenshot_sized("edit-link-before", 1600, 800)?;
+        require(menu_offers_edit_link(b, "link")?, "no Edit link… on link")?;
+        edit_link_from_menu(b)?;
+        b.settle("target prefilled, raw and relative", |b| {
+            Ok(b.key("focus_text")? == "target.txt")
+        })?;
+        pause(0.5);
+        b.run.screenshot_sized("edit-link-form", 1600, 800)?;
+        field_text("other.txt")?;
+        tap("Tab")?;
+        b.settle("name prefilled", |b| Ok(b.key("focus_text")? == "link"))?;
+        field_text("renamed")?;
+        let depth = b.run.inspect()?["history_depth"].clone();
+        tap("Return")?;
+        b.settle("renamed and retargeted", |b| {
+            Ok(has_name(b, "renamed")? && !has_name(b, "link")? && scope_is(b, "file-view")?)
+        })?;
+        require(
+            link_of(&a.join("renamed"))? == "other.txt"
+                && fs::symlink_metadata(a.join("link")).is_err(),
+            "the edit did not leave one link renamed → other.txt",
+        )?;
+        b.settle("one history entry", |b| {
+            Ok(b.run.inspect()?["history_depth"].as_i64() == depth.as_i64().map(|d| d + 1))
+        })?;
+
+        // One undo puts back name and target; one redo replays both.
+        chord(&["ctrl"], "z")?;
+        b.settle("undo: link → target.txt again", |b| {
+            Ok(has_name(b, "link")? && !has_name(b, "renamed")?)
+        })?;
+        require(
+            link_of(&a.join("link"))? == "target.txt",
+            "undo left the old target",
+        )?;
+        chord(&["ctrl", "shift"], "z")?;
+        b.settle("redo: renamed → other.txt", |b| {
+            Ok(has_name(b, "renamed")? && !has_name(b, "link")?)
+        })?;
+        require(
+            link_of(&a.join("renamed"))? == "other.txt",
+            "redo left the target",
+        )?;
+
+        // A broken link, through the bindable action, in a narrow window:
+        // retarget only.
+        select(b, "broken")?;
+        b.run
+            .screenshot_sized("edit-link-broken-before", 560, 800)?;
+        let wid = b.window_id()?;
+        b.act(&wid, "link.edit", Value::Null)?;
+        b.settle("broken link's form", |b| {
+            Ok(scope_is(b, "popup.link.target")? && b.key("focus_text")? == "missing-target")
+        })?;
+        pause(0.5);
+        b.run.screenshot_sized("edit-link-form-narrow", 560, 800)?;
+        let before = b.run.inspect()?["history_depth"].as_i64();
+        field_text("target.txt")?;
+        tap("Return")?;
+        b.settle("broken link retargeted, one history entry", |b| {
+            Ok(scope_is(b, "file-view")?
+                && link_of(&b.run.a.join("broken"))? == "target.txt"
+                && b.run.inspect()?["history_depth"].as_i64() == before.map(|d| d + 1))
+        })?;
+
+        // Confirming an untouched form changes nothing.
+        let depth = b.run.inspect()?["history_depth"].clone();
+        select(b, "broken")?;
+        b.act(&wid, "link.edit", Value::Null)?;
+        b.settle("form again", |b| scope_is(b, "popup.link.target"))?;
+        tap("Return")?;
+        b.settle("closed", |b| scope_is(b, "file-view"))?;
+        pause(0.5);
+        require(
+            b.run.inspect()?["history_depth"] == depth
+                && link_of(&a.join("broken"))? == "target.txt",
+            "an untouched form ran an edit",
+        )?;
+
+        for name in ["target.txt", "other.txt", "renamed", "broken", "hard"] {
+            let _ = fs::remove_file(a.join(name));
+        }
+        tap("F5")?;
+        b.settle("fixture removed", |b| Ok(!has_name(b, "renamed")?))?;
+        b.run.record("edit-link", json!({"ok": true}))
+    });
+}
+
 fn popup_open(b: &mut Bindings) -> Result<bool> {
     active(b, "popup_open")
 }
