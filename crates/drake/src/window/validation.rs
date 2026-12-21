@@ -144,6 +144,8 @@ impl DrakeWindow {
                     "id": id, "mapped": row.container.is_mapped(), "width": row.container.width(), "counter": row.counter.text().to_string(),
                     "reversal": row.reversal, "tooltip": row.counter.tooltip_text().map(|s| s.to_string()),
                     "fraction": row.bar.fraction(), "widgets": widgets,
+                    "counter_ellipsized": row.counter.layout().is_ellipsized(),
+                    "view": row.view.get().map(|v| format!("{v:?}")),
                 })}).collect();
                 let model = &self.imp().dir_model;
                 let paths: Vec<_> = (0..model.n_items().min(200))

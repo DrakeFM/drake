@@ -34,6 +34,12 @@ pub const LBL_CANCELLING: &str = "Cancelling…";
 pub fn msg_cancelling_restored(done: u64, total: u64) -> String {
     format!("{LBL_CANCELLING}  ·  {done} of {total} restored")
 }
+pub fn msg_restored(done: u64, total: u64) -> String {
+    format!("{done} of {total} restored")
+}
+pub fn msg_count_compact(done: u64, total: u64) -> String {
+    format!("{done}/{total}")
+}
 pub const LBL_DELETE: &str = "Delete";
 pub const LBL_CREATE: &str = "Create";
 pub const LBL_SAVE: &str = "Save";

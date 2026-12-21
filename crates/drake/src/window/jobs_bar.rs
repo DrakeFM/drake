@@ -115,8 +115,11 @@ impl DrakeWindow {
         let name_label = gtk4::Label::new(Some(&label_text));
         name_label.set_xalign(0.0);
         // Ellipsize without a character-width minimum so the name can shrink
-        // before pushing cancel outside the narrower file-area overlay.
+        // before pushing cancel outside the narrower file-area overlay. A
+        // one-character natural width makes the name, not the counter, give
+        // way first: it shows more only through hexpand's spare width.
         name_label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+        name_label.set_max_width_chars(1);
         name_label.set_single_line_mode(true);
         name_label.set_hexpand(true);
         name_label.set_tooltip_text(Some(&tooltip));
@@ -689,26 +692,92 @@ fn whole(v: f64) -> u64 {
     v.round() as u64
 }
 
-fn cancelling_display(compensation: Option<(u64, Option<u64>)>) -> (String, Option<f64>) {
+/// The counter's texts for one state, longest first. Each later text drops
+/// words, never a number, so the shortest still shows the complete count.
+type Texts = Vec<String>;
+
+fn cancelling_display(compensation: Option<(u64, Option<u64>)>) -> (Texts, Option<f64>) {
     match compensation {
         Some((done, Some(total))) if total > 0 => (
-            strings::msg_cancelling_restored(done, total),
+            vec![
+                strings::msg_cancelling_restored(done, total),
+                strings::msg_restored(done, total),
+                strings::msg_count_compact(done, total),
+            ],
             Some(ratio(done, total).clamp(0.0, 1.0)),
         ),
-        _ => (strings::LBL_CANCELLING.to_string(), None),
+        _ => (vec![strings::LBL_CANCELLING.to_string()], None),
     }
 }
 
-fn operands_display(done: usize, total: usize) -> (String, f64) {
+fn operands_display(done: usize, total: usize) -> (Texts, f64) {
     let fraction = if total == 0 {
         0.0
     } else {
         ratio(done as u64, total as u64).clamp(0.0, 1.0)
     };
+    let done = done.min(total);
     (
-        strings::msg_trash_progress(done.min(total), total),
+        vec![
+            strings::msg_trash_progress(done, total),
+            strings::msg_count_compact(done as u64, total as u64),
+        ],
         fraction,
     )
+}
+
+fn determinate_display(pct: u64, done: &str, total: &str, eta: &str) -> Texts {
+    vec![
+        format!("{pct}%  ·  {done} of {total}{eta}"),
+        format!("{pct}%  ·  {done} of {total}"),
+        format!("{pct}%"),
+    ]
+}
+
+/// The first text that fits, else the last: the shortest is shown even
+/// where it does not fit, and the label's own ellipsis is the last resort.
+fn fitting(texts: &[String], fits: impl Fn(&str) -> bool) -> &str {
+    texts
+        .iter()
+        .find(|t| fits(t))
+        .or(texts.last())
+        .map_or("", String::as_str)
+}
+
+/// The width the counter has when every other control of its row has its
+/// natural width; `None` before the row is allocated.
+fn counter_budget(row: &JobRow) -> Option<i32> {
+    let width = row.container.width();
+    if width <= 0 {
+        return None;
+    }
+    let mut used = 0;
+    let mut shown = 0;
+    let mut child = row.container.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        if !widget.is_visible() {
+            continue;
+        }
+        shown += 1;
+        if widget != *row.counter.upcast_ref::<gtk4::Widget>() {
+            used += widget.measure(gtk4::Orientation::Horizontal, -1).1;
+        }
+    }
+    let gaps = row.container.spacing() * (shown - 1).max(0);
+    Some(width - used - gaps)
+}
+
+fn set_counter(row: &JobRow, texts: &[String]) {
+    let text = match counter_budget(row) {
+        Some(budget) => fitting(texts, |t| {
+            row.counter.create_pango_layout(Some(t)).pixel_size().0 <= budget
+        }),
+        None => texts.first().map_or("", String::as_str),
+    };
+    if row.counter.text() != text {
+        row.counter.set_text(text);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -750,12 +819,12 @@ fn update_row(id: Uuid, row: &JobRow, s: &ProgressSnap) {
     }
     match view {
         RowView::Cancelling => {
-            let (text, fraction) = cancelling_display(s.compensation);
+            let (texts, fraction) = cancelling_display(s.compensation);
             match fraction {
                 Some(f) => row.bar.set_fraction(f),
                 None => row.bar.pulse(),
             }
-            row.counter.set_text(&text);
+            set_counter(row, &texts);
         }
         RowView::Working => {
             row.bar.pulse();
@@ -769,13 +838,15 @@ fn update_row(id: Uuid, row: &JobRow, s: &ProgressSnap) {
             let pct = whole(frac * 100.0);
             sample_rate(row, s.bytes);
             let eta = eta_text(row, s.bytes, s.total_bytes);
-            row.counter.set_text(&format!(
-                "{}%  ·  {} of {}{}",
-                pct,
-                human_bytes(s.bytes),
-                human_bytes(s.total_bytes),
-                eta,
-            ));
+            set_counter(
+                row,
+                &determinate_display(
+                    pct,
+                    &human_bytes(s.bytes),
+                    &human_bytes(s.total_bytes),
+                    &eta,
+                ),
+            );
         }
         RowView::Counting => {
             row.bar.pulse();
@@ -783,9 +854,9 @@ fn update_row(id: Uuid, row: &JobRow, s: &ProgressSnap) {
                 .set_text(&format!("{} · {} items", human_bytes(s.bytes), s.items));
         }
         RowView::Operands => {
-            let (text, fraction) = operands_display(s.items, s.total_items);
+            let (texts, fraction) = operands_display(s.items, s.total_items);
             row.bar.set_fraction(fraction);
-            row.counter.set_text(&text);
+            set_counter(row, &texts);
         }
     }
 }
@@ -943,20 +1014,77 @@ mod view_tests {
         use super::{cancelling_display, strings};
         assert_eq!(
             cancelling_display(None),
-            (strings::LBL_CANCELLING.to_string(), None)
+            (vec![strings::LBL_CANCELLING.to_string()], None)
         );
         assert_eq!(
             cancelling_display(Some((0, None))),
-            (strings::LBL_CANCELLING.to_string(), None)
+            (vec![strings::LBL_CANCELLING.to_string()], None)
         );
         assert_eq!(
             cancelling_display(Some((0, Some(0)))).1,
             None,
             "nothing to restore stays a pulse"
         );
-        let (text, fraction) = cancelling_display(Some((3, Some(12))));
-        assert_eq!(text, strings::msg_cancelling_restored(3, 12));
+        let (texts, fraction) = cancelling_display(Some((3, Some(12))));
+        assert_eq!(texts[0], strings::msg_cancelling_restored(3, 12));
         assert_eq!(fraction, Some(0.25));
+    }
+
+    #[test]
+    fn the_counter_drops_words_before_numbers() {
+        use super::{cancelling_display, determinate_display, operands_display};
+        let (texts, _) = cancelling_display(Some((1, Some(98))));
+        assert_eq!(
+            texts,
+            [
+                "Cancelling…  ·  1 of 98 restored",
+                "1 of 98 restored",
+                "1/98"
+            ]
+        );
+        let (texts, _) = operands_display(7, 98);
+        assert_eq!(texts, ["7 of 98", "7/98"]);
+        assert_eq!(
+            determinate_display(40, "4 MB", "10 MB", "  ·  3 s left"),
+            [
+                "40%  ·  4 MB of 10 MB  ·  3 s left",
+                "40%  ·  4 MB of 10 MB",
+                "40%"
+            ]
+        );
+        for texts in [
+            cancelling_display(Some((12, Some(345)))).0,
+            operands_display(12, 345).0,
+        ] {
+            for text in &texts {
+                assert!(
+                    text.contains("12") && text.contains("345"),
+                    "{text} lost a number"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_longest_text_that_fits_is_shown() {
+        use super::fitting;
+        let texts: Vec<String> = [
+            "Cancelling…  ·  1 of 98 restored",
+            "1 of 98 restored",
+            "1/98",
+        ]
+        .map(String::from)
+        .to_vec();
+        let width = |limit: usize| move |t: &str| t.chars().count() <= limit;
+        assert_eq!(fitting(&texts, width(100)), texts[0]);
+        assert_eq!(fitting(&texts, width(20)), "1 of 98 restored");
+        assert_eq!(fitting(&texts, width(4)), "1/98");
+        assert_eq!(
+            fitting(&texts, width(2)),
+            "1/98",
+            "the shortest when none fits"
+        );
+        assert_eq!(fitting(&[], width(2)), "");
     }
 
     #[test]

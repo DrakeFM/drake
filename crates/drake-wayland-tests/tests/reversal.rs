@@ -328,9 +328,10 @@ fn cancel_reversal(
                     .iter()
                     .find(|r| {
                         r["id"] == id.as_str()
+                            && r["view"] == "Cancelling"
                             && r["counter"]
                                 .as_str()
-                                .is_some_and(|c| c.contains("restored"))
+                                .is_some_and(|c| c.chars().any(|ch| ch.is_ascii_digit()))
                     })
                     .cloned())
             },
@@ -359,7 +360,22 @@ fn cancel_reversal(
         run.screenshot_sized(&format!("{name}-compensation"), width, 680)?;
         run.inspect()?;
         let painted = find(&run.last["rows"], "rows", &id)?
-            .ok_or_else(|| Error::Assertion(format!("compensation row {id} gone")))?;
+            .ok_or_else(|| Error::Assertion(format!("compensation row {id} gone")))?
+            .clone();
+        // The counter's words may give way at this width, its numbers never.
+        let shown = text(&painted["counter"], "counter")?.to_owned();
+        let numbers = shown
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|n| !n.is_empty())
+            .count();
+        require(
+            !truthy(&painted["counter_ellipsized"]) && numbers == 2,
+            format!("compensation counter cut at {width} px: {painted}"),
+        )?;
+        run.record(
+            &format!("{name}-counter"),
+            json!({"width": width, "counter": shown}),
+        )?;
         let painted_width = painted["width"].as_f64().unwrap_or(0.0);
         for widget in array(&painted["widgets"], "widgets")? {
             if widget["type"] == "GtkButton" {
@@ -499,7 +515,7 @@ fn packages(run: &mut Run, fs: &mut Target, hold_only: bool) -> Result<()> {
         )?;
     }
     run.record("A1-A2-pass", Value::Null)?;
-    for (name, width) in [("B1-wide", 1600), ("B2-narrow", 500)] {
+    for (name, width) in [("B1-wide", 1600), ("B2-narrow", 500), ("B2-narrower", 380)] {
         cancel_reversal(run, "undo", name, width, false)?;
         check_tree(&target, &expected)?;
         require(empty(&source)?, "cancelled undo left source remnants")?;
