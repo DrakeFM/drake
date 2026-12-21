@@ -33,6 +33,7 @@ fn request_failed(e: RequestError) -> String {
     match e {
         RequestError::NotRunning => "draked is not running".into(),
         RequestError::NoReply => "draked did not reply".into(),
+        RequestError::TooLarge => "draked's reply exceeds the size limit".into(),
     }
 }
 

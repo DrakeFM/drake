@@ -117,14 +117,32 @@ pub struct Request {
 pub enum RequestError {
     NotRunning,
     NoReply,
+    TooLarge,
 }
 
 pub async fn request(cmd: &WireCmd) -> Result<DaemonReply, RequestError> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    request_at(
+        &sock_path(),
+        cmd,
+        crate::tuning::daemon::REPLY,
+        crate::tuning::daemon::REPLY_BYTES,
+    )
+    .await
+}
+
+/// One request to the daemon at `sock`: its reply line must arrive within `deadline`
+/// and be at most `limit` bytes.
+async fn request_at(
+    sock: &std::path::Path,
+    cmd: &WireCmd,
+    deadline: std::time::Duration,
+    limit: usize,
+) -> Result<DaemonReply, RequestError> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
 
     let send = async {
-        let mut stream = UnixStream::connect(sock_path())
+        let mut stream = UnixStream::connect(sock)
             .await
             .map_err(|_| RequestError::NotRunning)?;
         let line = serde_json::to_string(&OutgoingRequest {
@@ -141,12 +159,17 @@ pub async fn request(cmd: &WireCmd) -> Result<DaemonReply, RequestError> {
     let mut stream = tokio::time::timeout(crate::tuning::daemon::IPC, send)
         .await
         .map_err(|_| RequestError::NoReply)??;
-    let mut buf = String::new();
-    BufReader::new(&mut stream)
-        .read_line(&mut buf)
+    let mut buf = Vec::new();
+    let mut reader = BufReader::new((&mut stream).take(limit as u64 + 1));
+    let read = reader.read_until(b'\n', &mut buf);
+    tokio::time::timeout(deadline, read)
         .await
+        .map_err(|_| RequestError::NoReply)?
         .map_err(|_| RequestError::NoReply)?;
-    serde_json::from_str(buf.trim()).map_err(|_| RequestError::NoReply)
+    if buf.len() > limit {
+        return Err(RequestError::TooLarge);
+    }
+    serde_json::from_slice(buf.trim_ascii()).map_err(|_| RequestError::NoReply)
 }
 
 pub async fn send_cmd(cmd: &WireCmd) -> Option<DaemonReply> {
@@ -154,4 +177,74 @@ pub async fn send_cmd(cmd: &WireCmd) -> Option<DaemonReply> {
         .await
         .ok()?
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_DEADLINE: std::time::Duration = std::time::Duration::from_millis(200);
+    const TEST_LIMIT: usize = 1 << 20;
+
+    fn scratch_sock(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("drake-ipc-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir.join("daemon.sock")
+    }
+
+    /// A daemon that takes the request and never answers must not keep the caller
+    /// waiting past the reply deadline.
+    #[test]
+    fn a_silent_daemon_ends_the_request() {
+        let sock = scratch_sock("silent");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let stream = listener.accept();
+            let _ = released.recv();
+            drop(stream);
+        });
+        let outcome = crate::TOKIO.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                request_at(&sock, &WireCmd::ListWindows, TEST_DEADLINE, TEST_LIMIT),
+            )
+            .await
+        });
+        drop(release);
+        let _ = holder.join();
+        let _ = std::fs::remove_dir_all(sock.parent().expect("scratch dir"));
+        assert!(
+            matches!(outcome, Ok(Err(RequestError::NoReply))),
+            "{outcome:?}"
+        );
+    }
+
+    /// A reply line longer than the limit is refused, not buffered whole.
+    #[test]
+    fn an_oversized_reply_is_refused() {
+        use std::io::Write;
+        let sock = scratch_sock("oversized");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let chunk = vec![b'x'; 1 << 20];
+            for _ in 0..=(TEST_LIMIT >> 20) {
+                if stream.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        let outcome = crate::TOKIO.block_on(request_at(
+            &sock,
+            &WireCmd::ListWindows,
+            TEST_DEADLINE,
+            TEST_LIMIT,
+        ));
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(sock.parent().expect("scratch dir"));
+        assert_eq!(outcome.err(), Some(RequestError::TooLarge));
+    }
 }
