@@ -822,6 +822,16 @@ impl Log {
             log.verify_current()?;
             return Ok(log);
         }
+        let header = Record::Header {
+            id,
+            direction: format!("{direction:?}"),
+            edit: describe_edit(edit),
+            operands: edit.lock_paths().iter().map(|p| raw(p)).collect(),
+            origin: Some(super::reversal_helper::wire::encode_edit(edit)),
+        };
+        if !commit_records_fit(&header)? {
+            return Err(error("too large to undo; nothing changed"));
+        }
         let file = OpenOptions::new()
             .read(true)
             .append(true)
@@ -832,8 +842,7 @@ impl Log {
             file,
             p.clone(),
             staging.clone(),
-            id,
-            direction,
+            header,
             edit,
             &mut staging_created,
         )
@@ -861,8 +870,7 @@ impl Log {
         file: fs::File,
         p: PathBuf,
         staging: PathBuf,
-        id: Uuid,
-        direction: Direction,
+        header: Record,
         edit: &FileEdit,
         staging_created: &mut bool,
     ) -> io::Result<Self> {
@@ -892,13 +900,7 @@ impl Log {
             poisoned: false,
         };
         log.file.write_all(PREFIX)?;
-        log.append(Record::Header {
-            id,
-            direction: format!("{direction:?}"),
-            edit: describe_edit(edit),
-            operands: edit.lock_paths().iter().map(|p| raw(p)).collect(),
-            origin: Some(super::reversal_helper::wire::encode_edit(edit)),
-        })?;
+        log.append(header)?;
         durability::sync_parent(&log.path)?;
         fs::create_dir(&log.staging)?;
         *staging_created = true;
@@ -1135,6 +1137,28 @@ impl Drop for Scope {
             *n = n.saturating_sub(1);
         });
     }
+}
+
+/// Whether the journal can hold `header`, the commit `Outcome` and the longest
+/// `Settled` record: `PREFIX + 2·(header + 2) + settled_max ≤ MAX_JOURNAL`. The
+/// outcome carries the same encoded edit as the header's `origin`, so for
+/// `PastedBytes` and `Job` this is the commit budget. A trash outcome grows to
+/// `TrashExact`, so for trash variants the check is necessary, not sufficient.
+fn commit_records_fit(header: &Record) -> io::Result<bool> {
+    let overflow = || error("reversal record size overflow");
+    let h = serde_json::to_vec(header).map_err(error)?.len() as u64;
+    let settled = serde_json::to_vec(&Record::Settled {
+        disposition: "rolled-back".into(),
+    })
+    .map_err(error)?
+    .len() as u64;
+    let need = h
+        .checked_add(2)
+        .and_then(|r| r.checked_mul(2))
+        .and_then(|n| n.checked_add(PREFIX.len() as u64))
+        .and_then(|n| n.checked_add(settled + 2))
+        .ok_or_else(overflow)?;
+    Ok(need <= MAX_JOURNAL)
 }
 
 /// Whether a reversal journal holds no complete record after its prefix. `Log::begin`
@@ -3919,6 +3943,31 @@ mod tests {
         assert!(!journal.exists());
         assert!(!staging.exists());
         assert!(!torn_journal.exists());
+    }
+
+    #[test]
+    fn oversized_paste_reversal_is_refused_before_mutation() {
+        let f = Fixture::new();
+        let p = f.p("paste");
+        // 40 MiB of 255 serialize to 160 MiB per record: the header fits the
+        // journal limit, header and outcome together do not.
+        let data = std::sync::Arc::new(vec![255u8; 40 * 1024 * 1024]);
+        fs::write(&p, data.as_slice()).unwrap();
+        let edit = FileEdit::PastedBytes {
+            path: p.clone(),
+            data,
+            created: Cell::new(true),
+        };
+        let r = run(Uuid::new_v4(), Direction::Undo, edit, None);
+        assert_ne!(r.breakage, Breakage::None, "{:?}", r.message);
+        assert!(r.retry.is_none(), "{:?}", r.message);
+        assert!(p.exists(), "the pasted file stays");
+        let journals = fs::read_dir(super::super::recovery::jobs_dir()).map_or(0, |d| {
+            d.flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "journal"))
+                .count()
+        });
+        assert_eq!(journals, 0, "{:?}", r.message);
     }
 
     #[test]
