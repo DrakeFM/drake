@@ -62,6 +62,14 @@ fn opts_for(conflict: ConflictPolicy) -> TransferOpts {
     }
 }
 
+/// True when `Skip` leaves `src` alone because its name already exists in `dest`.
+fn skips_existing(conflict: ConflictPolicy, src: &Path, dest: &Path) -> bool {
+    conflict == ConflictPolicy::Skip
+        && src
+            .file_name()
+            .is_some_and(|name| std::fs::symlink_metadata(dest.join(name)).is_ok())
+}
+
 pub fn run() -> i32 {
     drake_core::stop::ignore_termination();
     #[cfg(feature = "test-hooks")]
@@ -304,6 +312,11 @@ fn run_transfer(
     let mut committed = Vec::new();
     let mut leaves = Vec::new();
     for (index, src) in job.sources.iter().enumerate() {
+        // Checked per leaf, here in the child, so the window's command handler stats
+        // nothing; skipping keeps every later leaf's index.
+        if skips_existing(job.conflict, src, &job.dest) {
+            continue;
+        }
         match transfer_fn(src, &job.dest, opts, &staging, progress, &log) {
             LeafResult::Done { dst, provenance } => {
                 let leaf = Leaf {
@@ -485,6 +498,21 @@ impl AckLatch {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn skip_leaves_alone_only_names_that_exist_at_the_destination() {
+        let root = std::env::temp_dir().join(format!("drake-skip-{}", std::process::id()));
+        let dest = root.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("taken"), b"kept").unwrap();
+        let taken = root.join("src/taken");
+        let free = root.join("src/free");
+        assert!(skips_existing(ConflictPolicy::Skip, &taken, &dest));
+        assert!(!skips_existing(ConflictPolicy::Skip, &free, &dest));
+        assert!(!skips_existing(ConflictPolicy::KeepBoth, &taken, &dest));
+        assert!(!skips_existing(ConflictPolicy::Overwrite, &taken, &dest));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     use super::*;
     use crate::ops::edit::Provenance;
     use crate::ops::staging::{slot_name, StagedRef};

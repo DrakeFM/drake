@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use tokio::sync::broadcast;
@@ -14,7 +14,6 @@ use crate::core::{
 };
 use crate::ops::edit::{self as ops_edit, FileEdit, JobKind};
 use crate::ops::jobs::{Direction, JobManager, JobPlan, WorkerOutcome};
-use crate::ops::transfer;
 
 pub struct WindowCore {
     pub window_id: u32,
@@ -221,7 +220,6 @@ fn copy(
     dst_dir: PathBuf,
     conflict: ConflictPolicy,
 ) -> CommandResult {
-    let sources = resolve_skip(sources, &dst_dir, conflict);
     if sources.is_empty() {
         return CommandResult::Ok;
     }
@@ -235,7 +233,6 @@ fn mv(
     conflict: ConflictPolicy,
     consume_cut_clipboard: bool,
 ) -> CommandResult {
-    let sources = resolve_skip(sources, &dst_dir, conflict);
     if sources.is_empty() {
         return CommandResult::Ok;
     }
@@ -243,19 +240,6 @@ fn mv(
         core,
         JobPlan::move_(sources, dst_dir, conflict, consume_cut_clipboard),
     )
-}
-
-fn resolve_skip(sources: Vec<PathBuf>, dst_dir: &Path, conflict: ConflictPolicy) -> Vec<PathBuf> {
-    if conflict != ConflictPolicy::Skip {
-        return sources;
-    }
-    let clashing: std::collections::HashSet<PathBuf> = transfer::find_conflicts(&sources, dst_dir)
-        .into_iter()
-        .collect();
-    sources
-        .into_iter()
-        .filter(|s| !clashing.contains(s))
-        .collect()
 }
 
 fn delete(core: &Rc<RefCell<WindowCore>>, paths: Vec<PathBuf>) -> CommandResult {
