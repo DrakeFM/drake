@@ -215,6 +215,71 @@ pub(crate) fn replace_link(
     durability::sync_parent(&from)
 }
 
+/// The checks a link edit request passes before anything is touched: both
+/// paths in one folder, valid names, non-empty targets, something changed.
+pub fn check_request(
+    link: &Path,
+    old_target: &Path,
+    new_link: &Path,
+    new_target: &Path,
+) -> Result<(), String> {
+    let (Some(dir), Some(from), Some(to)) = (link.parent(), link.file_name(), new_link.file_name())
+    else {
+        return Err("a link edit needs a link in a folder".into());
+    };
+    if new_link.parent() != Some(dir) {
+        return Err("a link edit keeps the link in its folder".into());
+    }
+    if !valid_name(from) || !valid_name(to) {
+        return Err("a link name must be one non-empty path component".into());
+    }
+    if old_target.as_os_str().is_empty() || new_target.as_os_str().is_empty() {
+        return Err("a link target must not be empty".into());
+    }
+    if from == to && old_target == new_target {
+        return Err("the link edit changes nothing".into());
+    }
+    Ok(())
+}
+
+/// The mutate helper's link edit: `link` → `old_target` becomes `new_link`
+/// → `new_target`; `tag` names the temporary link.
+pub fn edit_link(
+    link: &Path,
+    old_target: &Path,
+    new_link: &Path,
+    new_target: &Path,
+    tag: &str,
+) -> super::transfer::Outcome {
+    let fail = |error: String| super::transfer::Outcome {
+        committed: Vec::new(),
+        error: Some(error),
+        no_trash: false,
+    };
+    if let Err(e) = check_request(link, old_target, new_link, new_target) {
+        return fail(e);
+    }
+    let (Some(dir), Some(from), Some(to)) = (link.parent(), link.file_name(), new_link.file_name())
+    else {
+        return fail("a link edit needs a link in a folder".into());
+    };
+    let swap = LinkSwap {
+        dir,
+        from,
+        from_target: old_target,
+        to,
+        to_target: new_target,
+    };
+    match replace_link(&swap, tag, |_| Ok(())) {
+        Ok(()) => super::transfer::Outcome {
+            committed: vec![new_link.to_path_buf()],
+            error: None,
+            no_trash: false,
+        },
+        Err(e) => fail(e.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,6 +315,36 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn a_request_names_one_link_in_one_folder_and_a_change() {
+        let ok = check_request(
+            Path::new("/d/a"),
+            Path::new("t"),
+            Path::new("/d/b"),
+            Path::new("u"),
+        );
+        assert_eq!(ok, Ok(()));
+        for (link, old, new_link, new, why) in [
+            ("/d/a", "t", "/e/a", "u", "another folder"),
+            ("/d/a", "t", "/d/a", "t", "no change"),
+            ("/d/a", "", "/d/a", "u", "empty old target"),
+            ("/d/a", "t", "/d/b", "", "empty new target"),
+            ("/", "t", "/b", "u", "no link name"),
+            ("/d/a", "t", "/d/..", "u", "dot-dot"),
+        ] {
+            assert!(
+                check_request(
+                    Path::new(link),
+                    Path::new(old),
+                    Path::new(new_link),
+                    Path::new(new)
+                )
+                .is_err(),
+                "{why}"
+            );
+        }
     }
 
     #[test]

@@ -33,6 +33,15 @@ pub enum MutationReq {
         stem: String,
         kind: drake_core::command::UniqueCreateKind,
     },
+    /// `link_path` → `old_target` becomes `new_link_path` → `new_target`
+    /// (same folder); `tag` names the temporary link.
+    EditLink {
+        link_path: PathBuf,
+        old_target: PathBuf,
+        new_link_path: PathBuf,
+        new_target: PathBuf,
+        tag: String,
+    },
 }
 
 impl MutationReq {
@@ -50,6 +59,17 @@ impl MutationReq {
                 vec![link_path.clone()]
             }
             MutationReq::CreateUnique { dir, .. } => vec![dir.clone()],
+            MutationReq::EditLink {
+                link_path,
+                new_link_path,
+                ..
+            } => {
+                let mut v = vec![link_path.clone()];
+                if new_link_path != link_path {
+                    v.push(new_link_path.clone());
+                }
+                v
+            }
         }
     }
 
@@ -60,6 +80,7 @@ impl MutationReq {
             MutationReq::Touch { .. } => "touch",
             MutationReq::Symlink { .. } => "symlink",
             MutationReq::Hardlink { .. } => "hardlink",
+            MutationReq::EditLink { .. } => "edit-link",
             MutationReq::CreateUnique { kind, .. } => match kind {
                 drake_core::command::UniqueCreateKind::Folder => "mkdir-unique",
                 drake_core::command::UniqueCreateKind::File => "touch-unique",
@@ -128,6 +149,19 @@ impl MutationReq {
                 target: target.clone(),
                 link_path: link_path.clone(),
             },
+            MutationReq::EditLink {
+                link_path,
+                old_target,
+                new_link_path,
+                new_target,
+                ..
+            } => MutationCommit::LinkReplaced {
+                dir: link_path.parent()?.to_path_buf(),
+                old_name: link_path.file_name()?.to_owned(),
+                old_target: old_target.clone(),
+                new_name: new_link_path.file_name()?.to_owned(),
+                new_target: new_target.clone(),
+            },
             MutationReq::CreateUnique { .. } => return None,
         })
     }
@@ -150,6 +184,19 @@ impl MutationReq {
             | MutationReq::Hardlink { target, link_path } => {
                 push(path_bytes(target));
                 push(path_bytes(link_path));
+            }
+            MutationReq::EditLink {
+                link_path,
+                old_target,
+                new_link_path,
+                new_target,
+                tag,
+            } => {
+                push(path_bytes(link_path));
+                push(path_bytes(old_target));
+                push(path_bytes(new_link_path));
+                push(path_bytes(new_target));
+                push(tag.as_bytes());
             }
             MutationReq::CreateUnique { dir, stem, kind } => {
                 push(path_bytes(dir));
@@ -396,6 +443,18 @@ pub fn run() -> i32 {
             };
             transfer::hardlink(t, l)
         }
+        b"edit-link" => {
+            let [link, old_target, new_link, new_target, tag] = ops.as_slice() else {
+                return write_err("edit-link requires link, old target, new link, new target, tag");
+            };
+            crate::ops::link_edit::edit_link(
+                link,
+                old_target,
+                new_link,
+                new_target,
+                &tag.to_string_lossy(),
+            )
+        }
         b"mkdir-unique" | b"touch-unique" | b"symlink-unique" | b"hardlink-unique" => {
             let (Some(dir), Some(stem)) = (ops.first(), ops.get(1)) else {
                 return write_err("unique create requires dir and stem");
@@ -533,6 +592,53 @@ mod tests {
         let enc = req.encode();
         let fields: Vec<&[u8]> = enc.split(|&b| b == 0).filter(|f| !f.is_empty()).collect();
         assert_eq!(fields, vec![&b"symlink"[..], &b"/a/b"[..], &b"/c/d"[..]]);
+    }
+
+    #[test]
+    fn an_edit_link_request_encodes_every_operand_and_commits_one_edit() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = |b: &[u8]| PathBuf::from(std::ffi::OsStr::from_bytes(b));
+        let req = MutationReq::EditLink {
+            link_path: raw(b"/d/caf\xe9"),
+            old_target: raw(b"../t\xfe"),
+            new_link_path: raw(b"/d/new"),
+            new_target: raw(b"/abs"),
+            tag: "tag".into(),
+        };
+        let enc = req.encode();
+        let fields: Vec<&[u8]> = enc.split(|&b| b == 0).filter(|f| !f.is_empty()).collect();
+        assert_eq!(
+            fields,
+            vec![
+                &b"edit-link"[..],
+                b"/d/caf\xe9",
+                b"../t\xfe",
+                b"/d/new",
+                b"/abs",
+                b"tag"
+            ]
+        );
+        assert_eq!(req.lock_paths(), vec![raw(b"/d/caf\xe9"), raw(b"/d/new")]);
+        match parse_reply(b"ok\0/d/new\0", &req) {
+            MutationDone::Ok {
+                commit:
+                    MutationCommit::LinkReplaced {
+                        dir,
+                        old_name,
+                        old_target,
+                        new_name,
+                        new_target,
+                    },
+                ..
+            } => {
+                assert_eq!(dir, raw(b"/d"));
+                assert_eq!(old_name.as_bytes(), b"caf\xe9");
+                assert_eq!(old_target, raw(b"../t\xfe"));
+                assert_eq!(new_name.as_bytes(), b"new");
+                assert_eq!(new_target, raw(b"/abs"));
+            }
+            _ => panic!("expected a link edit commit"),
+        }
     }
 
     #[test]

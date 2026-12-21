@@ -142,6 +142,13 @@ pub fn dispatch(core: &Rc<RefCell<WindowCore>>, cmd: Command) -> CommandResult {
         Command::Mkdir { path } => mkdir(core, path),
         Command::Touch { path } => touch(core, path),
         Command::Symlink { target, link_path } => symlink(core, target, link_path),
+        Command::EditLink {
+            link_path,
+            old_target,
+            new_link_path,
+            new_target,
+            ..
+        } => edit_link(core, link_path, old_target, new_link_path, new_target),
         Command::Hardlink { target, link_path } => hardlink(core, target, link_path),
         Command::CreateUnique { dir, stem, kind } => create_unique(core, dir, stem, kind),
 
@@ -199,6 +206,7 @@ fn is_history_mutation(cmd: &Command) -> bool {
             | Command::Touch { .. }
             | Command::Symlink { .. }
             | Command::Hardlink { .. }
+            | Command::EditLink { .. }
             | Command::Paste { .. }
             | Command::PasteBytes { .. }
             | Command::CreateUnique { .. }
@@ -1145,6 +1153,24 @@ fn symlink(core: &Rc<RefCell<WindowCore>>, target: PathBuf, link_path: PathBuf) 
     start_job(core, JobPlan::symlink(target, link_path))
 }
 
+fn edit_link(
+    core: &Rc<RefCell<WindowCore>>,
+    link_path: PathBuf,
+    old_target: PathBuf,
+    new_link_path: PathBuf,
+    new_target: PathBuf,
+) -> CommandResult {
+    if let Err(e) =
+        crate::ops::link_edit::check_request(&link_path, &old_target, &new_link_path, &new_target)
+    {
+        return CommandResult::error(e);
+    }
+    start_job(
+        core,
+        JobPlan::edit_link(link_path, old_target, new_link_path, new_target),
+    )
+}
+
 fn hardlink(core: &Rc<RefCell<WindowCore>>, target: PathBuf, link_path: PathBuf) -> CommandResult {
     start_job(core, JobPlan::hardlink(target, link_path))
 }
@@ -1586,6 +1612,29 @@ mod tests {
             rx.try_recv().is_err(),
             "wire flags cannot bypass the asynchronous probe"
         );
+    }
+
+    #[test]
+    fn an_invalid_link_edit_is_refused_before_any_job() {
+        let core = WindowCore::new(0, PathBuf::from("/tmp"));
+        let edit = |new_link: &str, new_target: &str| Command::EditLink {
+            window_id: 0,
+            link_path: PathBuf::from("/tmp/a"),
+            old_target: PathBuf::from("t"),
+            new_link_path: PathBuf::from(new_link),
+            new_target: PathBuf::from(new_target),
+        };
+        for (cmd, why) in [
+            (edit("/var/a", "u"), "another folder"),
+            (edit("/tmp/a", "t"), "no change"),
+            (edit("/tmp/b", ""), "empty target"),
+        ] {
+            assert!(
+                matches!(dispatch(&core, cmd), CommandResult::Error { .. }),
+                "{why}"
+            );
+        }
+        assert!(core.borrow().jobs.is_empty(), "a refused edit started a job");
     }
 
     #[test]

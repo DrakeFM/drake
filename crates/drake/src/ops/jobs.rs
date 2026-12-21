@@ -245,6 +245,24 @@ impl JobPlan {
             label,
         )
     }
+    pub fn edit_link(
+        link_path: PathBuf,
+        old_target: PathBuf,
+        new_link_path: PathBuf,
+        new_target: PathBuf,
+    ) -> Self {
+        let label = new_link_path.clone();
+        Self::single(
+            crate::ops::mutate_helper::MutationReq::EditLink {
+                link_path,
+                old_target,
+                new_link_path,
+                new_target,
+                tag: uuid::Uuid::new_v4().to_string(),
+            },
+            label,
+        )
+    }
     pub fn hardlink(target: PathBuf, link_path: PathBuf) -> Self {
         let label = link_path.clone();
         Self::single(

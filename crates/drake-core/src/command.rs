@@ -94,6 +94,17 @@ pub enum Command {
         stem: String,
         kind: UniqueCreateKind,
     },
+    /// The symbolic link `link_path` → `old_target` becomes `new_link_path`
+    /// → `new_target`, in the same folder, as one undoable step.
+    /// `old_target` is the target the request was made against; a link that
+    /// changed since is refused.
+    EditLink {
+        window_id: u32,
+        link_path: PathBuf,
+        old_target: PathBuf,
+        new_link_path: PathBuf,
+        new_target: PathBuf,
+    },
 
     Delete {
         paths: Vec<PathBuf>,
@@ -231,6 +242,7 @@ impl Command {
             | Self::Redo { window_id, .. }
             | Self::Snapshot { window_id, .. }
             | Self::UndoHistory { window_id, .. }
+            | Self::EditLink { window_id, .. }
             | Self::CloseWindow { window_id }
             | Self::Action { window_id, .. } => Some(*window_id),
             Self::Trash { .. }
@@ -275,6 +287,7 @@ impl Command {
             | Self::Redo { window_id, .. }
             | Self::Snapshot { window_id, .. }
             | Self::UndoHistory { window_id, .. }
+            | Self::EditLink { window_id, .. }
             | Self::CloseWindow { window_id }
             | Self::Action { window_id, .. } => *window_id = id,
             Self::Trash { .. }
