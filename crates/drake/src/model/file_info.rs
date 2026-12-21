@@ -206,7 +206,7 @@ async fn with_content_deadline(fut: impl std::future::Future<Output = String>) -
     if let Ok(s) = tokio::time::timeout(content_io_deadline(), fut).await {
         s
     } else {
-        tracing::debug!("file_info: content read hit CONTENT_IO_DEADLINE — blank");
+        tracing::debug!("file_info: content read hit timeouts.content_io_ms — blank");
         String::new()
     }
 }
@@ -283,7 +283,7 @@ async fn tool_output(
     if let Ok(res) = tokio::time::timeout(tool_deadline(), cmd.output()).await {
         Some(res)
     } else {
-        tracing::debug!("file_info: external tool hit TOOL_DEADLINE — killed");
+        tracing::debug!("file_info: external tool hit timeouts.tool_ms — killed");
         None
     }
 }

@@ -120,7 +120,8 @@ impl DrakeApp {
             win.show_status_message(&msg, tracing::Level::WARN);
         }
         win.prompt_job_recovery_once();
-        // DRAKE_POPUP_DEMO exposes the popup substrate for framework smoke testing.
+        // DRAKE_POPUP_DEMO shows every popup variant, for smoke tests of the substrate.
+        #[cfg(feature = "test-hooks")]
         if std::env::var_os("DRAKE_POPUP_DEMO").is_some() {
             crate::window::popup::present_demo(&win);
         }

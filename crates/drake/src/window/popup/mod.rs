@@ -367,6 +367,7 @@ impl Surface {
     }
 }
 
+#[cfg(feature = "test-hooks")]
 pub fn present_demo(parent: &impl IsA<gtk4::Window>) {
     Surface::centred("Everything — the whole popup vocabulary")
         .variant(Variant::Secure)
@@ -391,6 +392,7 @@ pub fn present_demo(parent: &impl IsA<gtk4::Window>) {
         .present(parent);
 }
 
+#[cfg(feature = "test-hooks")]
 fn build_demo_switcher() -> gtk4::Widget {
     use gtk4::prelude::*;
 
@@ -445,6 +447,7 @@ fn build_demo_switcher() -> gtk4::Widget {
     col.upcast()
 }
 
+#[cfg(feature = "test-hooks")]
 fn demo_stack() -> stack::Stack {
     stack::Stack::new()
         .prose(
@@ -470,6 +473,7 @@ fn demo_stack() -> stack::Stack {
         .slot(stack::Slot::key_value_mono("Permissions", "rw-r--r--"))
 }
 
+#[cfg(feature = "test-hooks")]
 fn demo_menu() -> list::List {
     use list::{List, Row, RowState};
     List::menu()
@@ -510,6 +514,7 @@ fn demo_menu() -> list::List {
         )
 }
 
+#[cfg(feature = "test-hooks")]
 fn demo_picker() -> list::List {
     use list::{List, Row};
     List::picker("type to filter…")
@@ -577,6 +582,7 @@ fn hairline() -> gtk4::Widget {
     r.upcast()
 }
 
+#[cfg(feature = "test-hooks")]
 fn build_body(body: &Body) -> gtk4::Widget {
     build_body_with_fields(body).0
 }
