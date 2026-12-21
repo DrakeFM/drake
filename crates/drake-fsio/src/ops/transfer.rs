@@ -1385,7 +1385,13 @@ fn create_dir_maybe_merge(
         prov.stage(dst)?;
     }
     prov.intend_create(dst)?;
-    match std::fs::create_dir(dst) {
+    // With attribute copying, `copy_dir_attrs` sets the final mode after the
+    // contents; until then the folder's names are visible to the owner only.
+    let mut builder = std::fs::DirBuilder::new();
+    if opts.preserve_attrs {
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    }
+    match builder.create(dst) {
         Ok(()) => {
             prov.created.push(dst.to_path_buf());
             crate::ops::durability::sync_node(dst).map_err(|e| OpErr::Failed(e.to_string()))?;
@@ -1469,7 +1475,9 @@ fn stream_copy_with_progress(
     let target = part.unwrap_or(dst);
     let oflags =
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = rustix::fs::open(target, oflags, Mode::from_bits_truncate(0o644)).map_err(|e| {
+    // Owner-only until `copy_attributes` applies the source mode: the data is not
+    // readable by others while it is being written.
+    let fd = rustix::fs::open(target, oflags, Mode::from_bits_truncate(0o600)).map_err(|e| {
         if e == rustix::io::Errno::EXIST {
             (
                 Side::Dest,
@@ -1512,7 +1520,15 @@ fn stream_copy_with_progress(
     if p.is_cancelled() {
         return Err(cancelled("cancelled before final flush"));
     }
-    let _ = src_g.copy_attributes(&gio::File::for_path(target), flags, gio::Cancellable::NONE);
+    if let Err(e) =
+        src_g.copy_attributes(&gio::File::for_path(target), flags, gio::Cancellable::NONE)
+    {
+        tracing::warn!(
+            src = %src.display(),
+            dst = %target.display(),
+            "copy keeps owner-only permissions: attributes not copied: {e}"
+        );
+    }
     out.sync_all().map_err(dest)?;
     if p.is_cancelled() {
         return Err(cancelled("cancelled after final flush"));
@@ -2106,6 +2122,51 @@ fn is_cross_device(src: &Path, dst: &Path) -> bool {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn stream_copy_target_is_private_until_finished() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmpdir();
+        let src = root.join("source");
+        let dst = root.join("dest");
+        std::fs::write(&src, b"secret").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let progress = Progress::new();
+        progress.request_cancel();
+        let mut created = None;
+        let result = stream_copy_with_progress(
+            &src,
+            &dst,
+            None,
+            &gio::File::for_path(&src),
+            gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
+            &progress,
+            &mut created,
+        );
+        assert!(result.is_err());
+        let created = created.expect("the target was created");
+        let mode = std::fs::metadata(&created).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{mode:o}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copied_folder_and_file_end_with_the_source_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmpdir();
+        let src = root.join("tree");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("sub/f"), b"x").unwrap();
+        std::fs::set_permissions(src.join("sub/f"), std::fs::Permissions::from_mode(0o664))
+            .unwrap();
+        std::fs::set_permissions(src.join("sub"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dst = root.join("copy");
+        assert!(copy_replay(&src, &dst, TransferOpts::default()).is_ok());
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dst.join("sub")), 0o755);
+        assert_eq!(mode(&dst.join("sub/f")), 0o664);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn published_name_barrier_precedes_committed_leaf_record() {
