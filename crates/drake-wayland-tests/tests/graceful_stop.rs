@@ -83,17 +83,9 @@ mod graceful_stop {
         HangfsAfterMb(&'static str),
     }
 
-    /// Mounts hangfs under `root`; `after_mb` sets its threshold through the
-    /// environment it inherits, as its only way to take one.
+    /// Mounts hangfs under `root`; `after_mb` is its write threshold.
     fn mount_hangfs(root: &Path, binaries: &Binaries, after_mb: Option<&str>) -> Result<Hangfs> {
-        if let Some(after_mb) = after_mb {
-            std::env::set_var("HANGFS_AFTER_MB", after_mb);
-        }
-        let mounted = Hangfs::new(root, binaries);
-        if after_mb.is_some() {
-            std::env::remove_var("HANGFS_AFTER_MB");
-        }
-        mounted
+        Hangfs::with_threshold(root, binaries, after_mb)
     }
 
     /// One session: fixtures, `draked` and one window, then (for `mount`) a

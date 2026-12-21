@@ -870,13 +870,7 @@ fn window_identity_close_with_job_copy() {
     session("close-with-job", true, Some(CLOSE_WITH_JOB_CONFIG), |fm| {
         let hang_root = fm.run.root.join("hangfs");
         fs::create_dir(&hang_root)?;
-        // hangfs reads its threshold from the environment it inherits;
-        // the tests of this binary run one at a time, so no other thread
-        // reads the environment meanwhile.
-        std::env::set_var("HANGFS_AFTER_MB", "1");
-        let mounted = Hangfs::new(&hang_root, &fm.binaries);
-        std::env::remove_var("HANGFS_AFTER_MB");
-        let mut hangfs = mounted?;
+        let mut hangfs = Hangfs::with_threshold(&hang_root, &fm.binaries, Some("1"))?;
         let outcome = close_with_job(fm, Held::Copy(&mut hangfs));
         outcome.and(hangfs.stop())
     });

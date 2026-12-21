@@ -61,12 +61,26 @@ impl Hangfs {
     /// Mounts a new instance under `root`, an existing empty directory, and
     /// waits for the mount.
     pub fn new(root: &Path, binaries: &Binaries) -> Result<Self> {
+        Self::with_threshold(root, binaries, None)
+    }
+
+    /// As `new`, with writes hanging once a file reaches `after_mb` MiB
+    /// (hangfs's `HANGFS_AFTER_MB`, set on its own process only).
+    pub fn with_threshold(
+        root: &Path,
+        binaries: &Binaries,
+        after_mb: Option<&str>,
+    ) -> Result<Self> {
         let backing = root.join("backing");
         let mount = root.join("mount");
         fs::create_dir(&backing)?;
         fs::create_dir(&mount)?;
         let log = File::create(root.join("hangfs.log"))?;
-        let process = Command::new(&binaries.hangfs)
+        let mut command = Command::new(&binaries.hangfs);
+        if let Some(after_mb) = after_mb {
+            command.env("HANGFS_AFTER_MB", after_mb);
+        }
+        let process = command
             .arg(&backing)
             .arg(&mount)
             .arg("-f")
