@@ -397,6 +397,23 @@ mod lifecycle {
         assert!(failed(session.fold()).contains("cleanly"));
     }
     #[test]
+    fn cancelled_just_before_grace_end_is_clean() {
+        let f = fixture();
+        let gate = Gate::new("peer-cancel-received", None, 1, uuid::Uuid::new_v4());
+        let mut session =
+            Session::start(&f, &gate, Some("cancelled-slow-exit"), None, false);
+        let cancelled_at = std::time::Instant::now();
+        session.cancel();
+        let blocked = gate.reached_job(session.pid, session.id);
+        // Report Cancelled 200 ms before the grace ends; the exit takes 500 ms more.
+        let report_at = cancelled_at
+            + drake::tuning::jobs::CANCEL_GRACE.saturating_sub(std::time::Duration::from_millis(200));
+        std::thread::sleep(report_at.saturating_duration_since(std::time::Instant::now()));
+        release(blocked);
+        assert!(session.reap().success());
+        assert!(matches!(session.fold(), JobResult::Cancelled), "a clean cancel");
+    }
+    #[test]
     fn unsolicited_cancelled_fails_independently_of_the_kill_race() {
         let f = fixture();
         // Inactive gate: the peer never parks, so it exits on its own and the

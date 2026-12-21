@@ -626,7 +626,13 @@ async fn pump(
         }
         Ok(Event::Cancelled { recovery_retained }) => {
             let solicited = cancel_at.is_some();
-            let deadline = cancel_at.unwrap_or_else(tokio::time::Instant::now);
+            // A child that reported `Cancelled` gets at least the reap grace to
+            // exit, however little of the cancel grace is left; an unsolicited
+            // report is stopped at once.
+            let now = tokio::time::Instant::now();
+            let deadline = cancel_at.map_or(now, |at| {
+                at.max(now + crate::tuning::jobs::SHUTDOWN_REAP_GRACE)
+            });
             let Some(status) = owner.reap_with(Some(deadline), true).await else {
                 abandon(owner);
                 return (

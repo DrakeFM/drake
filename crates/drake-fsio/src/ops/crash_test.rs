@@ -375,12 +375,17 @@ fn peer(case: &std::ffi::OsStr) -> io::Result<i32> {
         Some(Command::Cancel) => (),
         _ => return Err(io::Error::other("peer expected Cancel")),
     }
+    hit("peer-cancel-received", Path::new(""));
     Event::Cancelled {
         recovery_retained: case == "retained",
     }
     .write(&mut std::io::stdout())?;
     std::io::stdout().flush()?;
     hit("peer-cancelled", Path::new(""));
+    if case == "cancelled-slow-exit" {
+        // A clean cancel whose exit takes longer than what is left of the grace.
+        std::thread::sleep(Duration::from_millis(500));
+    }
     Ok(0)
 }
 
