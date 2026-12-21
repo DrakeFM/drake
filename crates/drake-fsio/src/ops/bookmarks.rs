@@ -99,6 +99,12 @@ pub fn parse_bookmark_line(line: &str) -> Option<(String, PathBuf)> {
         None => (line, String::new()),
     };
     let path = drake_core::file_uri::file_uri_to_path(uri)?;
+    // Replies carry NUL-terminated fields: no real path contains NUL, so such a
+    // line is invalid, and a NUL in a label becomes U+FFFD.
+    if std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).contains(&0) {
+        return None;
+    }
+    let label = label.replace('\0', "\u{fffd}");
     let name = if label.is_empty() {
         path.file_name()
             .unwrap_or_default()
@@ -210,6 +216,14 @@ pub fn run() -> i32 {
             .and_then(decode)
             .and_then(|(file, edit)| edit_file(&file, &edit).map_err(|e| e.to_string())),
     };
+    let out = encode_reply(reply);
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(&out);
+    let _ = stdout.flush();
+    0
+}
+
+fn encode_reply(reply: Result<Vec<(String, PathBuf)>, String>) -> Vec<u8> {
     let mut out = Vec::new();
     match reply {
         Ok(entries) => {
@@ -224,10 +238,7 @@ pub fn run() -> i32 {
             push(&mut out, message.as_bytes());
         }
     }
-    let mut stdout = std::io::stdout().lock();
-    let _ = stdout.write_all(&out);
-    let _ = stdout.flush();
-    0
+    out
 }
 
 fn edit_file(file: &Path, edit: &Edit) -> std::io::Result<Vec<(String, PathBuf)>> {
@@ -495,6 +506,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         assert!(matches!(loaded.as_deref(), Ok([])), "{loaded:?}");
         assert!(!created, "a load creates nothing");
+    }
+
+    #[test]
+    fn nul_in_label_or_uri_keeps_reply_aligned() {
+        let content = "file:///a/one first\nfile:///a/b%00c bad\nfile:///a/two la\0bel\nfile:///a/three third\n";
+        let reply = encode_reply(Ok(entries(content)));
+        let parsed = match parse_reply(&reply) {
+            Ok(parsed) => parsed,
+            Err(e) => panic!("{e:?}"),
+        };
+        assert_eq!(
+            parsed,
+            vec![
+                ("first".to_string(), PathBuf::from("/a/one")),
+                ("la\u{fffd}bel".to_string(), PathBuf::from("/a/two")),
+                ("third".to_string(), PathBuf::from("/a/three")),
+            ]
+        );
     }
 
     #[test]
