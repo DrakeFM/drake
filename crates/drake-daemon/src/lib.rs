@@ -368,7 +368,24 @@ pub async fn send_window_cmd(
     sock: &std::path::Path,
     cmd: &drake_core::command::Command,
 ) -> Result<drake_core::command::CommandResult, WindowSendError> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    send_window_cmd_within(
+        sock,
+        cmd,
+        drake_core::tuning::daemon::ROUTE_REPLY,
+        drake_core::tuning::daemon::REPLY_BYTES,
+    )
+    .await
+}
+
+/// Routes `cmd` to the window at `sock`; its reply line must arrive within
+/// `deadline` and be at most `limit` bytes.
+async fn send_window_cmd_within(
+    sock: &std::path::Path,
+    cmd: &drake_core::command::Command,
+    deadline: std::time::Duration,
+    limit: usize,
+) -> Result<drake_core::command::CommandResult, WindowSendError> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
 
     let send = async {
@@ -385,12 +402,16 @@ pub async fn send_window_cmd(
     let mut stream = tokio::time::timeout(drake_core::tuning::daemon::ROUTE_SEND, send)
         .await
         .map_err(|_| WindowSendError::NoReply)??;
-    let mut buf = String::new();
-    BufReader::new(&mut stream)
-        .read_line(&mut buf)
+    let mut buf = Vec::new();
+    let mut reader = BufReader::new((&mut stream).take(limit as u64 + 1));
+    tokio::time::timeout(deadline, reader.read_until(b'\n', &mut buf))
         .await
+        .map_err(|_| WindowSendError::NoReply)?
         .map_err(|_| WindowSendError::NoReply)?;
-    serde_json::from_str(buf.trim()).map_err(|_| WindowSendError::NoReply)
+    if buf.len() > limit {
+        return Err(WindowSendError::NoReply);
+    }
+    serde_json::from_slice(buf.trim_ascii()).map_err(|_| WindowSendError::NoReply)
 }
 
 #[cfg(test)]
@@ -676,6 +697,37 @@ mod tests {
             read_request(server, 64, std::time::Duration::from_secs(1)).await
         });
         assert_eq!(got.as_deref().map(str::trim), Ok("{\"x\":1}"));
+    }
+
+    #[test]
+    fn a_silent_window_ends_the_routed_command_at_its_deadline() {
+        let dir = scratch("silent-window");
+        let sock = dir.join("w.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        let holder = std::thread::spawn(move || {
+            // Takes the command and never answers until the test is done.
+            let held = listener.accept().ok();
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            drop(held);
+        });
+        let got = block(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                send_window_cmd_within(
+                    &sock,
+                    &Command::Snapshot { window_id: None },
+                    std::time::Duration::from_millis(100),
+                    1 << 20,
+                ),
+            )
+            .await
+        });
+        let _ = holder.join();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(got, Ok(Err(WindowSendError::NoReply))),
+            "the route waited past its deadline"
+        );
     }
 
     #[test]

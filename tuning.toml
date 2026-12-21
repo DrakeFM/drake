@@ -143,7 +143,8 @@ add_pending = { type = "usize", value = 64, doc = "Most distinct entered folders
 
 [daemon]
 ipc = { type = "ms", value = 2000, doc = "One exchange with draked (hello, register, unregister) before it is abandoned." }
-route_send = { type = "ms", value = 2000, doc = "Connecting to a window socket and sending a routed command; the reply keeps the window's own deadlines." }
+route_send = { type = "ms", value = 2000, doc = "Connecting to a window socket and sending a routed command." }
+route_reply = { type = "ms", value = 25000, doc = "draked's wait for a window's reply to a routed command; below `reply`, so the client hears that the window did not reply rather than giving up first." }
 request_read = { type = "ms", value = 10000, doc = "Time a client of draked or of a window socket has to send its one request line." }
 request_bytes = { type = "usize", value = 65536, doc = "Longest request line draked or a window socket accepts." }
 reply = { type = "ms", value = 30000, doc = "A client's wait for draked's reply line; long enough for an opened window to register or a named action's availability check." }
