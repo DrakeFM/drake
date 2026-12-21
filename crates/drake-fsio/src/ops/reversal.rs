@@ -2677,11 +2677,20 @@ fn restore_entry(log: &mut Log, step: usize, n: usize) -> io::Result<()> {
     let before_matches = matches(current.as_ref(), e.before.as_ref())
         || compensated_matches(&log.journal, &e.path, e.before.as_ref(), current.as_ref());
     let after = log.journal.steps[step].after.as_ref().map(|a| &a[n]);
-    let from_backup = match (&current, &e.backup) {
-        (Some(c), Some(b)) => b.renamed(c),
+    let started = log.journal.restoring.contains(&(step, n));
+    // After its own `RestoreIntent`, a hard-link entry may already hold the re-link
+    // of its target: accepted only for exactly the target's inode, which this step
+    // links back. Linking changes the inode's ctime, so `before` cannot match.
+    let relinked = match (&e.hardlink, &e.before, &current) {
+        (Some(target), Some(before), Some(c)) if started => identity(&path(target))?
+            .is_some_and(|t| before.renamed(&t) && c.dev == t.dev && c.ino == t.ino),
         _ => false,
     };
-    let started = log.journal.restoring.contains(&(step, n));
+    let from_backup = relinked
+        || match (&current, &e.backup) {
+            (Some(c), Some(b)) => b.renamed(c),
+            _ => false,
+        };
     let q = quarantine_path(log, step, n, &p)?;
     if started && identity(&q)?.is_some() {
         let expected = after
@@ -4005,6 +4014,40 @@ mod tests {
                 .count()
         });
         assert_eq!(journals, 0, "{:?}", r.message);
+    }
+
+    #[test]
+    fn hardlink_restore_resumes_after_link_before_record() {
+        let f = Fixture::new();
+        let target = f.p("target");
+        let link = f.p("link");
+        fs::write(&target, b"linked bytes").unwrap();
+        fs::hard_link(&target, &link).unwrap();
+        let mut edit = FileEdit::Hardlink {
+            target: target.clone(),
+            link_path: link.clone(),
+            created: Cell::new(true),
+        };
+        let log = Rc::new(RefCell::new(
+            Log::begin(Uuid::new_v4(), Direction::Undo, &edit, None).unwrap(),
+        ));
+        let j = log.borrow().path.clone();
+        ACTIVE.with(|a| *a.borrow_mut() = Some(log.clone()));
+        edit.undo(&mut ()).unwrap();
+        ACTIVE.with(|a| *a.borrow_mut() = None);
+        assert!(!link.exists());
+        log.borrow_mut()
+            .append(Record::RestoreIntent { step: 0, entry: 0 })
+            .unwrap();
+        drop(log);
+        // Death after the re-link, before its `Restored` record.
+        fs::hard_link(&target, &link).unwrap();
+        f.recover(&j, false).unwrap();
+        assert_eq!(
+            fs::metadata(&target).unwrap().ino(),
+            fs::metadata(&link).unwrap().ino()
+        );
+        assert!(!j.exists());
     }
 
     #[test]
