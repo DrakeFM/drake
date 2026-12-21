@@ -36,16 +36,27 @@ pub fn plan(method: &str, uris: &[String]) -> Option<Vec<Reveal>> {
         "ShowFolders" => false,
         _ => return None,
     };
+    let cap = crate::tuning::desktop::FILE_MANAGER1_FOLDERS;
     let mut out: Vec<Reveal> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for path in uris.iter().filter_map(|u| local_path(u)) {
         let (dir, select) = match (reveal_items, path.parent()) {
             (true, Some(parent)) => (parent.to_path_buf(), Some(path)),
             // The root has no parent folder to open.
             _ => (path, None),
         };
-        if !out.iter().any(|r| r.dir == dir) {
-            out.push(Reveal { dir, select });
+        if seen.contains(&dir) {
+            continue;
         }
+        if out.len() == cap {
+            tracing::warn!(
+                cap,
+                "FileManager1: more folders than one call opens; the rest are dropped"
+            );
+            break;
+        }
+        seen.insert(dir.clone());
+        out.push(Reveal { dir, select });
     }
     Some(out)
 }
@@ -62,6 +73,18 @@ fn local_path(uri: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_call_opens_at_most_the_tuned_number_of_windows() {
+        let uris: Vec<String> = (0..1000).map(|i| format!("file:///r/folder{i}")).collect();
+        let reveals = plan("ShowFolders", &uris).expect("known method");
+        assert_eq!(reveals.len(), crate::tuning::desktop::FILE_MANAGER1_FOLDERS);
+        let twice: Vec<String> = ["file:///r/a", "file:///r/a", "file:///r/b"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(plan("ShowFolders", &twice).expect("known method").len(), 2);
+    }
+
     use super::*;
 
     fn uris(list: &[&str]) -> Vec<String> {

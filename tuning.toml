@@ -113,6 +113,7 @@ shelf_hover = { type = "ms", value = 120, doc = "Shelf row hover fade." }
 
 [desktop]
 file_manager1_idle = { type = "ms", value = 10000, doc = "How long the FileManager1 service waits for a call after its last window closes before it exits (D-Bus starts it again on the next call)." }
+file_manager1_folders = { type = "usize", value = 16, doc = "Most windows one FileManager1 call opens; further folders in the same call are dropped and logged." }
 
 [clipboard]
 copy_contents_mib = { type = "usize", value = 16, doc = "Largest file Copy Contents puts on the clipboard." }
