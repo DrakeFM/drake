@@ -1472,8 +1472,11 @@ fn restore_from_trash_dir(trash_dir: &std::path::Path, original: &PathBuf) -> io
             continue;
         }
 
-        let trashed = files_dir.join(info_path.file_stem().unwrap());
-        if !trashed.exists() {
+        let Some(stem) = info_path.file_stem() else {
+            continue;
+        };
+        let trashed = files_dir.join(stem);
+        if fs::symlink_metadata(&trashed).is_err() {
             orphans.push(info_path);
             continue;
         }
@@ -2229,6 +2232,33 @@ mod tests {
         let original = base.join("ghost.txt");
         let err = restore_from_trash_dirs(&[a, b], &original).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn undo_trash_restores_a_dangling_symlink() {
+        let base = scratch("trash-dangling");
+        let trash = base.join("Trash");
+        let info = trash.join("info");
+        fs::create_dir_all(trash.join("files")).unwrap();
+        fs::create_dir_all(&info).unwrap();
+        std::os::unix::fs::symlink("missing-target", trash.join("files/link")).unwrap();
+        let original = base.join("link");
+        fs::write(
+            info.join("link.trashinfo"),
+            format!(
+                "[Trash Info]\nPath={}\nDeletionDate=2026-06-19T10:00:00\n",
+                original.display()
+            ),
+        )
+        .unwrap();
+        restore_from_trash_dirs(std::slice::from_ref(&trash), &original).unwrap();
+        assert_eq!(
+            fs::read_link(&original).unwrap(),
+            PathBuf::from("missing-target")
+        );
+        assert!(!info.join("link.trashinfo").exists());
+        assert!(fs::symlink_metadata(trash.join("files/link")).is_err());
         let _ = fs::remove_dir_all(&base);
     }
 
