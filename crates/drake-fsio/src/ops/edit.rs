@@ -1064,9 +1064,26 @@ struct TrashIndex {
 
 const MAX_RECORD: u64 = 64 * 1024;
 
+/// Reads a `.trashinfo` record that is a regular file of at most `MAX_RECORD`
+/// bytes, with the metadata that identifies it. A symlinked or oversized record is not one this Trash wrote, and reading
+/// it unbounded would let a foreign file steer a restore or exhaust memory.
+fn read_trash_record(info: &Path) -> Option<(String, fs::Metadata)> {
+    use std::io::Read;
+    let meta = fs::symlink_metadata(info).ok()?;
+    if !meta.is_file() || meta.len() > MAX_RECORD {
+        return None;
+    }
+    let mut content = String::new();
+    fs::File::open(info)
+        .ok()?
+        .take(MAX_RECORD + 1)
+        .read_to_string(&mut content)
+        .ok()?;
+    (content.len() as u64 <= MAX_RECORD).then_some((content, meta))
+}
+
 impl TrashIndex {
     fn scan(ops: &[TrashOp]) -> Self {
-        use std::io::Read;
         use std::os::unix::fs::MetadataExt;
         let mut dirs: Vec<PathBuf> = Vec::new();
         for op in ops {
@@ -1097,24 +1114,9 @@ impl TrashIndex {
                 if info.extension().and_then(|e| e.to_str()) != Some("trashinfo") {
                     continue;
                 }
-                let Ok(meta) = fs::symlink_metadata(&info) else {
+                let Some((content, meta)) = read_trash_record(&info) else {
                     continue;
                 };
-                if !meta.is_file() || meta.len() > MAX_RECORD {
-                    continue;
-                }
-                let mut content = String::new();
-                let Ok(file) = fs::File::open(&info) else {
-                    continue;
-                };
-                if file
-                    .take(MAX_RECORD + 1)
-                    .read_to_string(&mut content)
-                    .is_err()
-                    || content.len() as u64 > MAX_RECORD
-                {
-                    continue;
-                }
                 let Some(recorded) = content
                     .lines()
                     .find_map(|l| l.strip_prefix("Path="))
@@ -1448,18 +1450,19 @@ fn restore_from_trash_dir(trash_dir: &std::path::Path, original: &PathBuf) -> io
     let mut best: Option<(String, PathBuf, PathBuf)> = None;
     let mut orphans: Vec<PathBuf> = Vec::new();
 
-    for entry in fs::read_dir(&info_dir)? {
+    for (ordinal, entry) in fs::read_dir(&info_dir)?.enumerate() {
+        if ordinal >= super::reversal::max_entries() {
+            return Err(io::Error::other("Trash folder too large to search"));
+        }
+        super::reversal::checkpoint()?;
         let entry = entry?;
         let info_path = entry.path();
         if info_path.extension().and_then(|e| e.to_str()) != Some("trashinfo") {
             continue;
         }
-        let content = match fs::read_to_string(&info_path) {
-            Ok(content) => content,
-            Err(e) => {
-                tracing::debug!(record = %info_path.display(), error = %e, "trash restore: unreadable record skipped");
-                continue;
-            }
+        let Some((content, _)) = read_trash_record(&info_path) else {
+            tracing::debug!(record = %info_path.display(), "trash restore: unreadable, linked or oversized record skipped");
+            continue;
         };
         let Some(recorded) = content
             .lines()
@@ -2259,6 +2262,42 @@ mod tests {
         );
         assert!(!info.join("link.trashinfo").exists());
         assert!(fs::symlink_metadata(trash.join("files/link")).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn oversized_or_linked_trash_record_is_ignored() {
+        let base = scratch("trash-bounds");
+        let trash = base.join("Trash");
+        let info = trash.join("info");
+        fs::create_dir_all(trash.join("files")).unwrap();
+        fs::create_dir_all(&info).unwrap();
+        let original = base.join("doc.txt");
+        let record = format!(
+            "[Trash Info]\nPath={}\nDeletionDate=2026-06-19T10:00:00\n",
+            original.display()
+        );
+        fs::write(trash.join("files/big"), "big payload").unwrap();
+        let padded = format!("{record}#{}\n", "x".repeat(70 * 1024));
+        fs::write(info.join("big.trashinfo"), padded).unwrap();
+        fs::write(trash.join("files/linked"), "linked payload").unwrap();
+        let elsewhere = base.join("elsewhere.trashinfo");
+        fs::write(&elsewhere, &record).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, info.join("linked.trashinfo")).unwrap();
+
+        let err = restore_from_trash_dir(&trash, &original).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(fs::symlink_metadata(&original).is_err());
+        assert_eq!(
+            fs::read_to_string(trash.join("files/big")).unwrap(),
+            "big payload"
+        );
+        assert_eq!(
+            fs::read_to_string(trash.join("files/linked")).unwrap(),
+            "linked payload"
+        );
+        assert!(info.join("big.trashinfo").exists());
+        assert!(fs::symlink_metadata(info.join("linked.trashinfo")).is_ok());
         let _ = fs::remove_dir_all(&base);
     }
 
