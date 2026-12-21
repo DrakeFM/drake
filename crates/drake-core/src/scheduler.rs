@@ -73,7 +73,12 @@ impl CancelState {
     }
 
     fn cancel_stale(&self, before: EffectId) {
-        self.stale_before.fetch_max(before.0, Ordering::Relaxed);
+        let watermark = self
+            .stale_before
+            .fetch_max(before.0, Ordering::Relaxed)
+            .max(before.0);
+        // Every id below the watermark already reads as cancelled through it.
+        self.set.lock().unwrap().retain(|id| id.0 >= watermark);
         for (id, n) in self.waiters.lock().unwrap().iter() {
             if id.0 < before.0 {
                 n.notify_waiters();
@@ -313,6 +318,28 @@ mod tests {
         sched.cancel_stale(current);
         assert!(sched.is_cancelled(second));
         assert!(!sched.is_cancelled(current));
+    }
+
+    #[test]
+    fn a_stale_watermark_prunes_explicit_cancels_without_changing_answers() {
+        let sched = Scheduler::new();
+        let ids: Vec<EffectId> = (0..100).map(|_| sched.next_id()).collect();
+        for id in &ids {
+            sched.cancel(*id);
+        }
+        let current = sched.next_id();
+        sched.cancel(current);
+        sched.cancel_stale(current);
+        assert!(ids.iter().all(|id| sched.is_cancelled(*id)));
+        assert!(
+            sched.is_cancelled(current),
+            "an explicit cancel at the watermark stays"
+        );
+        assert_eq!(
+            sched.cancel.set.lock().unwrap().len(),
+            1,
+            "ids below the watermark are answered by it, not kept in the set"
+        );
     }
 
     #[test]
