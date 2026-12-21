@@ -192,38 +192,79 @@ pub(crate) fn test_wayland(filter: &[String]) -> bool {
         return false;
     }
     let absolute = |p: &str| std::path::absolute(p).unwrap_or_else(|_| PathBuf::from(p));
-    let (compositor, swaysock) = match compositor() {
-        Ok(started) => started,
-        Err(e) => {
-            eprintln!("xtask: {e}");
-            return false;
-        }
-    };
     // An argument naming a suite file selects that suite; any other filters test names.
-    let (suites, names): (Vec<&String>, Vec<&String>) = filter
-        .iter()
-        .partition(|a| Path::new(SUITES).join(format!("{a}.rs")).is_file());
+    let (mut suites, names): (Vec<String>, Vec<&String>) = {
+        let (suites, names): (Vec<&String>, Vec<&String>) = filter
+            .iter()
+            .partition(|a| Path::new(SUITES).join(format!("{a}.rs")).is_file());
+        (suites.into_iter().cloned().collect(), names)
+    };
+    if suites.is_empty() {
+        suites = match all_suites() {
+            Ok(all) => all,
+            Err(e) => {
+                eprintln!("xtask: cannot list {SUITES}: {e}");
+                return false;
+            }
+        };
+    }
+    // Each suite gets a compositor of its own: windows and focus state a suite
+    // leaves behind must not decide whether the next one can activate its window.
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let status = Command::new(cargo)
-        .args(["test", "--locked", "-p", "drake-wayland-tests"])
-        .args(suites.iter().flat_map(|s| ["--test", s.as_str()]))
-        .arg("--")
-        .args(["--ignored", "--test-threads=1", "--nocapture"])
-        .args(names)
-        .env("XDG_RUNTIME_DIR", &compositor.runtime)
-        .env("WLR_BACKENDS", "headless")
-        .env("WLR_LIBINPUT_NO_DEVICES", "1")
-        .env("WAYLAND_DISPLAY", "wayland-1")
-        .env("SWAYSOCK", &swaysock)
-        .env("DRAKE_WAYLAND_DRAKE", absolute("target/release/drake"))
-        .env("DRAKE_WAYLAND_DRAKED", absolute("target/release/draked"))
-        .status();
-    drop(compositor);
-    match status {
-        Ok(status) => status.success(),
-        Err(e) => {
-            eprintln!("xtask: cannot run cargo test: {e}");
-            false
+    let mut failed = Vec::new();
+    for suite in &suites {
+        let (compositor, swaysock) = match compositor() {
+            Ok(started) => started,
+            Err(e) => {
+                eprintln!("xtask: {e}");
+                return false;
+            }
+        };
+        let status = Command::new(&cargo)
+            .args([
+                "test",
+                "--locked",
+                "-p",
+                "drake-wayland-tests",
+                "--test",
+                suite.as_str(),
+            ])
+            .arg("--")
+            .args(["--ignored", "--test-threads=1", "--nocapture"])
+            .args(&names)
+            .env("XDG_RUNTIME_DIR", &compositor.runtime)
+            .env("WLR_BACKENDS", "headless")
+            .env("WLR_LIBINPUT_NO_DEVICES", "1")
+            .env("WAYLAND_DISPLAY", "wayland-1")
+            .env("SWAYSOCK", &swaysock)
+            .env("DRAKE_WAYLAND_DRAKE", absolute("target/release/drake"))
+            .env("DRAKE_WAYLAND_DRAKED", absolute("target/release/draked"))
+            .status();
+        drop(compositor);
+        match status {
+            Ok(status) if status.success() => {}
+            Ok(_) => failed.push(suite.clone()),
+            Err(e) => {
+                eprintln!("xtask: cannot run cargo test: {e}");
+                return false;
+            }
         }
     }
+    if failed.is_empty() {
+        true
+    } else {
+        eprintln!("xtask: failing suites: {}", failed.join(", "));
+        false
+    }
+}
+
+/// Every suite file's stem, sorted.
+fn all_suites() -> io::Result<Vec<String>> {
+    let mut suites: Vec<String> = fs::read_dir(SUITES)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
+        .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .collect();
+    suites.sort();
+    Ok(suites)
 }
