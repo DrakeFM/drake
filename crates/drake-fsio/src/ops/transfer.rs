@@ -2160,6 +2160,31 @@ mod tests {
     }
 
     #[test]
+    fn copy_replay_backs_up_a_symlink_as_the_link_itself() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let root = tmpdir();
+        std::fs::write(root.join("file"), b"payload").unwrap();
+        let targets: [&OsStr; 4] = [
+            OsStr::new("file"),
+            OsStr::new("../elsewhere/missing"),
+            OsStr::from_bytes(b"caf\xe9-\xff"),
+            OsStr::new("/absolute/target"),
+        ];
+        for (n, target) in targets.into_iter().enumerate() {
+            let link = root.join(format!("link{n}"));
+            let backup = root.join(format!("backup{n}"));
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            copy_replay(&link, &backup, TransferOpts::default())
+                .unwrap_or_else(|e| panic!("{target:?}: {e}"));
+            let meta = std::fs::symlink_metadata(&backup).unwrap();
+            assert!(meta.file_type().is_symlink(), "{target:?} copied as its target");
+            assert_eq!(std::fs::read_link(&backup).unwrap().as_os_str(), target);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn copied_folder_and_file_end_with_the_source_modes() {
         use std::os::unix::fs::PermissionsExt;
         let root = tmpdir();
