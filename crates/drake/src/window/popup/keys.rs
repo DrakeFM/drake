@@ -36,7 +36,9 @@ pub(crate) fn register(widget: &impl IsA<gtk4::Widget>, target: Rc<dyn KeyTarget
 
 pub(crate) fn around(focus: &gtk4::Widget) -> Vec<Rc<dyn KeyTarget>> {
     TARGETS.with(|t| {
-        let t = t.borrow();
+        let mut t = t.borrow_mut();
+        // A closed popup's target goes with its widget, not with the next popup.
+        t.retain(|(w, _)| w.upgrade().is_some());
         let mut out = Vec::new();
         let mut w = Some(focus.clone());
         while let Some(widget) = w {

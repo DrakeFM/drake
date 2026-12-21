@@ -221,7 +221,10 @@ impl Surface {
         let Some(layer) = win.popup_layer() else {
             return;
         };
-        let prior_focus = gtk4::prelude::GtkWindowExt::focus(parent.as_ref());
+        // Weak: the closed popup's key target outlives it until the next key
+        // lookup, and must not keep the widget (or its window) alive meanwhile.
+        let prior_focus =
+            gtk4::prelude::GtkWindowExt::focus(parent.as_ref()).map(|f| f.downgrade());
 
         let scrim = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         #[cfg(feature = "test-hooks")]
@@ -266,14 +269,15 @@ impl Surface {
                 }
                 // A text field gets focus back as it was: GtkText's grab_focus
                 // selects all, and the next key would replace the text.
-                let restored = match &prior_focus {
+                let prior = prior_focus.as_ref().and_then(glib::WeakRef::upgrade);
+                let restored = match &prior {
                     Some(f) => match f.downcast_ref::<gtk4::Text>() {
                         Some(text) => text.grab_focus_without_selecting(),
                         None => f.grab_focus(),
                     },
                     None => false,
                 };
-                tracing::debug!(prior = ?prior_focus.as_ref().map(|f| f.type_().name()), restored, "popup: centred surface closed");
+                tracing::debug!(prior = ?prior.as_ref().map(|f| f.type_().name()), restored, "popup: centred surface closed");
             })
         };
 
