@@ -867,6 +867,41 @@ fn bulk_marks() {
             "the step into b runs on to c",
         )?;
         stem_step(b, &shrink("Up"), "ab", "b", "the merged c is given back")?;
+        // Unmarking a row inside a range splits the range around it: the range
+        // grows on either side and the unmarked row stays unmarked.
+        tap("Escape")?;
+        stem_step(b, &["-k", "Home", "-k", "Down"], "", "b", "cursor on b")?;
+        stem_step(b, &shift("Down"), "bc", "c", "a range at b")?;
+        stem_step(b, &shift("Down"), "bcd", "d", "b–d")?;
+        stem_step(b, &shift("Down"), "bcde", "e", "b–e")?;
+        stem_step(
+            b,
+            &["-k", "Up", "-k", "Up", "-k", "space"],
+            "bde",
+            "c",
+            "Space unmarks c inside the range",
+        )?;
+        stem_step(
+            b,
+            &shift("Down"),
+            "bdef",
+            "f",
+            "Shift+Down grows the split range, c stays unmarked",
+        )?;
+        stem_step(
+            b,
+            &shift("Up"),
+            "abdef",
+            "a",
+            "Shift+Up grows its top edge past c",
+        )?;
+        stem_step(
+            b,
+            &shrink("Up"),
+            "abde",
+            "e",
+            "Ctrl+Shift+Up pulls the bottom edge, c still unmarked",
+        )?;
         // additive_bulk = false: a range replaces the marks.
         b.write_config("[selection]\nadditive_bulk = false\n")?;
         b.settle("additive off", |b| {

@@ -3059,19 +3059,20 @@ impl DrakeWindow {
         let live = sel.selection();
         let cursor_gen = self.imp().cursor_gen.get();
         let cursor = self.focused_path().and_then(|p| self.index_of_path(&p));
-        let open = self
-            .imp()
-            .bulk
-            .borrow()
-            .clone()
-            .filter(|b| b.still_open(n, path_at, &live, cursor_gen));
-        let (base, fixed, old, opened) = if let Some(b) = open {
+        let open = self.imp().bulk.borrow().clone().and_then(|b| {
+            if b.still_open(n, path_at, &live, cursor_gen) {
+                Some(b)
+            } else {
+                b.split(n, path_at, &live, cursor)
+            }
+        });
+        let (base, holes, fixed, old, opened) = if let Some(b) = open {
             let fixed = if cursor == Some(b.lo) && b.lo != b.hi {
                 b.hi
             } else {
                 b.lo
             };
-            (b.base, fixed, (b.lo, b.hi), false)
+            (b.base, b.holes, fixed, (b.lo, b.hi), false)
         } else {
             let from = cursor
                 .or_else(|| {
@@ -3087,7 +3088,7 @@ impl DrakeWindow {
             } else {
                 gtk4::Bitset::new_empty()
             };
-            (base, from, (from, from), true)
+            (base, gtk4::Bitset::new_empty(), from, (from, from), true)
         };
         let (lo, hi) = if fixed <= target {
             (fixed, target)
@@ -3096,6 +3097,7 @@ impl DrakeWindow {
         };
         let mut range = bulk::Bulk {
             base,
+            holes: bulk::holes_within(&holes, lo, hi),
             lo,
             hi,
             lo_path: PathBuf::new(),
@@ -3131,17 +3133,23 @@ impl DrakeWindow {
         let path_at = |i: u32| sel.item(i).and_downcast::<FileEntry>().map(|e| e.path());
         let live = sel.selection();
         let cursor_gen = self.imp().cursor_gen.get();
-        let open = self
-            .imp()
-            .bulk
-            .borrow()
-            .clone()
-            .filter(|b| b.still_open(n, path_at, &live, cursor_gen));
-        let (base, lo, hi, opened) = if let Some(b) = open {
-            (b.base, b.lo, b.hi, false)
+        let cursor = self.focused_path().and_then(|p| self.index_of_path(&p));
+        let open = self.imp().bulk.borrow().clone().and_then(|b| {
+            if b.still_open(n, path_at, &live, cursor_gen) {
+                Some(b)
+            } else {
+                let split = b.split(n, path_at, &live, cursor);
+                if split.is_some() {
+                    tracing::debug!(target: "drake::selection", "sel/bulk: split around unmarked rows");
+                }
+                split
+            }
+        });
+        let (base, holes, lo, hi, opened) = if let Some(b) = open {
+            (b.base, b.holes, b.lo, b.hi, false)
         } else {
             self.imp().bulk.replace(None);
-            let Some(c) = self.focused_path().and_then(|p| self.index_of_path(&p)) else {
+            let Some(c) = cursor else {
                 tracing::debug!(target: "drake::selection", "sel/bulk: no cursor row");
                 return;
             };
@@ -3154,7 +3162,7 @@ impl DrakeWindow {
             } else {
                 gtk4::Bitset::new_empty()
             };
-            (base, c, c, true)
+            (base, gtk4::Bitset::new_empty(), c, c, true)
         };
         let (old_lo, old_hi) = (lo, hi);
         let (lo, hi, edge) = match bulk::step(lo, hi, n, grow, downward, step) {
@@ -3164,6 +3172,7 @@ impl DrakeWindow {
         };
         let mut range = bulk::Bulk {
             base,
+            holes: bulk::holes_within(&holes, lo, hi),
             lo,
             hi,
             lo_path: PathBuf::new(),

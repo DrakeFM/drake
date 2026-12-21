@@ -3,6 +3,9 @@ use std::path::PathBuf;
 #[derive(Debug, Clone)]
 pub struct Bulk {
     pub base: gtk4::Bitset,
+    /// Rows inside `lo..=hi` the user unmarked: the range is split around
+    /// them and stays open, so growing it never marks them again.
+    pub holes: gtk4::Bitset,
     pub lo: u32,
     pub hi: u32,
     pub lo_path: PathBuf,
@@ -31,7 +34,50 @@ impl Bulk {
     pub fn marks(&self) -> gtk4::Bitset {
         let marks = self.base.copy();
         marks.add_range_closed(self.lo, self.hi);
+        marks.subtract(&self.holes);
         marks
+    }
+
+    /// The range split around rows unmarked inside it since its last step,
+    /// when that is the only change: the same list and edge rows, no row
+    /// newly marked, every unmarked row strictly between the edges, and the
+    /// cursor on one of them (where the user unmarked it). An edge row
+    /// unmarked, or any other change, gives `None`: the range is closed.
+    pub fn split(
+        &self,
+        n_items: u32,
+        path_at: impl Fn(u32) -> Option<PathBuf>,
+        live_marks: &gtk4::Bitset,
+        cursor: Option<u32>,
+    ) -> Option<Bulk> {
+        if self.n_items != n_items
+            || path_at(self.lo).as_ref() != Some(&self.lo_path)
+            || path_at(self.hi).as_ref() != Some(&self.hi_path)
+        {
+            return None;
+        }
+        let expected = self.marks();
+        let gained = live_marks.copy();
+        gained.subtract(&expected);
+        let lost = expected;
+        lost.subtract(live_marks);
+        if !gained.is_empty()
+            || lost.is_empty()
+            || lost.minimum() <= self.lo
+            || lost.maximum() >= self.hi
+            || !cursor.is_some_and(|c| lost.contains(c))
+        {
+            return None;
+        }
+        let base = self.base.copy();
+        base.subtract(&lost);
+        let holes = self.holes.copy();
+        holes.union(&lost);
+        Some(Bulk {
+            base,
+            holes,
+            ..self.clone()
+        })
     }
 
     pub fn still_open(
@@ -90,6 +136,17 @@ pub(crate) fn step(
     }
 }
 
+/// The holes of a range that now spans `lo..=hi`: rows outside it are no
+/// longer part of the split.
+pub(crate) fn holes_within(holes: &gtk4::Bitset, lo: u32, hi: u32) -> gtk4::Bitset {
+    let within = gtk4::Bitset::new_empty();
+    if lo <= hi {
+        within.add_range_closed(lo, hi);
+        within.intersect(holes);
+    }
+    within
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,6 +189,7 @@ mod tests {
         }
         Bulk {
             base: b,
+            holes: gtk4::Bitset::new_empty(),
             lo,
             hi,
             lo_path: PathBuf::from(format!("/r{lo}")),
@@ -162,6 +220,96 @@ mod tests {
         shrinking_keeps_earlier_marks();
         a_range_closes_when_the_list_marks_or_cursor_moved_on();
         stepping_into_a_block_merges_it();
+        unmarking_inside_a_range_splits_it();
+        only_an_unmarked_inner_row_at_the_cursor_splits();
+    }
+
+    fn grown(b: &Bulk, grow: bool, downward: bool) -> Bulk {
+        let (lo, hi, _) = step(b.lo, b.hi, 8, grow, downward, 1).expect("a step");
+        let mut next = Bulk {
+            base: b.base.copy(),
+            holes: holes_within(&b.holes, lo, hi),
+            lo,
+            hi,
+            ..b.clone()
+        };
+        next.absorb(b.lo, b.hi, 8);
+        next.lo_path = PathBuf::from(format!("/r{}", next.lo));
+        next.hi_path = PathBuf::from(format!("/r{}", next.hi));
+        next
+    }
+
+    fn unmarking_inside_a_range_splits_it() {
+        let at = |i: u32| Some(PathBuf::from(format!("/r{i}")));
+        let b = bulk(&[], 3, 6);
+        let s = b
+            .split(8, at, &set(&[3, 5, 6]), Some(4))
+            .expect("unmarking 4 splits 3–6");
+        assert_eq!(rows(&s.marks()), [3, 5, 6]);
+        let down = grown(&s, true, true);
+        assert_eq!(
+            rows(&down.marks()),
+            [3, 5, 6, 7],
+            "growing down leaves 4 unmarked"
+        );
+        let up = grown(&s, true, false);
+        assert_eq!(
+            rows(&up.marks()),
+            [2, 3, 5, 6],
+            "growing up leaves 4 unmarked"
+        );
+        let mut shrunk = s.clone();
+        for _ in 0..3 {
+            shrunk = grown(&shrunk, false, false);
+        }
+        assert_eq!((shrunk.lo, shrunk.hi), (3, 3));
+        assert_eq!(rows(&shrunk.marks()), [3]);
+        assert!(
+            shrunk.holes.is_empty(),
+            "a hole outside the range is dropped"
+        );
+        let again = down
+            .split(8, at, &set(&[3, 6, 7]), Some(5))
+            .expect("a second row splits again");
+        assert_eq!(rows(&again.marks()), [3, 6, 7]);
+        let earlier = bulk(&[1, 5], 3, 6);
+        let s = earlier
+            .split(8, at, &set(&[1, 3, 4, 6]), Some(5))
+            .expect("an earlier mark inside the range unmarked");
+        assert_eq!(
+            rows(&s.marks()),
+            [1, 3, 4, 6],
+            "the earlier mark goes with the split"
+        );
+    }
+
+    fn only_an_unmarked_inner_row_at_the_cursor_splits() {
+        let at = |i: u32| Some(PathBuf::from(format!("/r{i}")));
+        let b = bulk(&[], 3, 6);
+        assert!(
+            b.split(8, at, &set(&[3, 4, 5]), Some(6)).is_none(),
+            "an edge row"
+        );
+        assert!(
+            b.split(8, at, &set(&[4, 5, 6]), Some(3)).is_none(),
+            "an edge row"
+        );
+        assert!(
+            b.split(8, at, &set(&[3, 5, 6]), Some(5)).is_none(),
+            "the cursor elsewhere"
+        );
+        assert!(
+            b.split(8, at, &set(&[1, 3, 5, 6]), Some(4)).is_none(),
+            "another row marked too"
+        );
+        assert!(
+            b.split(8, at, &set(&[3, 4, 5, 6]), Some(4)).is_none(),
+            "nothing unmarked"
+        );
+        assert!(
+            b.split(9, at, &set(&[3, 5, 6]), Some(4)).is_none(),
+            "the list changed"
+        );
     }
 
     fn stepping_into_a_block_merges_it() {
