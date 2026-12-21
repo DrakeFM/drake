@@ -8187,13 +8187,18 @@ impl DrakeWindow {
             let _ = control.shutdown.send(true);
         }
         if let Some(sock) = imp.daemon_sock.borrow_mut().take() {
-            crate::TOKIO.spawn(async move {
-                crate::core::ipc::send_cmd(&crate::core::ipc::WireCmd::UnregisterWindow {
-                    sock: sock.clone(),
-                })
-                .await;
-                let _ = tokio::fs::remove_file(&sock).await;
-            });
+            // The socket goes first: a command draked routes meanwhile finds
+            // no window instead of a closed one.
+            track_cleanup(
+                &SOCKET_CLEANUPS,
+                crate::TOKIO.spawn(async move {
+                    let _ = tokio::fs::remove_file(&sock).await;
+                    crate::core::ipc::send_cmd(&crate::core::ipc::WireCmd::UnregisterWindow {
+                        sock,
+                    })
+                    .await;
+                }),
+            );
         }
     }
 
@@ -8236,6 +8241,49 @@ impl DrakeWindow {
                 crate::core::effect::EffectState::Done(crate::core::effect::EffectOutcome::Unit)
             },
         );
+    }
+}
+
+type Cleanups = std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>;
+
+/// The socket removals and unregistrations of torn-down windows. They run on
+/// the tokio runtime, which the process exit does not wait for.
+static SOCKET_CLEANUPS: Cleanups = std::sync::Mutex::new(Vec::new());
+
+fn track_cleanup(cleanups: &Cleanups, task: tokio::task::JoinHandle<()>) {
+    if let Ok(mut c) = cleanups.lock() {
+        c.retain(|t| !t.is_finished());
+        c.push(task);
+    }
+}
+
+/// Waits, after the main loop has ended, for the window sockets' cleanups:
+/// each is one bounded draked exchange (`daemon.ipc`) after a file removal.
+pub fn finish_socket_cleanups() {
+    finish_cleanups(
+        &SOCKET_CLEANUPS,
+        crate::tuning::daemon::IPC.saturating_add(std::time::Duration::from_secs(1)),
+    );
+}
+
+fn finish_cleanups(cleanups: &Cleanups, deadline: std::time::Duration) {
+    let pending = match cleanups.lock() {
+        Ok(mut c) => std::mem::take(&mut *c),
+        Err(_) => return,
+    };
+    if pending.is_empty() {
+        return;
+    }
+    let all = async {
+        for task in pending {
+            let _ = task.await;
+        }
+    };
+    if crate::TOKIO
+        .block_on(async { tokio::time::timeout(deadline, all).await })
+        .is_err()
+    {
+        tracing::warn!("window socket cleanup did not finish before the exit");
     }
 }
 
@@ -8560,6 +8608,35 @@ mod page_navigation_tests {
 #[cfg(test)]
 mod socket_tests {
     use super::{bind_and_register, serve_window_socket, Command, CommandResult};
+
+    #[test]
+    fn the_exit_waits_for_a_pending_socket_cleanup() {
+        static CLEANUPS: super::Cleanups = std::sync::Mutex::new(Vec::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        super::track_cleanup(
+            &CLEANUPS,
+            crate::TOKIO.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                flag.store(true, SeqCst);
+            }),
+        );
+        super::finish_cleanups(&CLEANUPS, Duration::from_secs(5));
+        assert!(done.load(SeqCst), "the exit did not wait for the cleanup");
+    }
+
+    #[test]
+    fn the_exit_wait_ends_at_its_deadline() {
+        static CLEANUPS: super::Cleanups = std::sync::Mutex::new(Vec::new());
+        super::track_cleanup(
+            &CLEANUPS,
+            crate::TOKIO.spawn(async { tokio::time::sleep(Duration::from_secs(30)).await }),
+        );
+        let started = std::time::Instant::now();
+        super::finish_cleanups(&CLEANUPS, Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;

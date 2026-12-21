@@ -208,5 +208,6 @@ fn run_gui() {
     });
     drake::perf::mark("app-run");
     let code = app.run();
+    drake::window::finish_socket_cleanups();
     std::process::exit(code.into());
 }
