@@ -173,7 +173,9 @@ pub(super) fn size_strip(pane: &Rc<Pane>) {
     };
     let tabs = pane.tabs();
     let count = i32::try_from(tabs.len()).unwrap_or(i32::MAX);
-    let shared = strip_tabs_width(&notebook).map(|t| t.saturating_add(rest_widget.width()));
+    let shared = strip_tabs_width(&notebook)
+        .map(|t| t.saturating_add(rest_widget.width()))
+        .filter(|w| *w > 0);
     let (tab, rest) = if let Some(shared) = shared {
         super::pane::strip_layout(shared, count, 0, MAX_PX)
     } else {
@@ -187,7 +189,7 @@ pub(super) fn size_strip(pane: &Rc<Pane>) {
                 if !nb.shows_tabs() {
                     return glib::ControlFlow::Break;
                 }
-                if strip_tabs_width(nb).is_none() {
+                if strip_tabs_width(nb).is_none_or(|w| w <= 0) {
                     return glib::ControlFlow::Continue;
                 }
                 size_strip(&pane);

@@ -511,3 +511,34 @@ fn tabs_file_column_layout() {
         check(b, "two tabs")
     });
 }
+
+/// The strip that appears with the second tab sizes both tabs to the cap at
+/// once: the first Ctrl+T never leaves them stretched across the strip.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn tabs_first_strip_is_capped() {
+    session("tabs_first_strip", "shallow", |b| {
+        let a = b.run.a.clone();
+        b.run.goto(&a)?;
+        chord(&["ctrl"], "t")?;
+        b.settle("two tabs", |b| Ok(count(b)? == 2))?;
+        let widths = |b: &mut Bindings| -> Result<Vec<f64>> {
+            Ok(tabs(b)?["tabs"].as_array().map_or_else(Vec::new, |t| {
+                t.iter().filter_map(|t| t["width"].as_f64()).collect()
+            }))
+        };
+        b.settle("both tabs at the cap", |b| {
+            let w = widths(b)?;
+            Ok(w.len() == 2 && w.iter().all(|w| (170.0..=180.5).contains(w)))
+        })?;
+        pause(1.0);
+        let t = tabs(b)?;
+        b.run.screenshot("tabs-first-strip")?;
+        b.run.record("tabs-first-strip", json!({"tabs": t}))?;
+        let w = widths(b)?;
+        require(
+            w.len() == 2 && w.iter().all(|w| (170.0..=180.5).contains(w)),
+            format!("the first strip's tabs left the cap: {w:?}"),
+        )
+    });
+}
