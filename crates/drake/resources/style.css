@@ -59,6 +59,38 @@ window:backdrop {
     outline: none;
 }
 
+/* Flat chrome buttons carry none of the base theme's button chrome in any
+   state it styles: no shadow, no gradient, no border. The selectors name the
+   element and the class, so they outrank the theme's `button:hover` and
+   `button:active`; background and colour stay with each button's own rule. */
+button.path-btn,
+button.path-btn:hover,
+button.path-btn:active,
+button.path-btn:checked,
+button.path-btn:focus,
+button.path-btn:focus-visible,
+button.path-btn:backdrop,
+.drake-header button.flat,
+.drake-header button.flat:hover,
+.drake-header button.flat:active,
+.drake-header button.flat:checked,
+.drake-header button.flat:focus-visible,
+.drake-header button.flat:backdrop,
+button.shelf-button,
+button.shelf-button:hover,
+button.shelf-button:active,
+button.shelf-button:checked,
+button.shelf-button:backdrop,
+.preview-toolbar button,
+.preview-toolbar button:hover,
+.preview-toolbar button:active,
+.preview-toolbar button:checked,
+.preview-toolbar button:backdrop {
+    box-shadow: none;
+    background-image: none;
+    border-color: transparent;
+}
+
 .path-btn:backdrop {
     color: var(--accent);
     opacity: 1;
