@@ -76,6 +76,11 @@ impl PathBar {
         *self.imp().navigate_cb.borrow_mut() = Some(Box::new(f));
     }
 
+    /// A middle click on a crumb: its folder in a new tab.
+    pub fn connect_open_tab<F: Fn(PathBuf) + 'static>(&self, f: F) {
+        *self.imp().open_tab_cb.borrow_mut() = Some(Box::new(f));
+    }
+
     pub fn connect_edit_changed<F: Fn(bool) + 'static>(&self, f: F) {
         *self.imp().edit_changed_cb.borrow_mut() = Some(Box::new(f));
     }
@@ -586,6 +591,22 @@ impl PathBar {
                     }
                 }
             });
+
+            {
+                let middle = gtk4::GestureClick::new();
+                middle.set_button(2);
+                let obj_weak = self.downgrade();
+                let target = target.clone();
+                middle.connect_released(move |gesture, _, _, _| {
+                    gesture.set_state(gtk4::EventSequenceState::Claimed);
+                    let Some(pb) = obj_weak.upgrade() else { return };
+                    let cb = pb.imp().open_tab_cb.borrow();
+                    if let Some(f) = cb.as_ref() {
+                        f(target.clone());
+                    }
+                });
+                btn.add_controller(middle);
+            }
 
             if target.parent().is_some() {
                 let right = gtk4::GestureClick::new();

@@ -15,12 +15,44 @@ use crate::core::{
 use crate::ops::edit::{self as ops_edit, FileEdit, JobKind};
 use crate::ops::jobs::{Direction, JobManager, JobPlan, WorkerOutcome};
 
-pub struct WindowCore {
-    pub window_id: u32,
+/// An event as the window's own adapter receives it: tab-scoped events carry
+/// the tab they belong to. The tab stays in the process; the wire form of
+/// [`Event`] has no tab.
+#[derive(Clone, Debug)]
+pub struct CoreEvent {
+    pub tab: Option<u64>,
+    pub event: Event,
+}
+
+/// What the core mirrors of one tab's file list.
+#[derive(Clone, Debug)]
+pub struct TabView {
     pub cwd: PathBuf,
     pub view: ViewKind,
     pub flat: bool,
     pub selection: Vec<PathBuf>,
+}
+
+impl TabView {
+    pub fn new(cwd: PathBuf) -> Self {
+        Self {
+            cwd,
+            view: ViewKind::Detail,
+            flat: false,
+            selection: Vec::new(),
+        }
+    }
+}
+
+pub struct WindowCore {
+    pub window_id: u32,
+    /// Every open tab's mirror, by tab id.
+    tabs: std::collections::HashMap<u64, TabView>,
+    /// The tab the window shows: snapshots report it.
+    active_tab: u64,
+    /// The tab the command being dispatched acts for: its mirror changes and
+    /// its events carry it.
+    acting_tab: u64,
     pub clipboard: Option<ClipboardView>,
     pub shelf: Vec<PathBuf>,
     pub shelf_jobs: std::collections::HashMap<Uuid, crate::core::ShelfAfter>,
@@ -30,18 +62,22 @@ pub struct WindowCore {
         std::collections::VecDeque<(Uuid, crate::ops::trash_batch::report::TrashReport)>,
     pub jobs: JobManager,
     mode: ModeId,
-    events: broadcast::Sender<Event>,
+    events: broadcast::Sender<CoreEvent>,
 }
 
 impl WindowCore {
     pub fn new(window_id: u32, cwd: PathBuf) -> Rc<RefCell<Self>> {
+        Self::with_tab(window_id, cwd, 0)
+    }
+
+    /// A window core whose first tab is `tab`.
+    pub fn with_tab(window_id: u32, cwd: PathBuf, tab: u64) -> Rc<RefCell<Self>> {
         let (tx, _rx) = broadcast::channel(64);
         Rc::new(RefCell::new(Self {
             window_id,
-            cwd,
-            view: ViewKind::Detail,
-            flat: false,
-            selection: Vec::new(),
+            tabs: std::iter::once((tab, TabView::new(cwd))).collect(),
+            active_tab: tab,
+            acting_tab: tab,
             clipboard: None,
             shelf: Vec::new(),
             shelf_jobs: std::collections::HashMap::new(),
@@ -58,17 +94,62 @@ impl WindowCore {
         self.mode
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+    pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
         self.events.subscribe()
     }
 
+    /// Adds a tab's mirror (a new or a reopened tab).
+    pub fn open_tab(&mut self, tab: u64, view: TabView) {
+        self.tabs.insert(tab, view);
+    }
+
+    /// Drops a closed tab's mirror. The shown tab is never dropped: the
+    /// window shows another tab before it closes this one.
+    pub fn close_tab(&mut self, tab: u64) {
+        if tab != self.active_tab {
+            self.tabs.remove(&tab);
+        }
+    }
+
+    /// Makes `tab` the shown tab.
+    pub fn activate_tab(&mut self, tab: u64) {
+        if self.tabs.contains_key(&tab) {
+            self.active_tab = tab;
+        }
+    }
+
+    /// Names the tab the next commands act for.
+    pub fn set_acting_tab(&mut self, tab: u64) {
+        self.acting_tab = tab;
+    }
+
+    /// The mirror of the tab commands act for.
+    pub fn tab_view(&self) -> Option<&TabView> {
+        self.tabs.get(&self.acting_tab)
+    }
+
+    fn tab_view_mut(&mut self) -> &mut TabView {
+        let fallback = self
+            .tabs
+            .get(&self.active_tab)
+            .map_or_else(PathBuf::new, |t| t.cwd.clone());
+        self.tabs
+            .entry(self.acting_tab)
+            .or_insert_with(|| TabView::new(fallback))
+    }
+
     pub fn snapshot(&self) -> StateView {
+        let shown = self
+            .tabs
+            .get(&self.active_tab)
+            .cloned()
+            .unwrap_or_else(|| TabView::new(PathBuf::new()));
         StateView {
             window_id: self.window_id,
-            cwd: self.cwd.clone(),
-            view: self.view,
-            flat: self.flat,
-            selection: self.selection.clone(),
+            cwd: shown.cwd,
+            view: shown.view,
+            flat: shown.flat,
+            selection: shown.selection,
             undo_depth: self.undo.len(),
             clipboard: self.clipboard.clone(),
             shelf: self.shelf.clone(),
@@ -76,8 +157,17 @@ impl WindowCore {
         }
     }
 
-    fn emit(&self, ev: Event) {
-        let _ = self.events.send(ev);
+    fn emit(&self, event: Event) {
+        let tab = matches!(
+            event,
+            Event::FolderChanged { .. }
+                | Event::FolderRefreshed { .. }
+                | Event::ViewChanged { .. }
+                | Event::FlatViewChanged { .. }
+                | Event::SelectionChanged { .. }
+        )
+        .then_some(self.acting_tab);
+        let _ = self.events.send(CoreEvent { tab, event });
     }
 }
 
@@ -1194,7 +1284,7 @@ fn create_unique(
 #[cfg(any(feature = "gui", test))]
 pub(crate) fn commit_navigate(core: &Rc<RefCell<WindowCore>>, resolved: PathBuf) -> CommandResult {
     let mut c = core.borrow_mut();
-    c.cwd.clone_from(&resolved);
+    c.tab_view_mut().cwd.clone_from(&resolved);
     let window_id = c.window_id;
     c.emit(Event::FolderChanged {
         window_id,
@@ -1206,7 +1296,7 @@ pub(crate) fn commit_navigate(core: &Rc<RefCell<WindowCore>>, resolved: PathBuf)
 fn refresh(core: &Rc<RefCell<WindowCore>>) -> CommandResult {
     let c = core.borrow();
     let window_id = c.window_id;
-    let path = c.cwd.clone();
+    let path = c.tab_view().map_or_else(PathBuf::new, |t| t.cwd.clone());
     // debug, not info: the auto-refresh watcher fires this often. The GUI
     // already coalesces a storm into one dispatch (refresh_pending + debounce),
     // so one line per actual reload is the signal you want at DRAKE_LOG=debug.
@@ -1217,10 +1307,10 @@ fn refresh(core: &Rc<RefCell<WindowCore>>) -> CommandResult {
 
 fn set_view(core: &Rc<RefCell<WindowCore>>, kind: ViewKind) -> CommandResult {
     let mut c = core.borrow_mut();
-    if c.view == kind {
+    if c.tab_view_mut().view == kind {
         return CommandResult::Ok;
     }
-    c.view = kind;
+    c.tab_view_mut().view = kind;
     let window_id = c.window_id;
     c.emit(Event::ViewChanged { window_id, kind });
     CommandResult::Ok
@@ -1228,10 +1318,10 @@ fn set_view(core: &Rc<RefCell<WindowCore>>, kind: ViewKind) -> CommandResult {
 
 fn set_flat_view(core: &Rc<RefCell<WindowCore>>, on: bool) -> CommandResult {
     let mut c = core.borrow_mut();
-    if c.flat == on {
+    if c.tab_view_mut().flat == on {
         return CommandResult::Ok;
     }
-    c.flat = on;
+    c.tab_view_mut().flat = on;
     let window_id = c.window_id;
     c.emit(Event::FlatViewChanged { window_id, on });
     CommandResult::Ok
@@ -1239,7 +1329,7 @@ fn set_flat_view(core: &Rc<RefCell<WindowCore>>, on: bool) -> CommandResult {
 
 fn focus_file(core: &Rc<RefCell<WindowCore>>, path: PathBuf) -> CommandResult {
     let mut c = core.borrow_mut();
-    c.selection = vec![path.clone()];
+    c.tab_view_mut().selection = vec![path.clone()];
     let window_id = c.window_id;
     c.emit(Event::SelectionChanged {
         window_id,
@@ -1250,7 +1340,7 @@ fn focus_file(core: &Rc<RefCell<WindowCore>>, path: PathBuf) -> CommandResult {
 
 fn set_selection(core: &Rc<RefCell<WindowCore>>, paths: Vec<PathBuf>) -> CommandResult {
     let mut c = core.borrow_mut();
-    c.selection.clone_from(&paths);
+    c.tab_view_mut().selection.clone_from(&paths);
     let window_id = c.window_id;
     c.emit(Event::SelectionChanged { window_id, paths });
     CommandResult::Ok
@@ -1523,7 +1613,7 @@ mod tests {
             CommandResult::Ok
         ));
         assert_eq!(core.borrow().snapshot().mode, "normal");
-        match rx.try_recv() {
+        match rx.try_recv().map(|e| e.event) {
             Ok(Event::ModeChanged { from, to, .. }) => {
                 assert_eq!((from.as_str(), to.as_str()), ("shallow", "normal"));
             }
@@ -1566,7 +1656,7 @@ mod tests {
             target,
             "cwd must be the trusted path, unre-probed"
         );
-        match rx.try_recv() {
+        match rx.try_recv().map(|e| e.event) {
             Ok(Event::FolderChanged { path, .. }) => assert_eq!(path, target),
             other => panic!("expected FolderChanged, got {other:?}"),
         }
@@ -1797,10 +1887,10 @@ mod tests {
         drop(base);
     }
 
-    fn drain(rx: &mut tokio::sync::broadcast::Receiver<Event>) -> Vec<Event> {
+    fn drain(rx: &mut tokio::sync::broadcast::Receiver<CoreEvent>) -> Vec<Event> {
         let mut out = Vec::new();
         while let Ok(ev) = rx.try_recv() {
-            out.push(ev);
+            out.push(ev.event);
         }
         out
     }
@@ -1949,7 +2039,7 @@ mod tests {
             vec![p("/c"), p("/src/a")],
             "the moved file's entry followed it back"
         );
-        let offered = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|e| match e {
+        let offered = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|e| match e.event {
             Event::ShelfRestore { paths, .. } => Some(paths),
             _ => None,
         });

@@ -44,6 +44,7 @@ pub struct Config {
     pub search: SearchSection,
     pub recursive: RecursiveSection,
     pub zoxide: ZoxideSection,
+    pub tabs: TabsSection,
     pub bindings: toml::Table,
 }
 
@@ -185,6 +186,12 @@ impl Default for ZoxideSection {
             add: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct TabsSection {
+    pub always_show_strip: bool,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -638,6 +645,7 @@ fn parse_table(table: &toml::Table, warnings: &mut Vec<String>) -> (Config, Them
         search: section(table, "search", warnings),
         recursive: section(table, "recursive", warnings),
         zoxide: section(table, "zoxide", warnings),
+        tabs: section(table, "tabs", warnings),
         bindings: match table.get("bindings") {
             None => toml::Table::new(),
             Some(toml::Value::Table(t)) => t.clone(),
@@ -1275,8 +1283,9 @@ pub(crate) mod tests {
             rest.split_once(" = ").is_some_and(|(key, _)| {
                 let bare = |k: &str| {
                     !k.is_empty()
-                        && k.chars()
-                            .all(|c| c.is_ascii_lowercase() || c == '_' || c == '-')
+                        && k.chars().all(|c| {
+                            c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-'
+                        })
                 };
                 let quoted = |k: &str| {
                     k.len() > 2
@@ -1360,6 +1369,7 @@ pub(crate) mod tests {
         same(&config.search, &d.search, "search");
         same(&config.recursive, &d.recursive, "recursive");
         same(&config.zoxide, &d.zoxide, "zoxide");
+        same(&config.tabs, &d.tabs, "tabs");
         assert_eq!(config.shelf.after_for(true), d.shelf.after_for(true));
         assert_eq!(config.shelf.after_for(false), d.shelf.after_for(false));
         assert_eq!(config.shelf.undo_restore, d.shelf.undo_restore);

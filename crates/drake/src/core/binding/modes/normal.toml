@@ -31,6 +31,14 @@
 "select.shrink.last" = "Ctrl+Shift+End"
 "select.shrink.page-up" = "Ctrl+Shift+Page_Up"
 "select.shrink.page-down" = "Ctrl+Shift+Page_Down"
+# Tabs on the Alt arrows; navigation stays on BackSpace, forward and parent
+# in the list only (see the file-view section).
+"tab.next" = ["Ctrl+Tab", "Alt+Right"]
+"tab.previous" = ["Ctrl+Shift+Tab", "Alt+Left"]
+"focus.tabs" = ["Alt+Up", "Alt+K"]
+"nav.back" = ["BackSpace"]
+"nav.forward" = []
+"nav.up" = []
 "region.up" = ["Ctrl+Up"]
 "region.down" = ["Ctrl+Down"]
 "region.left" = ["Ctrl+Left"]
@@ -50,6 +58,7 @@
 "mode.normal-search" = ["slash", "Shift+slash"]
 "search.next" = "n"
 "search.previous" = "Shift+n"
-# Forward pairs with BackSpace (back) — in the list only: in the path bar
-# Ctrl+BackSpace deletes a segment.
-"nav.forward" = ["Alt+Right", "Ctrl+BackSpace"]
+# Forward and parent pair with BackSpace (back) in the list only: in the path
+# bar Ctrl+BackSpace deletes a segment.
+"nav.forward" = ["Ctrl+BackSpace"]
+"nav.up" = ["Ctrl+Shift+BackSpace"]

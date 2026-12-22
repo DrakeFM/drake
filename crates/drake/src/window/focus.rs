@@ -216,7 +216,7 @@ pub enum Arrow {
 ///
 /// `None` means there is nothing that way. A closed preview or hidden sidebar is *not*
 /// handled here — the caller ([`spatial_move`]) redirects a target that doesn't want
-/// focus to the file view. Complements the Ctrl+Tab *ring*: this is geometry, that is order.
+/// focus to the file view. Complements the F6 *ring*: this is geometry, that is order.
 #[allow(clippy::match_same_arms)] // one arm per move keeps the table readable against the layout above
 pub fn spatial_target(from: &str, dir: Arrow) -> Option<&'static str> {
     use Arrow::{Down, Left, Right, Up};

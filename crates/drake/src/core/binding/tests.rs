@@ -1166,7 +1166,7 @@ fn text_fields_keep_gtks_own_editing_keys() {
             "{key} in rename"
         );
     }
-    assert_eq!(once(&km, &pb, "Alt+Left"), "run nav.back@");
+    assert_eq!(once(&km, &pb, "Alt+Left"), "run tab.previous@");
     assert_eq!(once(&km, &pb, "Ctrl+H"), "run view.hidden@");
     assert_eq!(once(&km, &pb, "Ctrl+L"), "run path-bar.edit@");
     assert_eq!(once(&km, &ctx("file-view"), "Ctrl+Z"), "run history.undo@");
@@ -1638,7 +1638,8 @@ fn exact_chords_in_the_file_view_before_and_after() {
         assert_eq!(once(&km, &list, key), "native", "{key}");
     }
     assert_eq!(once(&km, &list, "Alt+Down"), "native");
-    assert_eq!(once(&km, &list, "Alt+Up"), "run nav.up@");
+    assert_eq!(once(&km, &list, "Alt+Up"), "run focus.tabs@");
+    assert_eq!(once(&km, &list, "Ctrl+Shift+BackSpace"), "run nav.up@");
     assert_eq!(once(&km, &list, "Ctrl+Down"), "run region.down@");
     let km = drake_keymap("[bindings]\n\"region.down\" = []");
     assert!(native_blocked(&km, &list, "Ctrl+Down"));
@@ -1813,8 +1814,8 @@ fn header_bindings_replace_native_button_routes() {
         );
     }
     let km = drake_keymap("");
-    assert_eq!(once(&km, &button, "Alt+Left"), "run nav.back@");
-    assert_eq!(once(&km, &button, "Alt+Right"), "run nav.forward@");
+    assert_eq!(once(&km, &button, "Alt+Left"), "run tab.previous@");
+    assert_eq!(once(&km, &button, "Alt+Right"), "run tab.next@");
     assert_eq!(once(&km, &button, "Alt+Down"), "native");
 }
 #[test]
@@ -1875,7 +1876,7 @@ fn path_bar_chords_are_exact() {
         );
         assert_eq!(out, Outcome::Consumed(ConsumedBy::DrakeKey), "{key}");
     }
-    assert_eq!(once(&km, &pb, "Alt+Up"), "run nav.up@");
+    assert_eq!(once(&km, &pb, "Alt+Up"), "run focus.tabs@");
 }
 #[test]
 fn path_bar_unbinding_and_rebinding_hold() {
@@ -1964,7 +1965,7 @@ fn rename_chords_are_exact_and_keep_their_reach() {
         );
         assert_eq!(out, Outcome::Consumed(ConsumedBy::DrakeKey), "{key} inline");
     }
-    assert_eq!(once(&km, &inline_rename(), "Alt+Up"), "run nav.up@");
+    assert_eq!(once(&km, &inline_rename(), "Alt+Up"), "run focus.tabs@");
     assert_eq!(once(&km, &inline_rename(), "F5"), "run view.refresh@");
     for key in ["F5", "Ctrl+H", "F2"] {
         let out = km.press(
@@ -2295,6 +2296,7 @@ const EXECUTOR_SOURCES: &[(&str, &str)] = &[
     ("popup/menu.rs", include_str!("../../window/popup/menu.rs")),
     ("popup/mod.rs", include_str!("../../window/popup/mod.rs")),
     ("mod.rs", include_str!("../../window/mod.rs")),
+    ("tabs.rs", include_str!("../../window/tabs.rs")),
 ];
 fn documented_executors() -> Vec<(String, String, String)> {
     let mut out = Vec::new();

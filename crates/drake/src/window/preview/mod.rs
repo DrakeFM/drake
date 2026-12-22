@@ -1360,7 +1360,7 @@ impl PreviewPanel {
         let status = status::StatusHost::new();
 
         // The preview toolbar is the preview region's Tab order (two-level focus): the
-        // buttons are focusable so Ctrl+Tab into the preview lands here and Tab walks
+        // buttons are focusable so F6 into the preview lands here and Tab walks
         // them. The rendered content stays `set_can_focus(false)` (read-only); only
         // these controls take focus.
         #[cfg(feature = "preview-rich")]

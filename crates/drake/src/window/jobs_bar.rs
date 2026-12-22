@@ -254,7 +254,9 @@ impl DrakeWindow {
             });
         }
         let created = self.imp().new_item_jobs.borrow_mut().remove(&id);
-        if let Some((path, follow_up)) = created.filter(|_| matches!(result, JobResult::Ok)) {
+        let created = created.filter(|_| matches!(result, JobResult::Ok));
+        let acting = created.as_ref().and_then(|(_, _, tab)| self.enter(tab));
+        if let (Some((path, follow_up, _)), Some(_acting)) = (created, acting) {
             let parent = path.parent().map(std::path::Path::to_path_buf);
             let elsewhere = parent
                 .as_ref()

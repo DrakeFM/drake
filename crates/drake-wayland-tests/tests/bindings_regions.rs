@@ -253,8 +253,8 @@ fn scenarios() {
         // 8. Region cycling and spatial moves still work.
         let next0 = b.acted("region.next")?;
         let region0 = b.key("focus_region")?;
-        chord(&["ctrl"], "Tab")?;
-        b.settle("Ctrl+Tab cycles", |b| Ok(b.key("focus_region")? != region0))?;
+        tap("F6")?;
+        b.settle("F6 cycles", |b| Ok(b.key("focus_region")? != region0))?;
         require(b.acted("region.next")? - next0 == 1, "one cycle")?;
         b.focus_file_view()?;
         chord(&["ctrl"], "Left")?;
@@ -397,9 +397,7 @@ fn scenarios() {
         // 12. A hold survives moves inside its owning scope; a popup cancels it.
         b.focus_file_view()?;
         let (wider0, toggles0) = (b.acted("preview.width.wider")?, b.acted("preview.toggle")?);
-        keys(&[
-            "-P", "F3", "-M", "ctrl", "-k", "Tab", "-m", "ctrl", "-k", "Left", "-p", "F3",
-        ])?;
+        keys(&["-P", "F3", "-k", "F6", "-k", "Left", "-p", "F3"])?;
         pause(0.3);
         require(
             b.acted("preview.width.wider")? - wider0 == 1,
@@ -577,7 +575,8 @@ fn file_view_region() {
             json!({"shift_escape": "no action", "escape": "cleared"}),
         )?;
 
-        // Alt+Down: nothing (no Drake, window or GTK binding). Alt+Up: nav.up.
+        // Alt+Down: nothing (no Drake, window or GTK binding). Deep Drake's
+        // parent and back keys are Ctrl+Shift+BackSpace and BackSpace.
         tap("Home")?;
         b.settle("cursor on the first entry", |b| b.cursor_on(&names[0]))?;
         chord(&["alt"], "Down")?;
@@ -586,11 +585,11 @@ fn file_view_region() {
             b.cursor_on(&names[0])? && b.run.inspect()?["model_path"] == a.as_str(),
             "Alt+Down acted",
         )?;
-        chord(&["alt"], "Up")?;
-        b.settle("Alt+Up goes up", |b| {
+        chord(&["ctrl", "shift"], "BackSpace")?;
+        b.settle("Ctrl+Shift+BackSpace goes up", |b| {
             Ok(b.run.inspect()?["model_path"] == root.as_str())
         })?;
-        chord(&["alt"], "Left")?;
+        tap("BackSpace")?;
         b.settle("back, A listed and focused", |b| {
             Ok(b.run.inspect()?["model_path"] == a.as_str()
                 && bindings_support::names(&mut b.run)? == names
@@ -599,7 +598,7 @@ fn file_view_region() {
         pause(0.3); // the post-load focus restore lands on a row
         b.run.record(
             "fv-alt-arrows",
-            json!({"alt_down": "no action", "alt_up": "nav.up"}),
+            json!({"alt_down": "no action", "ctrl_shift_backspace": "nav.up"}),
         )?;
 
         // Normal has no type-ahead: the search line finds a name.
@@ -681,19 +680,19 @@ fn file_view_region() {
         b.settle("Escape returns to the body", |b| {
             Ok(b.key("scope")? == "file-view")
         })?;
-        // The header actions are exact, so the window's nav.forward takes
-        // Alt+Right on a header.
+        // The header actions are exact, so the file view's nav.forward takes
+        // Ctrl+BackSpace on a header.
         let back_in_a = |b: &mut Bindings| -> Result<bool> {
             let state = b.run.inspect()?;
             Ok(state["model_path"] == a.as_str()
                 && truthy(&state["model_loaded"])
                 && truthy(&state["paths"]))
         };
-        chord(&["alt"], "Up")?;
+        chord(&["ctrl", "shift"], "BackSpace")?;
         b.settle("up to the parent", |b| {
             Ok(b.run.inspect()?["model_path"] == root.as_str())
         })?;
-        chord(&["alt"], "Left")?;
+        tap("BackSpace")?;
         b.settle("back in A", back_in_a)?;
         pause(1.5);
         b.focus_file_view()?;
@@ -702,17 +701,17 @@ fn file_view_region() {
             Ok(b.key("scope")? == "file-view.headers")
         })?;
         let forward0 = b.acted("nav.forward")?;
-        chord(&["alt"], "Right")?;
-        b.settle("Alt+Right on a header is nav.forward", |b| {
+        chord(&["ctrl"], "BackSpace")?;
+        b.settle("Ctrl+BackSpace on a header is nav.forward", |b| {
             Ok(b.acted("nav.forward")? == forward0 + 1
                 && b.run.inspect()?["model_path"] == root.as_str())
         })?;
-        chord(&["alt"], "Left")?;
+        tap("BackSpace")?;
         b.settle("back in A", back_in_a)?;
         pause(0.5);
         b.run.record(
             "fv-headers",
-            json!({"alt_right_on_header": "nav.forward (before: next header)"}),
+            json!({"ctrl_backspace_on_header": "nav.forward"}),
         )?;
 
         // Space must reach GTK when select.toggle still owns its native chord.
@@ -1196,8 +1195,9 @@ fn path_bar_field() {
         retype(b, &start)?;
         tap("Return")?;
         b.settle("Return navigates", |b| Ok(cwd(b)? == start.as_str()))?;
-        // Completion: Tab accepts the ghost; Alt+Up (the window's nav.up) pops
-        // the typed segment instead of cycling.
+        // Completion: Tab accepts the ghost. Deep Drake's field has no parent
+        // key: Alt+Up is the strip's entry key, a window key a text field
+        // refuses, so the typed text stays.
         let root = path_text(&b.run.root);
         let completed = format!("{root}/B/");
         edit(b)?;
@@ -1214,12 +1214,12 @@ fn path_bar_field() {
         })?;
         let ups = b.acted("nav.up")?;
         chord(&["alt"], "Up")?;
-        b.settle("Alt+Up pops the typed segment", |b| {
-            Ok(b.acted("nav.up")? == ups + 1)
-        })?;
+        pause(0.3);
         require(
-            b.run.inspect()?["path_text"] != completed.as_str() && cwd(b)? == start.as_str(),
-            "Alt+Up navigated instead of editing",
+            b.acted("nav.up")? == ups
+                && b.run.inspect()?["path_text"] == completed.as_str()
+                && cwd(b)? == start.as_str(),
+            "Alt+Up acted in the path field",
         )?;
         let segments = b.acted("delete.segment")?;
         chord(&["ctrl"], "BackSpace")?;

@@ -24,8 +24,26 @@
 "preview.theater" = ["Shift+F3"]
 "find" = ["Ctrl+F"]
 "menu.context" = ["Menu", "Shift+F10"]
-"region.next" = ["F6", "Ctrl+Tab"]
-"region.previous" = ["Shift+F6", "Ctrl+Shift+Tab"]
+"region.next" = ["F6"]
+"region.previous" = ["Shift+F6"]
+# Tabs act on the focused pane from every region but a popup or a text field.
+"tab.new" = ["Ctrl+T"]
+"tab.close" = ["Ctrl+W"]
+"tab.reopen" = ["Ctrl+Shift+T"]
+"tab.next" = ["Ctrl+Tab"]
+"tab.previous" = ["Ctrl+Shift+Tab"]
+"tab.go-1" = ["Alt+1"]
+"tab.go-2" = ["Alt+2"]
+"tab.go-3" = ["Alt+3"]
+"tab.go-4" = ["Alt+4"]
+"tab.go-5" = ["Alt+5"]
+"tab.go-6" = ["Alt+6"]
+"tab.go-7" = ["Alt+7"]
+"tab.go-8" = ["Alt+8"]
+"tab.go-last" = ["Alt+9"]
+"tab.duplicate" = []
+"tab.close-others" = []
+"focus.tabs" = ["Alt+K"]
 "media.play-pause" = ["space"]
 # Mode transitions: one action per edge, each with its
 # own binding, none by default.
@@ -95,6 +113,12 @@
 [file-view.rename]
 "confirm.step-up" = "Up"
 "confirm.step-down" = "Down"
+
+[tab-strip]
+"focus.next" = ["Right", "l", "Alt+Right"]
+"focus.previous" = ["Left", "h", "Alt+Left"]
+"confirm" = ["space", "Return", "KP_Enter"]    # show the focused tab
+"focus.body" = ["Tab", "Shift+Tab", "Escape", "Alt+J"]
 
 [header]
 "focus.next" = ["Tab", "Right", "Down"]

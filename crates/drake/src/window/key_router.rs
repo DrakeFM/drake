@@ -153,6 +153,7 @@ impl DrakeWindow {
             (_, false) if name == "file-view" && self.focus_is_in_headers() => {
                 scope("file-view.headers")
             }
+            (_, false) if name == "file-view" && self.focus_in_strip() => scope("tab-strip"),
             (_, false) | ("path-bar" | "search-line", true) => Some(region),
             ("picker", true) => scope("picker.filter"),
             ("menu.picker", true) => scope("menu.picker.filter"),
@@ -351,6 +352,10 @@ impl DrakeWindow {
                 yes(self.focus_widget_class() == WidgetClass::Range)
             }
             "confirm.control" => yes(self.focus_widget_class() == WidgetClass::Button),
+            "tab.new" => yes(not_text && !self.popup_open() && self.new_tab_folder().is_some()),
+            action if action.starts_with("tab.") || action == "focus.tabs" => {
+                yes(not_text && !self.popup_open())
+            }
             "region.up" | "region.down" | "region.left" | "region.right" => {
                 let in_ring = super::focus::owning_region(self)
                     .is_some_and(|root| self.cycle_regions().iter().any(|r| r.root() == root));
@@ -366,8 +371,10 @@ impl DrakeWindow {
                     .is_some_and(|p| p.widget().is_visible() && p.can_find())),
             #[cfg(not(feature = "preview-rich"))]
             "find" | "preview.theater" => Unavailable,
-            "copy" => yes(not_text && self.focus_widget_class() != WidgetClass::Document),
-            "cut" | "paste" => yes(not_text),
+            "copy" => yes(not_text
+                && !self.focus_in_strip()
+                && self.focus_widget_class() != WidgetClass::Document),
+            "cut" | "paste" => yes(not_text && !self.focus_in_strip()),
             "search.next" | "search.previous" => {
                 yes(DRAKE.scope_def(hit.scope).name == "search-line" || self.search_term_active())
             }
@@ -720,6 +727,55 @@ impl DrakeWindow {
             "region.right" => {
                 super::focus::spatial_move(self, &regions(), super::focus::Arrow::Right)
             }
+            // binding: tab.new (window) — the folder the focused region names, in a new tab
+            "tab.new" => match self.new_tab_folder() {
+                Some(folder) => {
+                    self.open_tab(folder, true);
+                    true
+                }
+                None => false,
+            },
+            // binding: tab.close / tab.reopen / tab.duplicate / tab.close-others (window) — the focused pane's active tab
+            "tab.close" => {
+                self.close_tab(&self.imp().shown_tab());
+                true
+            }
+            "tab.reopen" => {
+                self.reopen_tab();
+                true
+            }
+            "tab.duplicate" => {
+                self.duplicate_tab(&self.imp().shown_tab());
+                true
+            }
+            "tab.close-others" => {
+                self.close_other_tabs(&self.imp().shown_tab());
+                true
+            }
+            // binding: tab.next / tab.previous (window) — wrapping
+            "tab.next" => {
+                self.step_tab(true);
+                true
+            }
+            "tab.previous" => {
+                self.step_tab(false);
+                true
+            }
+            // binding: tab.go-1 / tab.go-2 / tab.go-3 / tab.go-4 / tab.go-5 / tab.go-6 / tab.go-7 / tab.go-8 (window)
+            // binding: tab.go-last (window)
+            "tab.go-last" => {
+                self.go_to_tab(None);
+                true
+            }
+            go if go.starts_with("tab.go-") => {
+                let n = go.trim_start_matches("tab.go-").parse::<usize>().ok();
+                if let Some(n) = n {
+                    self.go_to_tab(Some(n));
+                }
+                n.is_some()
+            }
+            // binding: focus.tabs (window) — into the focused pane's tab strip; nothing inside it
+            "focus.tabs" => self.focus_in_strip() || self.focus_tab_strip(),
             // binding: nav.back / nav.forward / nav.up (window)
             "nav.back" => {
                 self.go_back();

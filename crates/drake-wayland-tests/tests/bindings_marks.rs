@@ -2662,7 +2662,7 @@ fn joint_regions() {
                 visited.insert(region(b)?);
             }
             for _ in 0..4 {
-                chord(&["ctrl"], "Tab")?;
+                chord(&["shift"], "F6")?;
                 pause(0.1);
                 visited.insert(region(b)?);
             }

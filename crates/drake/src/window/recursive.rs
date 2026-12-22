@@ -383,7 +383,7 @@ impl DrakeWindow {
     }
 
     pub(super) fn recursive_changed(&self) {
-        if !self.in_recursive_mode() {
+        if !self.in_recursive_mode() || !self.imp().acting_is_shown() {
             return;
         }
         let Some(line) = self.imp().command_line.borrow().clone() else {
@@ -531,9 +531,13 @@ impl DrakeWindow {
 
         if let Some((handle, deadline)) = zoxide {
             let weak = self.downgrade();
+            let tab_ref = self.tab_ref();
             glib::spawn_future_local(async move {
                 let Ok(msg) = handle.end.await else { return };
                 let Some(win) = weak.upgrade() else { return };
+                let Some(_acting) = win.enter(&tab_ref) else {
+                    return;
+                };
                 let actions = {
                     let tab = win.imp().tab();
                     let mut st = tab.recursive.borrow_mut();
@@ -546,8 +550,12 @@ impl DrakeWindow {
                 win.recursive_progress();
             });
             let weak = self.downgrade();
+            let tab_ref = self.tab_ref();
             glib::timeout_add_local_once(deadline, move || {
                 let Some(win) = weak.upgrade() else { return };
+                let Some(_acting) = win.enter(&tab_ref) else {
+                    return;
+                };
                 let actions = {
                     let tab = win.imp().tab();
                     let mut st = tab.recursive.borrow_mut();
@@ -562,9 +570,14 @@ impl DrakeWindow {
         }
 
         let weak = self.downgrade();
+
+        let tab_ref = self.tab_ref();
         glib::spawn_future_local(async move {
             while let Ok(batch) = cand_rx.recv().await {
                 let Some(win) = weak.upgrade() else { return };
+                let Some(_acting) = win.enter(&tab_ref) else {
+                    return;
+                };
                 let actions = {
                     let tab = win.imp().tab();
                     let mut st = tab.recursive.borrow_mut();
@@ -579,9 +592,13 @@ impl DrakeWindow {
             }
         });
         let weak = self.downgrade();
+        let tab_ref = self.tab_ref();
         glib::spawn_future_local(async move {
             let Ok(end) = walk.end.await else { return };
             let Some(win) = weak.upgrade() else { return };
+            let Some(_acting) = win.enter(&tab_ref) else {
+                return;
+            };
             if let Some(run) = win
                 .imp()
                 .tab()
@@ -597,6 +614,7 @@ impl DrakeWindow {
             win.recursive_progress();
         });
         let weak = self.downgrade();
+        let tab_ref = self.tab_ref();
         glib::spawn_future_local(async move {
             let mut ui_batch = 64usize;
             while let Ok(batch) = hits_rx.recv().await {
@@ -607,6 +625,9 @@ impl DrakeWindow {
                     }
                 }
                 let Some(win) = weak.upgrade() else { return };
+                let Some(acting) = win.enter(&tab_ref) else {
+                    return;
+                };
                 let (hits, actions, view, root) = {
                     let tab = win.imp().tab();
                     let mut st = tab.recursive.borrow_mut();
@@ -623,6 +644,7 @@ impl DrakeWindow {
                 };
                 let records = hits.into_iter().map(|h| h.cand).collect();
                 let model = win.imp().tab().dir_model.clone();
+                drop(acting);
                 drop(win);
                 #[cfg(feature = "test-hooks")]
                 if let Err(e) = crate::ops::wayland_test::hits().await {
@@ -724,9 +746,13 @@ impl DrakeWindow {
                         run.session.bind_pass(handle.pass, handle.effect);
                     }
                     let weak = self.downgrade();
+                    let tab_ref = self.tab_ref();
                     glib::spawn_future_local(async move {
                         let Ok(end) = handle.end.await else { return };
                         let Some(win) = weak.upgrade() else { return };
+                        let Some(_acting) = win.enter(&tab_ref) else {
+                            return;
+                        };
                         let actions = {
                             let tab = win.imp().tab();
                             let mut st = tab.recursive.borrow_mut();
@@ -1084,7 +1110,7 @@ impl DrakeWindow {
         self.end_recursive_keeping_cursor(edge, "focus left the recursive line");
     }
 
-    fn end_recursive_keeping_cursor(&self, edge: &str, why: &str) {
+    pub(super) fn end_recursive_keeping_cursor(&self, edge: &str, why: &str) {
         tracing::debug!(target: "drake::recursive", why, edge, "recursive: end");
         self.imp().tab().recursive_keep_cursor.set(true);
         let result = self.dispatch(Command::ModeTransition {
@@ -1387,19 +1413,25 @@ impl DrakeWindow {
             return;
         };
         let weak = self.downgrade();
+        let tab_ref = self.tab_ref();
+        let bound = self.tab_weak();
         glib::spawn_future_local(async move {
             loop {
                 let Some(win) = weak.upgrade() else { return };
+                let Some(acting) = win.enter(&tab_ref) else {
+                    return;
+                };
                 let Some(group) = win.recursive_fold_next_group() else {
                     win.imp().tab().recursive.borrow_mut().folding = false;
                     return;
                 };
+                drop(acting);
                 drop(win);
                 #[cfg(feature = "test-hooks")]
                 if let Err(e) = crate::ops::wayland_test::fold().await {
                     tracing::warn!(target: "drake::recursive", error = %e, "recursive: fold gate");
                 }
-                if !Self::recursive_fold_group(&weak, view, group).await {
+                if !Self::recursive_fold_group(&bound, view, group).await {
                     if let Some(win) = weak.upgrade() {
                         let tab = win.imp().tab();
                         let mut st = tab.recursive.borrow_mut();
@@ -1470,14 +1502,14 @@ impl DrakeWindow {
             .is_some_and(|f| f.view_id == view)
     }
 
-    async fn recursive_fold_yield(weak: &glib::WeakRef<Self>, view: u64) -> bool {
+    async fn recursive_fold_yield(weak: &super::tabs::TabWeak, view: u64) -> bool {
         glib::timeout_future_with_priority(glib::Priority::DEFAULT_IDLE, std::time::Duration::ZERO)
             .await;
         weak.upgrade().is_some_and(|w| w.recursive_view_is(view))
     }
 
     async fn recursive_fold_scan(
-        weak: &glib::WeakRef<Self>,
+        weak: &super::tabs::TabWeak,
         view: u64,
         paths: &std::collections::HashSet<PathBuf>,
         cursor: Option<&std::path::Path>,
@@ -1515,7 +1547,11 @@ impl DrakeWindow {
         }
     }
 
-    async fn recursive_fold_group(weak: &glib::WeakRef<Self>, view: u64, group: FoldGroup) -> bool {
+    async fn recursive_fold_group(
+        weak: &super::tabs::TabWeak,
+        view: u64,
+        group: FoldGroup,
+    ) -> bool {
         let started = std::time::Instant::now();
         let Some(win) = weak.upgrade() else {
             return false;

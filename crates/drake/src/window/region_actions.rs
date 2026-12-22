@@ -45,6 +45,7 @@ impl DrakeWindow {
         match scope {
             "file-view" => self.run_file_view_action(action, native),
             "file-view.headers" => self.run_header_action(action),
+            "tab-strip" => self.run_strip_action(action),
             "preview" => self.run_preview_action(action, native),
             "sidebar" => self.run_sidebar_action(action, native),
             "header" => self.run_toolbar_action(action, native),

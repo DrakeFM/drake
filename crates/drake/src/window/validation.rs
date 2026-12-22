@@ -26,6 +26,7 @@ impl DrakeWindow {
         let mut events = self.core().borrow().subscribe();
         glib::spawn_future_local(async move {
             while let Ok(event) = events.recv().await {
+                let event = event.event;
                 if matches!(event, Event::JobFinished { .. }) {
                     if let Ok(value) = serde_json::to_value(event) {
                         let _ = event_tx.try_send(value);
@@ -255,6 +256,7 @@ impl DrakeWindow {
                     .and_then(|w| w.downcast::<gtk4::Editable>().ok())
                     .map(|e| e.text().to_string()));
                 state["model_loaded"] = json!(model.is_loaded());
+                state["tabs"] = self.validation_tabs();
                 state["listings_held"] = json!(crate::ops::wayland_test::held_listings());
                 state["marks_gen"] = json!(self.imp().tab().marks_gen.get());
                 state["keys"]["preview_handle"] = json!(preview_handle);

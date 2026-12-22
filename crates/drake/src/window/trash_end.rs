@@ -18,12 +18,14 @@ pub(crate) struct ListingSession {
 
 #[derive(Debug, Clone)]
 pub struct TrashStart {
+    tab: super::tabs::TabRef,
     session: ListingSession,
     marks_gen: u64,
 }
 
 #[derive(Debug, Clone)]
 pub struct Remark {
+    tab: super::tabs::TabRef,
     session: ListingSession,
     marks_gen: u64,
     after_generation: u64,
@@ -46,6 +48,7 @@ impl DrakeWindow {
             return false;
         }
         let start = TrashStart {
+            tab: self.tab_ref(),
             session: self.listing_session(),
             marks_gen: self.imp().tab().marks_gen.get(),
         };
@@ -70,15 +73,18 @@ impl DrakeWindow {
         if self.imp().closed.get() {
             return;
         }
-        if start.session == self.listing_session()
-            && start.marks_gen == self.imp().tab().marks_gen.get()
-        {
-            *self.imp().trash_remark.borrow_mut() = Some(Remark {
-                session: start.session,
-                marks_gen: start.marks_gen,
-                after_generation: self.imp().tab().dir_model.generation(),
-                paths: report.not_trashed(),
-            });
+        if let Some(_acting) = self.enter(&start.tab) {
+            if start.session == self.listing_session()
+                && start.marks_gen == self.imp().tab().marks_gen.get()
+            {
+                *self.imp().trash_remark.borrow_mut() = Some(Remark {
+                    tab: start.tab.clone(),
+                    session: start.session,
+                    marks_gen: start.marks_gen,
+                    after_generation: self.imp().tab().dir_model.generation(),
+                    paths: report.not_trashed(),
+                });
+            }
         }
         match &report.end {
             TrashEnd::Complete => {
@@ -101,6 +107,13 @@ impl DrakeWindow {
         let Some(remark) = self.imp().trash_remark.borrow().clone() else {
             return;
         };
+        if !remark
+            .tab
+            .open()
+            .is_some_and(|t| std::rc::Rc::ptr_eq(&t, &self.imp().tab()))
+        {
+            return;
+        }
         if remark.session != self.listing_session()
             || remark.marks_gen != self.imp().tab().marks_gen.get()
         {

@@ -118,6 +118,12 @@ mod marks_plan_tests {
 pub struct DrakeWindow {
     pub window_id: Cell<u32>,
     pub panes: RefCell<super::pane::Panes>,
+    /// The tabs code is running for, innermost last: a handler or a late
+    /// result bound to one tab acts on that tab even while another is shown.
+    pub acting: RefCell<Vec<Rc<super::pane::Tab>>>,
+    pub closed_tabs: RefCell<Vec<super::pane::ClosedTab>>,
+    /// Whether focus was in the file list when the strip began a switch.
+    pub switch_from_list: Cell<bool>,
 
     pub core: RefCell<Option<Rc<RefCell<WindowCore>>>>,
 
@@ -174,17 +180,20 @@ pub struct DrakeWindow {
     pub trash_jobs: RefCell<std::collections::HashMap<uuid::Uuid, super::trash_end::TrashStart>>,
     pub trash_remark: RefCell<Option<super::trash_end::Remark>>,
     pub new_item_jobs: RefCell<
-        std::collections::HashMap<uuid::Uuid, (std::path::PathBuf, super::NewItemFollowUp)>,
+        std::collections::HashMap<
+            uuid::Uuid,
+            (
+                std::path::PathBuf,
+                super::NewItemFollowUp,
+                super::tabs::TabRef,
+            ),
+        >,
     >,
     pub last_preview_path: RefCell<Option<PathBuf>>,
     pub preview_monitor: RefCell<Option<gtk4::gio::FileMonitor>>,
     pub preview_refresh_debounce: RefCell<Option<glib::SourceId>>,
     #[cfg(feature = "git")]
-    pub git_dir_effect: Cell<crate::core::effect::EffectId>,
-    #[cfg(feature = "git")]
     pub git_label_effect: Cell<crate::core::effect::EffectId>,
-    #[cfg(feature = "git")]
-    pub git_symbols_effect: Cell<crate::core::effect::EffectId>,
     pub key_state: RefCell<crate::core::binding::KeyState>,
     pub(super) named_action_reply: RefCell<Option<super::key_router::NamedActionReply>>,
     pub bubble_stash: Cell<Option<(u32, crate::core::binding::Hit)>>,
@@ -232,6 +241,9 @@ impl Default for DrakeWindow {
         Self {
             window_id: Cell::new(0),
             panes: RefCell::default(),
+            acting: RefCell::new(Vec::new()),
+            closed_tabs: RefCell::new(Vec::new()),
+            switch_from_list: Cell::new(false),
             core: RefCell::new(None),
 
             back_btn: RefCell::new(None),
@@ -283,11 +295,7 @@ impl Default for DrakeWindow {
             preview_monitor: RefCell::new(None),
             preview_refresh_debounce: RefCell::new(None),
             #[cfg(feature = "git")]
-            git_dir_effect: Cell::new(crate::core::effect::EffectId(0)),
-            #[cfg(feature = "git")]
             git_label_effect: Cell::new(crate::core::effect::EffectId(0)),
-            #[cfg(feature = "git")]
-            git_symbols_effect: Cell::new(crate::core::effect::EffectId(0)),
             key_state: RefCell::new(crate::core::binding::KeyState::default()),
             named_action_reply: RefCell::new(None),
             bubble_stash: Cell::new(None),
@@ -337,9 +345,24 @@ impl DrakeWindow {
         self.panes.borrow().focused()
     }
 
-    /// The focused pane's active tab.
+    /// The tab code acts on: the tab a bound handler or late result runs
+    /// for, else the focused pane's active tab.
     pub fn tab(&self) -> Rc<super::pane::Tab> {
+        if let Some(tab) = self.acting.borrow().last() {
+            return Rc::clone(tab);
+        }
         self.pane().active()
+    }
+
+    /// The focused pane's active tab, whatever tab code acts on.
+    pub fn shown_tab(&self) -> Rc<super::pane::Tab> {
+        self.pane().active()
+    }
+
+    /// Whether the tab code acts on is the one the window's shared parts
+    /// (header, preview, status, focus) work for.
+    pub fn acting_is_shown(&self) -> bool {
+        Rc::ptr_eq(&self.tab(), &self.shown_tab())
     }
 }
 

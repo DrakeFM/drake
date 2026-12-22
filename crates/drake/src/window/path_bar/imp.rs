@@ -15,6 +15,7 @@ pub struct PathBar {
     pub crumb_ghost: OnceCell<gtk4::Label>,
     pub current_path: RefCell<PathBuf>,
     pub navigate_cb: RefCell<Option<NavigateFn>>,
+    pub open_tab_cb: RefCell<Option<NavigateFn>>,
     pub edit_changed_cb: RefCell<Option<EditChangedFn>>,
 
     pub completion: OnceCell<super::super::path_complete::PathCompletion>,
@@ -39,6 +40,7 @@ impl Default for PathBar {
             crumb_ghost: OnceCell::new(),
             current_path: RefCell::new(PathBuf::new()),
             navigate_cb: RefCell::new(None),
+            open_tab_cb: RefCell::new(None),
             edit_changed_cb: RefCell::new(None),
             completion: OnceCell::new(),
             crumb_completions: RefCell::new(vec![]),

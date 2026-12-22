@@ -1152,7 +1152,31 @@ fn window_identity_components() {
         wait_until("back in A", SECONDS_10, || {
             Ok(fm.run.inspect()?["model_path"] == a_text.as_str())
         })?;
+        // Tabs: two opened, one closed onto the window's stack of closed
+        // tabs. The closed tab keeps its state there for a reopen; closing
+        // the window must free it with everything else.
+        for _ in 0..4 {
+            if fm.run.inspect()?["keys"]["scope"] == "file-view" {
+                break;
+            }
+            act(fm, "region.next")?;
+        }
+        act(fm, "tab.new")?;
+        act(fm, "tab.new")?;
+        wait_until("two more tabs", SECONDS_10, || {
+            Ok(fm.run.inspect()?["tabs"]["tabs"]
+                .as_array()
+                .is_some_and(|t| t.len() == 3))
+        })?;
+        act(fm, "tab.close")?;
+        wait_until("one tab closed", SECONDS_10, || {
+            Ok(fm.run.inspect()?["tabs"]["closed"] == 1)
+        })?;
         let exercised = fm.lifecycle()?["components"].clone();
+        require(
+            ever(&exercised, "tab")? >= ever(&only_a, "tab")? + 2,
+            format!("the scenario did not build two tabs: {exercised}"),
+        )?;
         fm.run.record(
             "components-exercised",
             json!({"components": exercised, "built_by_b": built_by_b}),

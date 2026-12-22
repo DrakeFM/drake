@@ -104,7 +104,7 @@ impl DrakeWindow {
     }
 
     pub(super) fn search_changed(&self) {
-        if !self.in_search_mode() {
+        if !self.in_search_mode() || !self.imp().acting_is_shown() {
             return;
         }
         let Some(line) = self.imp().command_line.borrow().clone() else {
@@ -388,7 +388,7 @@ impl DrakeWindow {
         }
     }
 
-    fn end_search_keeping_cursor(&self, why: &str) {
+    pub(super) fn end_search_keeping_cursor(&self, why: &str) {
         tracing::debug!(target: "drake::search", why, "search: end");
         self.imp().tab().search_keep_cursor.set(true);
         let result = self.dispatch(Command::ModeTransition {

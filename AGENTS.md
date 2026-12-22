@@ -134,7 +134,7 @@ freed.
 
 ### Keyboard, focus and bindings
 
-Focus has two levels: Ctrl+Tab/F6 cycles regions; Tab cycles and wraps within
+Focus has two levels: F6/Shift+F6 cycles regions (Ctrl+Tab switches tabs); Tab cycles and wraps within
 the current region through `focus::step_focus_within`, and
 `focus::contain_modal_focus` keeps Tab and the arrow keys inside a modal dialog.
 Read the focus protocol before changing input handling, including capture/bubble

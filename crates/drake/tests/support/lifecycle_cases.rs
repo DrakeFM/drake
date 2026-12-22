@@ -28,7 +28,7 @@ mod lifecycle {
         core: Rc<RefCell<WindowCore>>,
         finished: async_channel::Receiver<JobMsg>,
         lifecycle: tokio::sync::mpsc::UnboundedReceiver<Lifecycle>,
-        events: tokio::sync::broadcast::Receiver<CoreEvent>,
+        events: tokio::sync::broadcast::Receiver<window_core::CoreEvent>,
         reaped: Option<tokio::sync::oneshot::Receiver<ExitStatus>>,
         release_reap: Option<tokio::sync::oneshot::Sender<()>>,
         status: Option<ExitStatus>,
@@ -207,7 +207,7 @@ mod lifecycle {
             assert!(self.finished.is_empty());
             let mut terminals = 0;
             while let Ok(event) = self.events.try_recv() {
-                if matches!(event, CoreEvent::JobFinished { id: got, .. } if got == id) {
+                if matches!(event.event, CoreEvent::JobFinished { id: got, .. } if got == id) {
                     terminals += 1;
                 }
             }

@@ -586,7 +586,7 @@ fn xdg_entries_with(
 }
 
 /// The home trash's `files` folder, as the engine resolves it (`XDG_DATA_HOME` first).
-fn trash_files_dir() -> Option<PathBuf> {
+pub(super) fn trash_files_dir() -> Option<PathBuf> {
     crate::ops::edit::home_trash_dir()
         .ok()
         .map(|t| t.join("files"))

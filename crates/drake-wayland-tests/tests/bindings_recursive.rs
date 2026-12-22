@@ -1458,7 +1458,8 @@ fn check_recursive_zoxide(b: &mut Bindings) -> Result<()> {
     b.settle("path bar entry told", |_| {
         Ok(added()? == [path_text(&root.join("proj-top"))])
     })?;
-    chord(&["alt"], "Left")?;
+    b.focus_file_view()?;
+    tap("BackSpace")?;
     b.settle("back told", |b| {
         let told = added()?;
         Ok(model_is(b, &root)? && told.last() == Some(&path_text(&root)))
@@ -2326,7 +2327,7 @@ fn check_trash_watchdog(b: &mut Bindings) -> Result<()> {
         if b.key("scope")? == "file-view" {
             break;
         }
-        chord(&["ctrl"], "Tab")?;
+        tap("F6")?;
         pause(0.15);
     }
     b.focus_file_view()
@@ -3254,7 +3255,7 @@ fn check_nav_focus(b: &mut Bindings) -> Result<()> {
     // The regions the ring visits; a read without a region adds nothing.
     let mut seen = BTreeSet::new();
     for _ in 0..4 {
-        chord(&["ctrl"], "Tab")?;
+        tap("F6")?;
         pause(0.25);
         if let Some(region) = b.key("focus_region")?.as_str().filter(|r| !r.is_empty()) {
             seen.insert(region.to_owned());

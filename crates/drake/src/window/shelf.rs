@@ -14,6 +14,8 @@ pub struct ShelfActions {
     pub clear: Box<dyn Fn()>,
     pub remove: Box<dyn Fn(PathBuf)>,
     pub add: Box<dyn Fn(Vec<PathBuf>)>,
+    /// A middle click on an item: a folder opens in a new tab.
+    pub open_tab: Box<dyn Fn(PathBuf)>,
 }
 
 pub struct Shelf {
@@ -513,6 +515,17 @@ fn item_row(path: &std::path::Path, actions: &Rc<ShelfActions>) -> gtk4::ListBox
     let overlay = gtk4::Overlay::new();
     overlay.set_child(Some(&hbox));
     overlay.add_overlay(&overlay_bar);
+    {
+        let middle = gtk4::GestureClick::new();
+        middle.set_button(2);
+        let a = actions.clone();
+        let p = path.to_path_buf();
+        middle.connect_released(move |gesture, _, _, _| {
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
+            (a.open_tab)(p.clone());
+        });
+        overlay.add_controller(middle);
+    }
 
     let row = gtk4::ListBoxRow::new();
     row.add_css_class("shelf-row");

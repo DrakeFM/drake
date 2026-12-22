@@ -1,0 +1,232 @@
+//! Tabs in one pane with real keys and clicks: opening, switching, closing,
+//! reopening, the strip as a focus stop, both modes' default keys, and late
+//! results that belong to a tab other than the shown one. Run them with
+//! `cargo xtask test-wayland tabs`. Evidence is kept at the printed path.
+
+mod bindings_support;
+
+use bindings_support::{chord, pause, session, tap, Bindings};
+use harness::{json, require, truthy, Result};
+use serde_json::Value;
+
+fn tabs(b: &mut Bindings) -> Result<Value> {
+    Ok(b.run.inspect()?["tabs"].clone())
+}
+
+fn count(b: &mut Bindings) -> Result<usize> {
+    Ok(tabs(b)?["tabs"].as_array().map_or(0, Vec::len))
+}
+
+fn active(b: &mut Bindings) -> Result<i64> {
+    Ok(tabs(b)?["active"].as_i64().unwrap_or(-1))
+}
+
+fn tab_path(b: &mut Bindings, index: usize) -> Result<Value> {
+    Ok(tabs(b)?["tabs"][index]["path"].clone())
+}
+
+fn text(path: &std::path::Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// Opening, switching (wrapping), going to a tab by number, closing by the
+/// neighbour rule and reopening at the old position, with Shallow's keys.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn tabs_open_switch_close_reopen_shallow() {
+    session("tabs_shallow", "shallow", |b| {
+        let a = b.run.a.clone();
+        b.run.goto(&a)?;
+        require(count(b)? == 1, "one tab at start")?;
+        require(!truthy(&tabs(b)?["strip_shown"]), "no strip with one tab")?;
+
+        chord(&["ctrl"], "t")?;
+        b.settle("Ctrl+T opens a second tab", |b| Ok(count(b)? == 2))?;
+        b.settle("the new tab is active", |b| Ok(active(b)? == 1))?;
+        require(
+            truthy(&tabs(b)?["strip_shown"]),
+            "the strip shows from the second tab",
+        )?;
+        b.settle("the new tab lists the active tab's folder", |b| {
+            Ok(tab_path(b, 1)? == text(&a).as_str())
+        })?;
+        let other = b.run.b.clone();
+        b.run.goto(&other)?;
+        require(
+            tab_path(b, 0)? == text(&a).as_str(),
+            "navigating the second tab leaves the first",
+        )?;
+
+        chord(&["ctrl"], "Tab")?;
+        b.settle("Ctrl+Tab goes to the next tab, wrapping", |b| {
+            Ok(active(b)? == 0)
+        })?;
+        b.settle("the header shows the shown tab's folder", |b| {
+            Ok(b.run.inspect()?["snapshot"]["cwd"] == text(&a).as_str())
+        })?;
+        chord(&["ctrl", "shift"], "Tab")?;
+        b.settle(
+            "Ctrl+Shift+Tab goes back, wrapping",
+            |b| Ok(active(b)? == 1),
+        )?;
+        chord(&["alt"], "1")?;
+        b.settle("Alt+1 goes to the first tab", |b| Ok(active(b)? == 0))?;
+        chord(&["alt"], "9")?;
+        b.settle("Alt+9 goes to the last tab", |b| Ok(active(b)? == 1))?;
+        chord(&["alt"], "5")?;
+        pause(0.3);
+        require(active(b)? == 1, "Alt+5 with two tabs does nothing")?;
+        require(
+            b.acted("region.next")? == 0,
+            "Ctrl+Tab no longer cycles regions",
+        )?;
+
+        chord(&["ctrl"], "t")?;
+        b.settle("a third tab", |b| Ok(count(b)? == 3 && active(b)? == 2))?;
+        chord(&["alt"], "2")?;
+        b.settle("the middle tab", |b| Ok(active(b)? == 1))?;
+        let closed_id = tabs(b)?["tabs"][1]["id"].clone();
+        chord(&["ctrl"], "w")?;
+        b.settle("Ctrl+W closes the active tab", |b| Ok(count(b)? == 2))?;
+        require(
+            active(b)? == 1,
+            "the tab to the right of a closed active tab is shown",
+        )?;
+        require(tabs(b)?["closed"] == 1, "the closed tab is on the stack")?;
+
+        chord(&["ctrl", "shift"], "t")?;
+        b.settle("Ctrl+Shift+T reopens it", |b| Ok(count(b)? == 3))?;
+        let t = tabs(b)?;
+        require(
+            t["tabs"][1]["id"] == closed_id && t["active"] == 1,
+            format!("reopened at its old place, active: {t}"),
+        )?;
+        require(
+            t["tabs"][1]["path"] == text(&other).as_str(),
+            "the reopened tab kept its folder",
+        )?;
+
+        chord(&["ctrl"], "w")?;
+        chord(&["ctrl"], "w")?;
+        b.settle("back to one tab", |b| Ok(count(b)? == 1))?;
+        require(
+            !truthy(&tabs(b)?["strip_shown"]),
+            "the strip goes away with the second tab",
+        )?;
+        let t = tabs(b)?;
+        b.run.record("tabs-shallow", json!({"tabs": t}))
+    });
+}
+
+/// Deep Drake: the Alt arrows switch tabs and enter the strip, the strip's
+/// own keys move and leave, `BackSpace` and its Ctrl variants navigate.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn tabs_deep_drake_keys_and_strip() {
+    session("tabs_deep", "normal", |b| {
+        let a = b.run.a.clone();
+        b.run.goto(&a)?;
+        b.focus_file_view()?;
+        chord(&["ctrl"], "t")?;
+        b.settle("a second tab", |b| Ok(count(b)? == 2 && active(b)? == 1))?;
+        chord(&["alt"], "Left")?;
+        b.settle("Alt+Left: previous tab", |b| Ok(active(b)? == 0))?;
+        chord(&["alt"], "Right")?;
+        b.settle("Alt+Right: next tab", |b| Ok(active(b)? == 1))?;
+        require(
+            b.key("scope")? == "file-view",
+            "switching keeps focus in the file list",
+        )?;
+
+        chord(&["alt"], "Up")?;
+        b.settle("Alt+Up enters the strip", |b| {
+            Ok(truthy(&tabs(b)?["strip_focused"]))
+        })?;
+        require(b.key("scope")? == "tab-strip", "the strip has its scope")?;
+        tap("Left")?;
+        b.settle("Left in the strip moves to the previous tab", |b| {
+            Ok(active(b)? == 0)
+        })?;
+        require(
+            truthy(&tabs(b)?["strip_focused"]),
+            "focus stays on the strip while switching",
+        )?;
+        chord(&["ctrl"], "c")?;
+        pause(0.3);
+        require(b.acted("copy")? == 0, "Ctrl+C in the strip does nothing")?;
+        tap("Escape")?;
+        b.settle("Escape returns to the file list", |b| {
+            Ok(b.key("scope")? == "file-view")
+        })?;
+
+        let sub = a
+            .parent()
+            .map_or_else(std::path::PathBuf::new, std::path::Path::to_path_buf);
+        tap("BackSpace")?;
+        pause(0.5);
+        chord(&["ctrl", "shift"], "BackSpace")?;
+        b.settle("Ctrl+Shift+BackSpace goes to the parent folder", |b| {
+            Ok(b.run.inspect()?["model_path"] == text(&sub).as_str())
+        })?;
+        tap("BackSpace")?;
+        b.settle("BackSpace goes back", |b| {
+            Ok(b.run.inspect()?["model_path"] == text(&a).as_str())
+        })?;
+        chord(&["ctrl"], "BackSpace")?;
+        b.settle("Ctrl+BackSpace goes forward", |b| {
+            Ok(b.run.inspect()?["model_path"] == text(&sub).as_str())
+        })?;
+        let t = tabs(b)?;
+        b.run.record("tabs-deep", json!({"tabs": t}))
+    });
+}
+
+/// A navigation that completes after its tab was switched away lands in that
+/// tab: the shown tab, the header and the core's snapshot stay where they are.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn tabs_late_navigation_lands_in_its_own_tab() {
+    session("tabs_late_navigation", "normal", |b| {
+        let a = b.run.a.clone();
+        let other = b.run.b.clone();
+        b.run.goto(&a)?;
+        b.focus_file_view()?;
+        chord(&["ctrl"], "t")?;
+        b.settle("a second tab", |b| Ok(count(b)? == 2 && active(b)? == 1))?;
+        b.settle("the second tab listed", |b| {
+            Ok(tab_path(b, 1)? == text(&a).as_str())
+        })?;
+        b.run.arm("navigation")?;
+        b.run.control("path", json!({"text": text(&other)}))?;
+        b.run.reached()?;
+        b.focus_file_view()?;
+        chord(&["alt"], "1")?;
+        b.settle("the first tab shown while the navigation is held", |b| {
+            Ok(active(b)? == 0)
+        })?;
+        b.run.control("release", Value::Null)?;
+        b.settle("the held navigation lands in the second tab", |b| {
+            Ok(tab_path(b, 1)? == text(&other).as_str())
+        })?;
+        pause(0.5);
+        let state = b.run.inspect()?.clone();
+        b.run.record(
+            "late-navigation",
+            json!({"tabs": state["tabs"], "snapshot": state["snapshot"]}),
+        )?;
+        require(
+            state["tabs"]["active"] == 0 && state["tabs"]["tabs"][0]["path"] == text(&a).as_str(),
+            format!("the shown tab moved: {}", state["tabs"]),
+        )?;
+        require(
+            state["snapshot"]["cwd"] == text(&a).as_str()
+                && state["model_path"] == text(&a).as_str(),
+            format!("the window follows a background tab: {}", state["snapshot"]),
+        )?;
+        let title = state["title"].as_str().unwrap_or_default().to_owned();
+        require(
+            title.contains(&text(&a)) && !title.contains(&text(&other)),
+            format!("the title names a background tab's folder: {title}"),
+        )
+    });
+}
