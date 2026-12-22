@@ -58,13 +58,24 @@ fn reverse(
     direction: Direction,
     edit: FileEdit,
 ) -> Result<ReversalResult> {
+    reverse_retrying(binaries, data, direction, edit, None)
+}
+
+/// `reverse`, retrying the pending reversal journal `retry`.
+fn reverse_retrying(
+    binaries: &Binaries,
+    data: &Path,
+    direction: Direction,
+    edit: FileEdit,
+    retry: Option<uuid::Uuid>,
+) -> Result<ReversalResult> {
     let env: Vec<(OsString, OsString)> =
         vec![("XDG_DATA_HOME".into(), data.as_os_str().to_owned())];
     let request = ReversalRequest {
         id: uuid::Uuid::new_v4(),
         direction,
         edit,
-        retry: None,
+        retry,
         cohort: client::current_cohort(),
     };
     let (_cancel, cancel_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -293,6 +304,80 @@ fn forward_rename_killed_between_hops(binaries: &Binaries, data: &Path, dir: &Pa
     )
 }
 
+/// `drake --test-recovery <action> <dir> <id>`: Keep or Revert of the
+/// abandoned reversal journal `id` under `data`, which must retire it.
+fn recover(
+    binaries: &Binaries,
+    data: &Path,
+    dir: &Path,
+    id: uuid::Uuid,
+    action: &str,
+) -> Result<()> {
+    let output = harness::output_with_timeout(
+        Command::new(&binaries.drake)
+            .args(["--test-recovery", action])
+            .arg(dir)
+            .arg(id.to_string())
+            .env("XDG_DATA_HOME", data),
+        DEADLINE,
+    )?;
+    require(
+        output.status.success(),
+        format!(
+            "{action}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+    )?;
+    let journal = data.join(format!("drake/jobs/{id}.journal"));
+    require(!journal.exists(), format!("{action} retires the journal"))
+}
+
+/// The undo of `photo.jpg` → `Photo.JPG` killed between its hops (the entry
+/// under the hidden `.drake-<job>-0.case`, both hops' records durable) or
+/// after both (the entry `photo.jpg`, the reversal not yet committed), then
+/// settled the way the window offers. Keep keeps the undo: the entry ends as
+/// `photo.jpg`, Keep taking the second hop where the kill came first. Revert
+/// restores `Photo.JPG`. A retry after both hops finds the undo done.
+fn undo_killed(binaries: &Binaries, data: &Path, dir: &Path) -> Result<()> {
+    let mut failed = Vec::new();
+    for (index, (checkpoint, action, left)) in [
+        ("reversal-case-hidden", "keep", OLD),
+        ("reversal-case-hidden", "revert", NEW),
+        ("reversal-applied", "keep", OLD),
+        ("reversal-applied", "revert", NEW),
+        ("reversal-applied", "retry", OLD),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let case = dir.join(format!("case-{index}"));
+        let run = || -> Result<()> {
+            fs::create_dir(&case)?;
+            fs::write(case.join(NEW), CONTENT)?;
+            let id = uuid::Uuid::new_v4();
+            kill_at(binaries, data, &case, "case-rename-undo", id, checkpoint)?;
+            println!("undo killed at {checkpoint}: listing {:?}", listing(&case)?);
+            if action == "retry" {
+                let edit = FileEdit::Rename {
+                    dir: case.clone(),
+                    old: OLD.into(),
+                    new: NEW.into(),
+                };
+                let result = reverse_retrying(binaries, data, Direction::Undo, edit, Some(id))?;
+                succeeded("retry of the killed undo", &result)?;
+            } else {
+                recover(binaries, data, &case, id, action)?;
+            }
+            println!("then {action}: listing {:?}", listing(&case)?);
+            only(&case, left)
+        };
+        if let Err(e) = run() {
+            failed.push(format!("killed at {checkpoint}, {action}: {e}"));
+        }
+    }
+    require(failed.is_empty(), failed.join("; "))
+}
+
 /// Runs every scenario in its own folder under `parent`.
 fn scenarios(binaries: &Binaries, data: &Path, parent: &Path) -> Result<()> {
     let results = [
@@ -303,6 +388,10 @@ fn scenarios(binaries: &Binaries, data: &Path, parent: &Path) -> Result<()> {
         (
             "forward rename",
             in_folder(parent, |dir| forward_rename(binaries, dir)),
+        ),
+        (
+            "undo killed and recovered",
+            in_folder(parent, |dir| undo_killed(binaries, data, dir)),
         ),
         (
             "forward rename killed between the hops",

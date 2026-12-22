@@ -321,6 +321,17 @@ fn run_driver(argv: &[std::ffi::OsString]) -> io::Result<()> {
                 JobKind::Copy,
             )
         }
+        // The undo of a case-only rename in the fixture root: `Photo.JPG`
+        // becomes `photo.jpg` again.
+        "case-rename-undo" => (
+            FileEdit::Rename {
+                dir: root.to_path_buf(),
+                old: "photo.jpg".into(),
+                new: "Photo.JPG".into(),
+            },
+            Direction::Undo,
+            JobKind::Copy,
+        ),
         _ => return Err(io::Error::other("unknown reversal fixture")),
     };
     enable_job(id);

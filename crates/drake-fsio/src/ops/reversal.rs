@@ -197,6 +197,10 @@ enum Record {
         nodes: Option<Vec<(Vec<u8>, Identity)>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trash_record: Option<(Vec<u8>, Identity)>,
+        /// The first hop of a case-only rename: the name its second hop gives
+        /// the entry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        case_target: Option<Vec<u8>>,
     },
     AtomicDone {
         index: usize,
@@ -289,6 +293,7 @@ struct AtomicMove {
     before: Identity,
     nodes: Option<Vec<(Vec<u8>, Identity)>>,
     trash_record: Option<(Vec<u8>, Identity)>,
+    case_target: Option<Vec<u8>>,
     after: Option<Identity>,
     done: bool,
     restoring: bool,
@@ -414,6 +419,7 @@ impl Journal {
                 before,
                 nodes,
                 trash_record,
+                case_target,
             } => {
                 if self.direction.is_empty() || *index != self.moves.len() || *index >= MAX_ENTRIES
                 {
@@ -424,6 +430,9 @@ impl Journal {
                 if let Some((info, _)) = trash_record {
                     validate_path(info)?;
                 }
+                if let Some(target) = case_target {
+                    validate_path(target)?;
+                }
                 if nodes.as_ref().is_some_and(|n| n.len() > MAX_TREE_NODES) {
                     return Err(error("atomic move node list too large"));
                 }
@@ -433,6 +442,7 @@ impl Journal {
                     before: before.clone(),
                     nodes: nodes.clone(),
                     trash_record: trash_record.clone(),
+                    case_target: case_target.clone(),
                     after: None,
                     done: false,
                     restoring: false,
@@ -1117,13 +1127,17 @@ impl Log {
                 expected.insert(e.path.clone(), a.clone());
             }
         }
-        for (p, state) in expected {
-            if !matches(identity(&path(&p))?.as_ref(), state.as_ref()) {
-                return Err(error(format!(
-                    "reversal path changed: {}; backups retained",
-                    path(&p).display()
-                )));
+        for (p, state) in &expected {
+            let now = identity(&path(p))?;
+            if matches(now.as_ref(), state.as_ref())
+                || (state.is_none() && now.is_some() && folded_onto_expected(p, &expected)?)
+            {
+                continue;
             }
+            return Err(error(format!(
+                "reversal path changed: {}; backups retained",
+                path(p).display()
+            )));
         }
         Ok(())
     }
@@ -1514,7 +1528,8 @@ pub(crate) fn alias(from: &Path, to: &Path) -> io::Result<Alias> {
 /// entry moves through `.drake-<journal id>-<move index>.case` in the same
 /// directory: two journaled atomic moves, each undone by `restore_atomic`.
 /// Neither name of a hop is an alias of the other, so a crash between or
-/// within the hops recovers like any atomic move.
+/// within the hops reverts like any atomic move. The first hop records `to`,
+/// so that Keep after a crash between the hops takes the second.
 fn rename_alias(from: &Path, to: &Path) -> io::Result<()> {
     let Some(log) = ACTIVE.with(|a| a.borrow().clone()) else {
         return Err(error("case-only rename outside a reversal"));
@@ -1533,7 +1548,7 @@ fn rename_alias(from: &Path, to: &Path) -> io::Result<()> {
         .parent()
         .ok_or_else(|| error("move source has no parent"))?;
     let via = dir.join(format!(".drake-{id}-{index}.case"));
-    if !try_atomic_move(from, &via)? {
+    if !try_atomic_move_as(from, &via, Some(to))? {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!(
@@ -1542,6 +1557,8 @@ fn rename_alias(from: &Path, to: &Path) -> io::Result<()> {
             ),
         ));
     }
+    #[cfg(feature = "test-hooks")]
+    super::crash_test::hit("reversal-case-hidden", &via);
     if !try_atomic_move(&via, to)? {
         return Err(error(format!(
             "{} appeared during a case-only rename; the entry waits at {}",
@@ -1577,6 +1594,12 @@ pub(crate) fn move_step(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn try_atomic_move(from: &Path, to: &Path) -> io::Result<bool> {
+    try_atomic_move_as(from, to, None)
+}
+
+/// `try_atomic_move`; `case_target` marks the move as the first hop of a
+/// case-only rename to that name.
+fn try_atomic_move_as(from: &Path, to: &Path, case_target: Option<&Path>) -> io::Result<bool> {
     let Some(log) = ACTIVE.with(|a| a.borrow().clone()) else {
         return Ok(false);
     };
@@ -1588,6 +1611,19 @@ pub(crate) fn try_atomic_move(from: &Path, to: &Path) -> io::Result<bool> {
         return Ok(false);
     }
     checkpoint()?;
+    let mut log = log.borrow_mut();
+    atomic_move_in(&mut log, from, to, case_target)
+}
+
+/// One journaled `RENAME_NOREPLACE` of `from` to `to` in `log`: its intent,
+/// the rename, and its completion, each durable before the next. False, with
+/// nothing recorded, when `to` is on another filesystem.
+fn atomic_move_in(
+    log: &mut Log,
+    from: &Path,
+    to: &Path,
+    case_target: Option<&Path>,
+) -> io::Result<bool> {
     let before = identity(from)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "move source missing"))?;
     let parent = to
@@ -1598,14 +1634,15 @@ pub(crate) fn try_atomic_move(from: &Path, to: &Path) -> io::Result<bool> {
     }
     durability::sync_node(from)?;
     durability::sync_rename(from, to)?;
-    let index = log.borrow().journal.moves.len();
-    log.borrow_mut().append(Record::AtomicIntent {
+    let index = log.journal.moves.len();
+    log.append(Record::AtomicIntent {
         index,
         from: raw(from),
         to: raw(to),
         before,
         nodes: None,
         trash_record: None,
+        case_target: case_target.map(raw),
     })?;
     match rustix::fs::renameat_with(
         rustix::fs::CWD,
@@ -1619,15 +1656,14 @@ pub(crate) fn try_atomic_move(from: &Path, to: &Path) -> io::Result<bool> {
             super::crash_test::hit("reversal-atomic-renamed", to);
             durability::sync_rename(from, to)?;
             let after = identity(to)?.ok_or_else(|| error("moved entry disappeared"))?;
-            log.borrow_mut().append(Record::AtomicDone {
+            log.append(Record::AtomicDone {
                 index,
                 after: Some(after),
             })?;
             Ok(true)
         }
         Err(e) => {
-            log.borrow_mut()
-                .append(Record::AtomicDone { index, after: None })?;
+            log.append(Record::AtomicDone { index, after: None })?;
             Err(e.into())
         }
     }
@@ -1805,6 +1841,7 @@ pub(crate) fn restore_trash_group(items: &[TrashUndo]) -> io::Result<Vec<TrashUn
             before: p.before.clone(),
             nodes: p.nodes.clone(),
             trash_record: Some((raw(&p.item.info), p.record.clone())),
+            case_target: None,
         })
         .collect();
     let estimate: u64 = intents
@@ -2605,6 +2642,52 @@ fn redo_simple(edit: &mut FileEdit, log: &Rc<RefCell<Log>>) -> io::Result<()> {
     edit.edit(&mut ())
 }
 
+/// Whether the name `p`, expected absent, only finds an entry expected under
+/// another exact name of its directory: a case-insensitive directory resolves
+/// the old name of a case-only rename to the renamed entry. The listing must
+/// hold the other name and not `p` (`Alias::Named`), and that entry's own
+/// expected state is checked under its name.
+fn folded_onto_expected(
+    p: &[u8],
+    expected: &BTreeMap<Vec<u8>, Option<Identity>>,
+) -> io::Result<bool> {
+    for (q, state) in expected {
+        if q.as_slice() != p && state.is_some() && alias(&path(p), &path(q))? == Alias::Named {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Keep keeps the result: a case-only rename whose entry waits under its
+/// hidden name after the first hop takes its second hop now. A second hop that
+/// ran and failed is taken again.
+fn finish_case_hops(log: &mut Log) -> io::Result<()> {
+    let moves = &log.journal.moves;
+    let pending: Vec<(PathBuf, PathBuf)> = moves
+        .iter()
+        .enumerate()
+        .filter_map(|(index, m)| {
+            let target = m.case_target.as_ref()?;
+            let taken_on = moves
+                .iter()
+                .skip(index + 1)
+                .any(|n| n.from == m.to && n.after.is_some());
+            (m.after.is_some() && !taken_on).then(|| (path(&m.to), path(target)))
+        })
+        .collect();
+    for (via, target) in pending {
+        if identity(&target)?.is_some() || !atomic_move_in(log, &via, &target, None)? {
+            return Err(error(format!(
+                "{} is taken; the entry waits at {} and Revert restores it",
+                target.display(),
+                via.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn recover(claim: &JournalClaim, keep: bool) -> io::Result<()> {
     let journal = claim.path();
     let j = match claim.current()? {
@@ -2642,6 +2725,7 @@ pub(crate) fn recover(claim: &JournalClaim, keep: bool) -> io::Result<()> {
             return Err(error("compensation already started; finish Revert first"));
         }
         log.verify_current()?;
+        finish_case_hops(&mut log)?;
         for m in &log.journal.moves {
             if m.after.is_some() {
                 // A later move may have taken this move's entry on, as the
@@ -4155,7 +4239,12 @@ mod tests {
         let result = if hops == 2 {
             rename_alias(&f.p("a"), &f.p("b"))
         } else {
-            try_atomic_move(&f.p("a"), &f.p(&format!(".drake-{id}-0.case"))).map(|moved| {
+            try_atomic_move_as(
+                &f.p("a"),
+                &f.p(&format!(".drake-{id}-0.case")),
+                Some(&f.p("b")),
+            )
+            .map(|moved| {
                 assert!(moved);
             })
         };
@@ -4167,12 +4256,18 @@ mod tests {
 
     /// The two hops of a case-only rename are two journaled atomic moves:
     /// a reversal that dies after either hop rolls back to the original name
-    /// alone, and after both can be kept under the new name alone. The hops'
-    /// names are distinct on any filesystem, so a case-sensitive one
-    /// exercises the same records and recovery.
+    /// alone, and is kept under the new name alone, Keep taking the second hop
+    /// the reversal did not. The hops' names are distinct on any filesystem,
+    /// so a case-sensitive one exercises the same records and recovery; the
+    /// `case_fold` Wayland suite repeats them on a case-insensitive mount.
     #[test]
     fn case_only_rename_hops_recover_after_either_hop() {
-        for (hops, keep, left) in [(1, false, "a"), (2, false, "a"), (2, true, "b")] {
+        for (hops, keep, left) in [
+            (1, false, "a"),
+            (1, true, "b"),
+            (2, false, "a"),
+            (2, true, "b"),
+        ] {
             let f = Fixture::new();
             fs::write(f.p("a"), b"entry").unwrap();
             let j = abandoned_alias_hops(&f, hops);
@@ -5274,6 +5369,7 @@ mod tests {
             before: identity(&from).unwrap().unwrap(),
             nodes: None,
             trash_record: None,
+            case_target: None,
         })
         .unwrap();
         fs::rename(&from, &to).unwrap();
@@ -5411,6 +5507,7 @@ mod tests {
                 before: identity(&e.payload).unwrap().unwrap(),
                 nodes: None,
                 trash_record: Some((raw(&e.info), identity(&e.info).unwrap().unwrap())),
+                case_target: None,
             })
             .collect();
         log.borrow_mut().append_batch(intents).unwrap();
@@ -5458,6 +5555,7 @@ mod tests {
             before: before.clone(),
             nodes: None,
             trash_record: Some((raw(&e.info), identity(&e.info).unwrap().unwrap())),
+            case_target: None,
         }])
         .unwrap();
         fs::rename(&e.payload, &e.src).unwrap();
@@ -5606,6 +5704,7 @@ mod tests {
             before: identity(&from).unwrap().unwrap(),
             nodes: None,
             trash_record: None,
+            case_target: None,
         })
         .unwrap();
         fs::rename(&from, &to).unwrap();
