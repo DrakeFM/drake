@@ -441,3 +441,45 @@ fn tabs_duplicate_copies_the_whole_tab() {
         )
     });
 }
+
+/// The file column keeps its layout with and without a strip: the bottom bar
+/// sits at the window's bottom edge and overlaps neither the column header
+/// nor the list, the header has its height, and rows are mapped.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn tabs_file_column_layout() {
+    fn check(b: &mut Bindings, when: &str) -> Result<()> {
+        let rect = |v: &Value| -> [f64; 4] {
+            let n = |i: usize| v[i].as_f64().unwrap_or(f64::NAN);
+            [n(0), n(1), n(2), n(3)]
+        };
+        b.settle(&format!("{when}: the file column laid out"), |b| {
+            let l = tabs(b)?["layout"].clone();
+            let (content, header, list, bar) = (
+                rect(&l["content"]),
+                rect(&l["header"]),
+                rect(&l["list"]),
+                rect(&l["bottom_bar"]),
+            );
+            let bottom = |r: [f64; 4]| r[1] + r[3];
+            Ok((bottom(bar) - bottom(content)).abs() <= 1.0
+                && header[3] >= 20.0
+                && list[3] > 200.0
+                && bar[1] >= bottom(list) - 1.0
+                && bar[1] >= bottom(header) - 1.0
+                && l["rows_mapped"].as_u64().unwrap_or(0) > 0)
+        })?;
+        let l = tabs(b)?["layout"].clone();
+        b.run
+            .record("file-column-layout", json!({"when": when, "layout": l}))
+    }
+    session("tabs_layout", "normal", |b| {
+        let a = b.run.a.clone();
+        b.run.goto(&a)?;
+        b.focus_file_view()?;
+        check(b, "one tab")?;
+        chord(&["ctrl"], "t")?;
+        b.settle("a second tab", |b| Ok(count(b)? == 2))?;
+        check(b, "two tabs")
+    });
+}

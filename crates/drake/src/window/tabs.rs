@@ -352,10 +352,6 @@ impl DrakeWindow {
         }
         pane.notebook.replace(Some(notebook.clone()));
         let probe = super::width_probe::WidthProbe::new(&notebook);
-        // The probe passes no expand flags up from its child: it fills the
-        // file area as the notebook would.
-        probe.set_hexpand(true);
-        probe.set_vexpand(true);
         {
             let weak_pane = Rc::downgrade(pane);
             probe.connect_width_changed(move |_| {
@@ -1071,7 +1067,51 @@ impl DrakeWindow {
             "strip_focused": self.focus_in_strip(),
             "page_height": pane.active().page.borrow().as_ref().map(gtk4::prelude::WidgetExt::height),
             "window_height": self.height(),
+            "layout": self.validation_layout(),
             "closed": self.imp().closed_tabs.borrow().len(),
+        })
+    }
+
+    /// Where the file column's parts sit, in window coordinates: the
+    /// window's content, the column header, the list's viewport, the bottom
+    /// bar, and how many rows are mapped.
+    #[cfg(feature = "test-hooks")]
+    fn validation_layout(&self) -> serde_json::Value {
+        let rect = |w: Option<gtk4::Widget>| {
+            w.and_then(|w| w.compute_bounds(self))
+                .map(|b| serde_json::json!([b.x(), b.y(), b.width(), b.height()]))
+        };
+        let tab = self.imp().shown_tab();
+        let header = tab
+            .detail_view
+            .borrow()
+            .as_ref()
+            .and_then(|dv| dv.widget().first_child());
+        let scroll = tab.file_scroll.borrow().clone().map(gtk4::Widget::from);
+        let mut rows = 0_u32;
+        let mut stack: Vec<gtk4::Widget> = scroll.iter().cloned().collect();
+        let mut seen = 0_u32;
+        while let Some(w) = stack.pop() {
+            seen += 1;
+            if seen > 20_000 {
+                break;
+            }
+            let name = w.type_().name();
+            if (name == "GtkColumnViewRowWidget" || name == "GtkListItemWidget") && w.is_mapped() {
+                rows += 1;
+                continue;
+            }
+            stack.extend(std::iter::successors(
+                w.first_child(),
+                gtk4::Widget::next_sibling,
+            ));
+        }
+        serde_json::json!({
+            "content": rect(self.child()),
+            "header": rect(header),
+            "list": rect(scroll),
+            "bottom_bar": rect(self.imp().bottom_bar.borrow().clone().map(gtk4::Widget::from)),
+            "rows_mapped": rows,
         })
     }
 

@@ -42,6 +42,15 @@ mod imp {
             }
         }
 
+        // A probe is transparent to layout: its child's expand flags are
+        // its own, so wrapping a widget never changes how it is packed.
+        fn compute_expand(&self, hexpand: &mut bool, vexpand: &mut bool) {
+            if let Some(child) = self.obj().first_child() {
+                *hexpand = child.compute_expand(gtk4::Orientation::Horizontal);
+                *vexpand = child.compute_expand(gtk4::Orientation::Vertical);
+            }
+        }
+
         fn request_mode(&self) -> gtk4::SizeRequestMode {
             self.obj()
                 .first_child()
