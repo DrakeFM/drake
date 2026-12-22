@@ -230,3 +230,36 @@ fn tabs_late_navigation_lands_in_its_own_tab() {
         )
     });
 }
+
+/// Ctrl+T acts on the focused pane from every region but a popup or a text
+/// field: from the header it opens the pane's folder, from a sidebar folder
+/// place that folder.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn tabs_new_from_other_regions() {
+    session("tabs_new_regions", "normal", |b| {
+        let a = b.run.a.clone();
+        let other = b.run.b.clone();
+        b.run.goto(&other)?;
+        b.focus_file_view()?;
+        chord(&["ctrl"], "Up")?;
+        b.settle("focus in the header", |b| {
+            Ok(b.key("focus_region")? == "header" && b.key("scope")? == "header")
+        })?;
+        chord(&["ctrl"], "t")?;
+        b.settle("Ctrl+T on a header button opens the pane's folder", |b| {
+            Ok(count(b)? == 2 && tab_path(b, 1)? == text(&other).as_str())
+        })?;
+        b.focus_file_view()?;
+        chord(&["ctrl"], "Left")?;
+        b.settle("focus on a sidebar place", |b| {
+            Ok(b.key("focus_region")? == "sidebar" && !b.key("sidebar_row")?.is_null())
+        })?;
+        chord(&["ctrl"], "t")?;
+        b.settle("Ctrl+T on the first place opens that folder", |b| {
+            Ok(count(b)? == 3 && tab_path(b, 2)? == text(&a).as_str())
+        })?;
+        let t = tabs(b)?;
+        b.run.record("tabs-new-regions", json!({"tabs": t}))
+    });
+}

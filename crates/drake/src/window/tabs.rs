@@ -81,6 +81,13 @@ impl DrakeWindow {
     }
 }
 
+/// A sidebar place row: a folder, or another place (the trash) that keys
+/// treat as no folder.
+pub(crate) enum SidebarPlace {
+    Folder(PathBuf),
+    Other,
+}
+
 /// A window and the tab a long-running task works for: upgrading it acts
 /// on that tab until the returned window drops.
 #[derive(Clone)]
@@ -790,25 +797,38 @@ impl DrakeWindow {
         }
     }
 
-    /// What `tab.new` opens from where focus is: the focused pane's folder
-    /// from its list, strip or column header; a folder place from the
-    /// sidebar. `None` (nothing opens) from the trash place, the preview, the
-    /// header, the shelf and the search line.
-    pub(crate) fn new_tab_folder(&self) -> Option<PathBuf> {
+    /// The sidebar place row keyboard focus is on, `None` when focus is on
+    /// no place row.
+    pub(crate) fn focused_sidebar_place(&self) -> Option<SidebarPlace> {
         let focus = gtk4::prelude::GtkWindowExt::focus(self)?;
-        let region = super::focus::owning_region(self)?;
-        match region.widget_name().as_str() {
-            "file-view" => Some(self.imp().shown_tab().dir_model.current_path()),
-            "sidebar" => {
-                let row = focus.downcast_ref::<gtk4::ListBoxRow>()?;
-                let list = self.imp().sidebar.borrow().as_ref()?.widget().clone();
-                if row.parent().as_ref() != Some(list.upcast_ref::<gtk4::Widget>()) {
-                    return None;
-                }
-                let path = super::views::row_path(row.upcast_ref())?;
-                (Some(&path) != super::sidebar::trash_files_dir().as_ref()).then_some(path)
-            }
-            _ => None,
+        let row = focus.downcast_ref::<gtk4::ListBoxRow>()?;
+        let list = self.imp().sidebar.borrow().as_ref()?.widget().clone();
+        if row.parent().as_ref() != Some(list.upcast_ref::<gtk4::Widget>()) {
+            return None;
+        }
+        let path = super::views::row_path(row.upcast_ref())?;
+        Some(
+            if Some(&path) == super::sidebar::trash_files_dir().as_ref() {
+                SidebarPlace::Other
+            } else {
+                SidebarPlace::Folder(path)
+            },
+        )
+    }
+
+    /// What `tab.new` opens from where focus is: a folder place from the
+    /// sidebar, nothing from another place or the preview, and the focused
+    /// pane's folder from everywhere else.
+    pub(crate) fn new_tab_folder(&self) -> Option<PathBuf> {
+        let pane_folder = || Some(self.imp().shown_tab().dir_model.current_path());
+        match self.focused_sidebar_place() {
+            Some(SidebarPlace::Folder(path)) => return Some(path),
+            Some(SidebarPlace::Other) => return None,
+            None => {}
+        }
+        match super::focus::owning_region(self).map(|r| r.widget_name().to_string()) {
+            Some(region) if region == "preview" => None,
+            _ => pane_folder(),
         }
     }
 
