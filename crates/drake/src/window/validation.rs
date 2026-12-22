@@ -273,6 +273,15 @@ impl DrakeWindow {
                     .map(|b| b.text().to_string()));
                 state["keys"]["preview_path"] =
                     json!(self.imp().last_preview_path.borrow().clone());
+                #[cfg(feature = "preview-rich")]
+                {
+                    state["keys"]["preview_web"] = json!(self
+                        .imp()
+                        .preview_panel
+                        .borrow()
+                        .as_ref()
+                        .and_then(super::preview::PreviewPanel::validation_web_bounds));
+                }
                 state["keys"]["sidebar_hidden"] = json!(self.imp().sidebar_hidden.get());
                 state["config"]["min_file_view_px"] =
                     json!(crate::config::get().sidebar.min_file_view_px);

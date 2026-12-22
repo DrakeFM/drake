@@ -4462,6 +4462,18 @@ impl DrakeWindow {
         });
     }
 
+    /// A local link clicked in the preview. A file the shown listing holds gets
+    /// the cursor without a reload; anything else goes through navigation, which
+    /// enters a folder and reveals a file in its folder.
+    #[cfg(feature = "preview-rich")]
+    pub(crate) fn open_preview_link(&self, path: PathBuf) {
+        if self.entry_of(&path).is_some_and(|e| !e.is_dir()) {
+            self.reveal_in_folder(path);
+        } else {
+            self.navigate(path);
+        }
+    }
+
     fn reveal_in_folder(&self, path: PathBuf) {
         let Some(dir) = path.parent().map(std::path::Path::to_path_buf) else {
             return;

@@ -344,28 +344,49 @@ pub(crate) fn new_web_view(related: Option<&webkit6::WebView>) -> webkit6::WebVi
     }
     // Belt and braces for the markup setting, whose documented guarantee covers
     // elements and attributes stripped while parsing: a navigation to a
-    // `javascript:` URL is refused outright.
-    view.connect_decide_policy(|_, decision, kind| {
-        use webkit6::prelude::PolicyDecisionExt;
+    // `javascript:` URL is refused outright. A clicked link to a local file is
+    // refused too and goes through the window's navigation, which reveals the
+    // target in the file view, so the preview then shows it the normal way.
+    view.connect_decide_policy(|view, decision, kind| {
+        use webkit6::prelude::{PolicyDecisionExt, WebViewExt};
         if kind != webkit6::PolicyDecisionType::NavigationAction
             && kind != webkit6::PolicyDecisionType::NewWindowAction
         {
             return false;
         }
-        let uri = decision
+        let action = decision
             .downcast_ref::<webkit6::NavigationPolicyDecision>()
-            .and_then(webkit6::NavigationPolicyDecision::navigation_action)
-            .and_then(|a| a.request())
-            .and_then(|r| r.uri());
-        if uri.is_some_and(|u| {
-            u.get(..11)
-                .is_some_and(|s| s.eq_ignore_ascii_case("javascript:"))
-        }) {
+            .and_then(webkit6::NavigationPolicyDecision::navigation_action);
+        let clicked = action
+            .as_ref()
+            .is_some_and(|a| a.navigation_type() == webkit6::NavigationType::LinkClicked);
+        let uri = action.and_then(|a| a.request()).and_then(|r| r.uri());
+        let Some(uri) = uri else {
+            return false;
+        };
+        if uri
+            .get(..11)
+            .is_some_and(|s| s.eq_ignore_ascii_case("javascript:"))
+        {
             tracing::debug!("preview: refused a javascript: navigation");
             decision.ignore();
             return true;
         }
-        false
+        if !clicked {
+            return false;
+        }
+        let Some(target) = local_link_target(view.uri().as_deref(), &uri) else {
+            return false;
+        };
+        decision.ignore();
+        let window = view
+            .root()
+            .and_then(|r| r.downcast::<crate::window::DrakeWindow>().ok());
+        tracing::debug!(target = %target.display(), routed = window.is_some(), "preview: local link");
+        if let Some(window) = window {
+            window.open_preview_link(target);
+        }
+        true
     });
     // WebKit's own menu copies through GTK's clipboard, which clipboard managers
     // don't see. Keep only Copy (Drake's clipboard path) and Select All.
@@ -391,6 +412,35 @@ pub(crate) fn new_web_view(related: Option<&webkit6::WebView>) -> webkit6::WebVi
         false
     });
     view
+}
+
+/// The local path a clicked link to `uri` names, when the window's navigation
+/// takes it: a `file:` URI on this host, other than a fragment of the document
+/// `current` shows (that one scrolls in place). Query and fragment are dropped.
+#[cfg(feature = "preview-rich")]
+fn local_link_target(current: Option<&str>, uri: &str) -> Option<std::path::PathBuf> {
+    if !uri
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file:"))
+    {
+        return None;
+    }
+    let (document, fragment) = match uri.split_once('#') {
+        Some((document, _)) => (document, true),
+        None => (uri, false),
+    };
+    let same_document = current
+        .map(|c| c.split_once('#').map_or(c, |(d, _)| d))
+        .is_some_and(|c| c == document);
+    if fragment && same_document {
+        return None;
+    }
+    let document = document.split_once('?').map_or(document, |(d, _)| d);
+    let (path, host) = gtk4::glib::filename_from_uri(document).ok()?;
+    match host.as_deref() {
+        None | Some("" | "localhost") => Some(path),
+        Some(_) => None,
+    }
 }
 
 #[cfg(feature = "preview-rich")]
@@ -1746,6 +1796,21 @@ impl PreviewPanel {
         self.ctx.find.validation_state()
     }
 
+    /// The mapped web view's bounds in its window, for a real click into it.
+    #[cfg(all(feature = "preview-rich", feature = "test-hooks"))]
+    pub fn validation_web_bounds(&self) -> Option<serde_json::Value> {
+        use gtk4::prelude::*;
+        let view = self.ctx.web_view.borrow().clone()?;
+        if !view.is_mapped() {
+            return None;
+        }
+        let native = view.native()?;
+        let b = view.compute_bounds(&native)?;
+        Some(serde_json::json!({
+            "x": b.x(), "y": b.y(), "width": b.width(), "height": b.height(),
+        }))
+    }
+
     pub fn show_note(&self, msg: &str) {
         let note = error_widget(msg);
         note.set_can_focus(false);
@@ -1967,6 +2032,34 @@ mod tests {
             Route::Found(_) => "found",
             Route::NeedsSniff => "sniff",
             Route::None => "none",
+        }
+    }
+
+    #[test]
+    fn a_clicked_local_link_names_its_path_and_nothing_else_does() {
+        use std::path::PathBuf;
+        let page = Some("file:///docs/");
+        let cases: [(Option<&str>, &str, Option<&str>); 9] = [
+            (page, "file:///docs/other.md", Some("/docs/other.md")),
+            (page, "file:///docs/sub/", Some("/docs/sub/")),
+            (page, "file:///docs/a%20b.md#part", Some("/docs/a b.md")),
+            (page, "file:///docs/other.md?x=1", Some("/docs/other.md")),
+            (
+                page,
+                "file://localhost/docs/other.md",
+                Some("/docs/other.md"),
+            ),
+            (page, "file:///docs/#below", None),
+            (page, "file://elsewhere/docs/other.md", None),
+            (page, "https://example.org/", None),
+            (None, "mailto:user@example.org", None),
+        ];
+        for (current, uri, want) in cases {
+            assert_eq!(
+                local_link_target(current, uri),
+                want.map(PathBuf::from),
+                "{uri}"
+            );
         }
     }
 

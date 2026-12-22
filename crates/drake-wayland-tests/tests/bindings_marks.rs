@@ -3624,3 +3624,87 @@ fn case_only_rename_in_a_case_insensitive_folder() {
         outcome.and(stopped)
     });
 }
+
+/// A block link that fills the rendered page, so a click into the preview's
+/// upper middle lands on it whatever the theme's margins.
+fn block_link(href: &str) -> String {
+    format!("<a href=\"{href}\" style=\"display:block;min-height:3000px\">{href}</a>\n")
+}
+
+/// The rendered preview of `name` (cursor on it, preview shown): a real
+/// click into the upper middle of the web view.
+fn click_rendered_link(b: &mut Bindings, name: &str) -> Result<()> {
+    search_jump(b, name)?;
+    b.settle(&format!("cursor on {name}"), |b| b.cursor_on(name))?;
+    if !truthy(&b.key("preview_visible")?) {
+        tap("F3")?;
+        b.settle("preview shown", |b| Ok(truthy(&b.key("preview_visible")?)))?;
+    }
+    let web = b.settle_value(&format!("{name} rendered"), |b| {
+        let keys = b.state()?;
+        Ok(
+            (name_of(&keys["preview_path"]) == name && !keys["preview_web"].is_null())
+                .then(|| keys["preview_web"].clone()),
+        )
+    })?;
+    pause(1.0); // WebKit lays the page out after the load starts
+    let coordinate = |v: &Value| v.as_f64().unwrap_or(0.0);
+    let x = coordinate(&web["x"]) + coordinate(&web["width"]) / 2.0;
+    let y = coordinate(&web["y"]) + 60.0_f64.min(coordinate(&web["height"]) / 2.0);
+    let _pointer = bindings_support::HeldPointer::hold()?;
+    bindings_support::click_window(&mut b.run, x, y)
+}
+
+/// A click on a link to a local file in the rendered Markdown preview goes
+/// through Drake's navigation: a file is revealed in its folder (cursor on
+/// it, the preview showing it), a folder is entered. A link to an anchor of
+/// the same document stays in the preview and moves nothing.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn preview_links_route_through_navigation() {
+    session("preview_links", NORMAL, |b| {
+        if !preview_rich(b, "preview_links")? {
+            return Ok(());
+        }
+        let folder = b.run.root.join("preview-links");
+        let sub = folder.join("sub");
+        fs::create_dir_all(&sub)?;
+        fs::write(sub.join("inner.txt"), "inner")?;
+        fs::write(folder.join("other.md"), "# Other\n")?;
+        fs::write(folder.join("to-file.md"), block_link("other.md"))?;
+        fs::write(folder.join("to-folder.md"), block_link("sub/"))?;
+        fs::write(
+            folder.join("to-anchor.md"),
+            format!("{}<p id=\"below\">below</p>\n", block_link("#below")),
+        )?;
+        b.run.goto(&folder)?;
+        detail_view(b)?;
+        b.focus_file_view()?;
+
+        click_rendered_link(b, "to-file.md")?;
+        b.settle("the linked file is revealed and previewed", |b| {
+            Ok(at_model(b, &folder)?
+                && b.cursor_on("other.md")?
+                && name_of(&b.key("preview_path")?) == "other.md")
+        })?;
+
+        b.focus_file_view()?;
+        click_rendered_link(b, "to-anchor.md")?;
+        pause(1.5); // a navigation would have started by now
+        b.focus_file_view()?;
+        require(
+            at_model(b, &folder)? && b.cursor_on("to-anchor.md")?,
+            "an anchor link in the same document moved the file view",
+        )?;
+        require(
+            name_of(&b.key("preview_path")?) == "to-anchor.md",
+            "an anchor link in the same document changed the previewed file",
+        )?;
+
+        b.focus_file_view()?;
+        click_rendered_link(b, "to-folder.md")?;
+        b.settle("the linked folder is entered", |b| at_model(b, &sub))?;
+        let a = b.run.a.clone();
+        b.run.goto(&a)
+    });
+}
