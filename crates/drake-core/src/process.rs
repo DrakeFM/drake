@@ -135,14 +135,15 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while proc_dir.exists() && std::time::Instant::now() < deadline {
             let state = std::fs::read_to_string(proc_dir.join("stat")).unwrap_or_default();
-            if state.split_whitespace().nth(2) == Some("Z") {
+            // `Z` (zombie) and `X` (being reaped) are both dead.
+            if matches!(state.split_whitespace().nth(2), Some("Z" | "X")) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
         let state = std::fs::read_to_string(proc_dir.join("stat")).unwrap_or_default();
         assert!(
-            state.is_empty() || state.split_whitespace().nth(2) == Some("Z"),
+            state.is_empty() || matches!(state.split_whitespace().nth(2), Some("Z" | "X")),
             "grandchild still running: {state}"
         );
     }
