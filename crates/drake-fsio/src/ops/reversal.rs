@@ -1591,6 +1591,9 @@ fn rename_alias(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn move_step(from: &Path, to: &Path) -> io::Result<()> {
+    if take_pending_case_hop(to)? {
+        return Ok(());
+    }
     match alias(from, to)? {
         Alias::No => {}
         Alias::Named => return Ok(()),
@@ -2680,12 +2683,13 @@ fn folded_onto_expected(
     Ok(false)
 }
 
-/// Keep keeps the result: a case-only rename whose entry waits under its
-/// hidden name after the first hop takes its second hop now. A second hop that
-/// ran and failed is taken again.
-fn finish_case_hops(log: &mut Log) -> io::Result<()> {
-    let moves = &log.journal.moves;
-    let pending: Vec<(PathBuf, PathBuf)> = moves
+/// The case-only renames of `journal` whose entry waits under the hidden name
+/// of the first hop: (hidden name, target), for each first hop that moved
+/// the entry and no later move took on. A second hop that ran and failed
+/// counts as not taken.
+fn pending_case_hops(journal: &Journal) -> Vec<(PathBuf, PathBuf)> {
+    let moves = &journal.moves;
+    moves
         .iter()
         .enumerate()
         .filter_map(|(index, m)| {
@@ -2696,8 +2700,13 @@ fn finish_case_hops(log: &mut Log) -> io::Result<()> {
                 .any(|n| n.from == m.to && n.after.is_some());
             (m.after.is_some() && !taken_on).then(|| (path(&m.to), path(target)))
         })
-        .collect();
-    for (via, target) in pending {
+        .collect()
+}
+
+/// Keep keeps the result: a case-only rename whose entry waits under its
+/// hidden name after the first hop takes its second hop now.
+fn finish_case_hops(log: &mut Log) -> io::Result<()> {
+    for (via, target) in pending_case_hops(&log.journal) {
         if identity(&target)?.is_some() || !atomic_move_in(log, &via, &target, None)? {
             return Err(error(format!(
                 "{} is taken; the entry waits at {} and Revert restores it",
@@ -2707,6 +2716,34 @@ fn finish_case_hops(log: &mut Log) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// A retried reversal whose case-only rename to `to` died between its hops
+/// finds the entry under neither name of the rename: it waits under the first
+/// hop's hidden name, which the journal records with `to` as its target.
+/// Takes that second hop; false when the active journal has none pending.
+fn take_pending_case_hop(to: &Path) -> io::Result<bool> {
+    let Some(log) = ACTIVE.with(|a| a.borrow().clone()) else {
+        return Ok(false);
+    };
+    let via = pending_case_hops(&log.borrow().journal)
+        .into_iter()
+        .find(|(_, target)| target == to)
+        .map(|(via, _)| via);
+    let Some(via) = via else {
+        return Ok(false);
+    };
+    if identity(&via)?.is_none() {
+        return Ok(false);
+    }
+    if identity(to)?.is_some() || !try_atomic_move(&via, to)? {
+        return Err(error(format!(
+            "{} is taken; the entry waits at {} and Revert restores it",
+            to.display(),
+            via.display()
+        )));
+    }
+    Ok(true)
 }
 
 /// Reverts the retained journal `id` of a reversal that failed after a
@@ -4311,6 +4348,28 @@ mod tests {
             assert_eq!(fs::read(f.p(left)).unwrap(), b"entry");
             assert!(!j.exists(), "the settled journal is retired");
         }
+    }
+
+    /// A retry of a reversal that died between the hops of a case-only
+    /// rename finds the entry under the first hop's hidden name, not under
+    /// either name of the rename, and takes the recorded second hop.
+    #[test]
+    fn a_retry_between_case_hops_takes_the_second_hop() {
+        let f = Fixture::new();
+        fs::write(f.p("a"), b"entry").unwrap();
+        let j = abandoned_alias_hops(&f, 1);
+        let id: Uuid = j.file_stem().unwrap().to_str().unwrap().parse().unwrap();
+        let edit = FileEdit::Rename {
+            dir: f.0.clone(),
+            old: "b".into(),
+            new: "a".into(),
+        };
+        let r = run(Uuid::new_v4(), Direction::Undo, edit, Some(id));
+        assert_eq!(r.breakage, Breakage::None, "{:?}", r.message);
+        assert_eq!(r.retry, None);
+        assert_eq!(entries(&f), ["b"]);
+        assert_eq!(fs::read(f.p("b")).unwrap(), b"entry");
+        assert!(!j.exists(), "the committed retry retires the journal");
     }
 
     /// The recovery prompt names an interrupted rename by its starting path

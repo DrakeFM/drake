@@ -354,12 +354,14 @@ fn recover(
 /// after both (the entry `photo.jpg`, the reversal not yet committed), then
 /// settled the way the window offers. Keep keeps the undo: the entry ends as
 /// `photo.jpg`, Keep taking the second hop where the kill came first. Revert
-/// restores `Photo.JPG`. A retry after both hops finds the undo done.
+/// restores `Photo.JPG`. A retry between the hops takes the second; after
+/// both it finds the undo done.
 fn undo_killed(binaries: &Binaries, data: &Path, dir: &Path) -> Result<()> {
     let mut failed = Vec::new();
     for (index, (checkpoint, action, left)) in [
         ("reversal-case-hidden", "keep", OLD),
         ("reversal-case-hidden", "revert", NEW),
+        ("reversal-case-hidden", "retry", OLD),
         ("reversal-applied", "keep", OLD),
         ("reversal-applied", "revert", NEW),
         ("reversal-applied", "retry", OLD),
