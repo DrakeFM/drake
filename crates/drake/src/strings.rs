@@ -1042,6 +1042,9 @@ pub const MSG_BOOKMARKS_UNAVAILABLE: &str =
 
 pub const MSG_BOOKMARKS_TIMED_OUT: &str = "Saving bookmarks timed out; showing what the file holds";
 
+pub const MSG_BOOKMARKS_NO_CONFIG_DIR: &str =
+    "no configuration folder: neither XDG_CONFIG_HOME nor HOME is usable";
+
 pub fn msg_bookmark_add_failed(err: impl std::fmt::Display) -> String {
     format!("Couldn't save bookmark: {err}")
 }

@@ -188,8 +188,9 @@ async fn run_edit(edit: BookmarkEdit, stuck: &Arc<Stuck>) -> Outcome {
             }
         }
     };
-    let entries =
-        crate::ops::bookmarks::edit(&crate::ops::bookmarks::bookmarks_file(), &edit, stuck).await?;
+    let file = crate::config::bookmarks_path()
+        .ok_or_else(|| EditError::Failed(strings::MSG_BOOKMARKS_NO_CONFIG_DIR.into()))?;
+    let entries = crate::ops::bookmarks::edit(&file, &edit, stuck).await?;
     let mut checked: Vec<PathBuf> = entries.iter().map(|(_, p)| p.clone()).collect();
     checked.extend(super::sidebar::xdg_entries().into_iter().map(|(_, _, p)| p));
     let probes = probe_all(checked.clone()).await;

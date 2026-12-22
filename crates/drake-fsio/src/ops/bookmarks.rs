@@ -17,11 +17,6 @@ pub enum Edit {
     },
 }
 
-pub fn bookmarks_file() -> PathBuf {
-    let home = std::env::var("HOME").map_or_default(PathBuf::from);
-    home.join(".config/drake/bookmarks")
-}
-
 pub fn apply(content: &str, edit: &Edit) -> Option<String> {
     match edit {
         Edit::Load => None,

@@ -698,9 +698,20 @@ pub fn active_theme_vars() -> std::sync::Arc<BTreeMap<String, String>> {
     std::sync::Arc::new(get().theme.clone())
 }
 
-pub fn config_path() -> Option<PathBuf> {
+/// Drake's configuration folder: `$XDG_CONFIG_HOME/drake`, or `$HOME/.config/drake`
+/// when `XDG_CONFIG_HOME` is unset or relative.
+pub fn config_dir() -> Option<PathBuf> {
     let xdg = xdg::BaseDirectories::with_prefix("drake").ok()?;
-    Some(xdg.get_config_home().join("drake.toml"))
+    Some(xdg.get_config_home())
+}
+
+pub fn config_path() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("drake.toml"))
+}
+
+/// The favourites (bookmarks) file, beside `drake.toml`.
+pub fn bookmarks_path() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("bookmarks"))
 }
 
 pub fn load_column_order() -> Option<Vec<String>> {
@@ -749,8 +760,7 @@ pub fn effect_kind_hidden(kind: crate::core::effect::EffectKind) -> bool {
 }
 
 pub fn themes_dir() -> Option<PathBuf> {
-    let xdg = xdg::BaseDirectories::with_prefix("drake").ok()?;
-    Some(xdg.get_config_home().join("themes"))
+    config_dir().map(|dir| dir.join("themes"))
 }
 
 /// A preset is a file stem in the themes folder: no separator, no leading dot.
@@ -1050,6 +1060,46 @@ fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The bookmarks file sits beside `drake.toml` in `$XDG_CONFIG_HOME/drake`,
+    /// not in `$HOME/.config/drake`. The check runs in a child test process,
+    /// so its environment stays out of the tests running in parallel here.
+    #[test]
+    fn bookmarks_live_in_the_configuration_folder() {
+        const CHILD: &str = "DRAKE_TEST_BOOKMARKS_PATH_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(
+                bookmarks_path(),
+                Some(PathBuf::from("/xdg-config/drake/bookmarks"))
+            );
+            assert_eq!(
+                config_path(),
+                Some(PathBuf::from("/xdg-config/drake/drake.toml"))
+            );
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            panic!("the test binary has a path");
+        };
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "config::tests::bookmarks_live_in_the_configuration_folder",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", "/xdg-config")
+            .env("HOME", "/home/user")
+            .output();
+        let Ok(output) = output else {
+            panic!("the child test ran");
+        };
+        assert!(
+            output.status.success(),
+            "child test failed:\n{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
 
     #[test]
     fn parse_hex_refuses_non_hex_input_without_panicking() {

@@ -48,9 +48,9 @@ pub(crate) fn file_uri(path: &Path) -> String {
     uri
 }
 
-/// Writes `home/.config/drake/bookmarks` with the fixture folders `A` and `B`.
+/// Writes `config/drake/bookmarks` (under `XDG_CONFIG_HOME`) with the fixture folders `A` and `B`.
 pub(crate) fn bookmarks(run: &Run) -> Result<()> {
-    let bookmarks = run.root.join("home/.config/drake/bookmarks");
+    let bookmarks = run.root.join("config/drake/bookmarks");
     if let Some(parent) = bookmarks.parent() {
         fs::create_dir_all(parent)?;
     }

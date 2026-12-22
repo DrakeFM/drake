@@ -916,7 +916,7 @@ fn window_identity_bookmarks() {
         let closed_parent = root.join("closed");
         let denied = closed_parent.join("denied");
         fs::create_dir_all(&denied)?;
-        let store = root.join("home/.config/drake");
+        let store = root.join("config/drake");
         fs::create_dir_all(&store)?;
         let file = store.join("bookmarks");
         let listed: String = [&present, &missing, &denied]
