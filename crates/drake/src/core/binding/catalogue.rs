@@ -540,6 +540,18 @@ const ACTIONS: &[ActionDef] = &[
     act("tab.go-last", WINDOW),
     act("tab.duplicate", WINDOW),
     act("tab.close-others", WINDOW),
+    ActionDef {
+        timing: ONCE,
+        ..act("tab.move-left", WINDOW)
+    },
+    ActionDef {
+        timing: ONCE,
+        ..act("tab.move-right", WINDOW)
+    },
+    ActionDef {
+        timing: ONCE,
+        ..act("pane.split", WINDOW)
+    },
     act("focus.tabs", WINDOW),
     reg("media.play-pause", &["file-view", "preview"], "play-pause"),
     alias("arrow.down", "Down", "arrow-down"),

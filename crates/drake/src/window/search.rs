@@ -104,7 +104,7 @@ impl DrakeWindow {
     }
 
     pub(super) fn search_changed(&self) {
-        if !self.in_search_mode() || !self.imp().acting_is_shown() {
+        if !self.in_search_mode() || !self.imp().acting_drives_window() {
             return;
         }
         let Some(line) = self.imp().command_line.borrow().clone() else {

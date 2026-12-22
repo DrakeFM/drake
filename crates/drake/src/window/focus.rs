@@ -211,49 +211,87 @@ pub enum Arrow {
 ///
 /// ```text
 ///          [ header / titlebar ]
-///   [ sidebar ][ file-view ][ preview ]
+///   [ sidebar ][ file-view ][ file-view-secondary ][ preview ]
 /// ```
 ///
-/// `None` means there is nothing that way. A closed preview or hidden sidebar is *not*
-/// handled here — the caller ([`spatial_move`]) redirects a target that doesn't want
-/// focus to the file view. Complements the F6 *ring*: this is geometry, that is order.
+/// `None` means there is nothing that way. A region that does not want focus
+/// (a closed preview, a hidden sidebar or secondary pane) is handled by the
+/// caller ([`spatial_move`]): a hidden secondary is passed through, anything
+/// else yields to the focused pane. Complements the F6 *ring*: this is
+/// geometry, that is order.
 #[allow(clippy::match_same_arms)] // one arm per move keeps the table readable against the layout above
 pub fn spatial_target(from: &str, dir: Arrow) -> Option<&'static str> {
     use Arrow::{Down, Left, Right, Up};
     Some(match (from, dir) {
-        ("sidebar" | "file-view" | "preview", Up) => "header",
+        ("sidebar" | "file-view" | "file-view-secondary" | "preview", Up) => "header",
         ("header", Down) => "file-view",
         ("header", Left) => "sidebar",
         ("header", Right) => "preview",
-        ("preview", Left) => "file-view",
+        ("preview", Left) => "file-view-secondary",
+        ("file-view-secondary", Left) => "file-view",
         ("file-view", Left) => "sidebar",
         ("sidebar", Right) => "file-view",
-        ("file-view", Right) => "preview",
+        ("file-view", Right) => "file-view-secondary",
+        ("file-view-secondary", Right) => "preview",
         _ => return None,
     })
 }
 
-pub fn spatial_move(win: &impl IsA<gtk4::Window>, regions: &[Rc<RegionNode>], dir: Arrow) -> bool {
+/// The region a pane-ward move lands in when its target does not want
+/// focus: a hidden secondary is passed through to the next region that way.
+fn spatial_landing(
+    regions: &[Rc<RegionNode>],
+    from: &str,
+    dir: Arrow,
+) -> Option<(&'static str, bool)> {
+    let mut target = spatial_target(from, dir)?;
+    let wants = |name: &str| {
+        regions
+            .iter()
+            .find(|r| r.name() == name)
+            .is_some_and(|r| r.wants_focus())
+    };
+    if target == "file-view-secondary" && !wants(target) {
+        target = spatial_target(target, dir)?;
+    }
+    Some((target, wants(target)))
+}
+
+pub fn spatial_move(
+    win: &impl IsA<gtk4::Window>,
+    regions: &[Rc<RegionNode>],
+    dir: Arrow,
+    focused_pane: &'static str,
+) -> bool {
     let Some(cur_root) = owning_region(win) else {
         return false;
     };
     let Some(cur) = regions.iter().find(|r| r.root == cur_root) else {
         return false;
     };
-    if let Some(mut target_name) = spatial_target(cur.name(), dir) {
-        if regions
-            .iter()
-            .find(|r| r.name() == target_name)
-            .is_some_and(|r| !r.wants_focus())
-        {
+    let from = if cur.name() == "header" && dir == Arrow::Down {
+        // Down from the header lands in the focused pane.
+        return enter_named(regions, cur, focused_pane);
+    } else {
+        cur.name()
+    };
+    if let Some((mut target_name, wants)) = spatial_landing(regions, from, dir) {
+        if !wants {
             tracing::debug!(
                 from = cur.name(),
                 target = target_name,
-                "focus: spatial target yields, file view instead"
+                "focus: spatial target yields, focused pane instead"
             );
-            target_name = "file-view";
+            target_name = focused_pane;
         }
-        if let Some(target) = regions.iter().find(|r| r.name() == target_name) {
+        return enter_named(regions, cur, target_name);
+    }
+    true
+}
+
+fn enter_named(regions: &[Rc<RegionNode>], cur: &Rc<RegionNode>, name: &str) -> bool {
+    if let Some(target) = regions.iter().find(|r| r.name() == name) {
+        if !Rc::ptr_eq(target, cur) {
             cur.yield_focus();
             target.grab();
         }

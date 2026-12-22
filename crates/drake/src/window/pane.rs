@@ -10,7 +10,7 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::imp::RestoreState;
@@ -285,6 +285,8 @@ pub(crate) fn strip_layout(width: i32, count: i32, plus: i32, max: i32) -> (i32,
 
 /// One pane: its tabs in strip order and the one it shows.
 pub struct Pane {
+    /// Which of the window's panes this is.
+    pub role: PaneRole,
     tabs: RefCell<Vec<Rc<Tab>>>,
     /// Always one of `tabs`: the active tab is read without an index, so the
     /// read cannot fail.
@@ -295,16 +297,21 @@ pub struct Pane {
     pub strip_probe: RefCell<Option<super::width_probe::WidthProbe>>,
     /// The empty end of the strip, which takes what the capped tabs leave.
     pub strip_rest: RefCell<Option<gtk4::Widget>>,
+    /// Whether focus was in this pane's file list when its strip began a
+    /// switch.
+    pub switch_from_list: Cell<bool>,
 }
 
 impl Pane {
-    pub fn new(first: Rc<Tab>) -> Rc<Self> {
+    pub fn new(first: Rc<Tab>, role: PaneRole) -> Rc<Self> {
         Rc::new(Self {
+            role,
             tabs: RefCell::new(vec![Rc::clone(&first)]),
             active: RefCell::new(first),
             notebook: RefCell::new(None),
             strip_probe: RefCell::new(None),
             strip_rest: RefCell::new(None),
+            switch_from_list: Cell::new(false),
         })
     }
 
@@ -390,38 +397,100 @@ impl Pane {
 }
 
 /// A closed tab on the window's stack: its id, the state a reopen rebuilds
-/// it from, the pane it came from and where it stood there. The tab itself,
-/// its widgets and its listing are gone.
+/// it from, its home pane, and the pane it stood in and where. The tab
+/// itself, its widgets and its listing are gone.
 pub struct ClosedTab {
     pub id: TabId,
     pub state: super::tabs::TabState,
-    pub pane: std::rc::Weak<Pane>,
+    pub home: PaneRole,
+    pub from: PaneRole,
     pub index: usize,
 }
 
-/// The window's panes. A window has only its primary pane until it can be
-/// split; that pane is the focused one.
+/// Where a tab moved by [`Panes::move_tab`] or a drag goes in its new pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// Right of the target pane's active tab (keys and the context menu).
+    AfterActive,
+    /// At this strip position (a drop on the strip).
+    At(usize),
+    /// At the end (a drop on the pane's file list).
+    End,
+}
+
+/// The window's panes: the primary pane, always there, and the secondary
+/// pane while the window is split. One of them is the focused pane.
 pub struct Panes {
     primary: Rc<Pane>,
+    secondary: Option<Rc<Pane>>,
+    focused: PaneRole,
+    /// The tab the secondary showed when it was hidden and the primary's
+    /// active tab then, so showing it again restores the same split.
+    restore: Option<(Weak<Tab>, Weak<Tab>)>,
 }
 
 impl Panes {
     pub fn new(primary: Rc<Pane>) -> Self {
-        Self { primary }
+        Self {
+            primary,
+            secondary: None,
+            focused: PaneRole::Primary,
+            restore: None,
+        }
     }
 
+    /// The focused pane; always one of the shown panes.
     pub fn focused(&self) -> Rc<Pane> {
+        match (self.focused, &self.secondary) {
+            (PaneRole::Secondary, Some(secondary)) => Rc::clone(secondary),
+            _ => Rc::clone(&self.primary),
+        }
+    }
+
+    pub fn focused_role(&self) -> PaneRole {
+        self.focused().role
+    }
+
+    /// Makes the pane of `role` the focused pane; false when that pane is
+    /// not shown or is focused already.
+    pub fn set_focused(&mut self, role: PaneRole) -> bool {
+        if self.get(role).is_none() || self.focused_role() == role {
+            return false;
+        }
+        self.focused = role;
+        true
+    }
+
+    pub fn primary(&self) -> Rc<Pane> {
         Rc::clone(&self.primary)
     }
 
-    /// Every pane of the window, left to right.
+    pub fn secondary(&self) -> Option<Rc<Pane>> {
+        self.secondary.clone()
+    }
+
+    /// The shown pane of `role`.
+    pub fn get(&self, role: PaneRole) -> Option<Rc<Pane>> {
+        match role {
+            PaneRole::Primary => Some(self.primary()),
+            PaneRole::Secondary => self.secondary(),
+        }
+    }
+
+    pub fn is_split(&self) -> bool {
+        self.secondary.is_some()
+    }
+
+    /// Every shown pane of the window, left to right.
     pub fn all(&self) -> Vec<Rc<Pane>> {
-        vec![Rc::clone(&self.primary)]
+        std::iter::once(self.primary())
+            .chain(self.secondary())
+            .collect()
     }
 
     /// Every tab of the window, each pane in strip order.
     pub fn all_tabs(&self) -> Vec<Rc<Tab>> {
-        self.primary.tabs()
+        self.all().iter().flat_map(|p| p.tabs()).collect()
     }
 
     /// The open tab with this id, if any.
@@ -434,21 +503,169 @@ impl Panes {
         self.all().into_iter().find(|p| p.index_of(tab).is_some())
     }
 
-    /// Whether `pane` is still one of the window's panes.
-    pub fn holds(&self, pane: &Rc<Pane>) -> bool {
-        self.all().iter().any(|p| Rc::ptr_eq(p, pane))
+    /// Whether `tab` is the shown tab of a shown pane.
+    pub fn is_visible(&self, tab: &Rc<Tab>) -> bool {
+        self.all().iter().any(|p| Rc::ptr_eq(&p.active(), tab))
+    }
+
+    /// The primary's tabs whose home is the secondary, in their order.
+    pub fn returning(&self) -> Vec<Rc<Tab>> {
+        self.primary
+            .tabs()
+            .into_iter()
+            .filter(|t| t.home.get() == PaneRole::Secondary)
+            .collect()
+    }
+
+    /// Hides the secondary: its tabs are appended behind the primary's, in
+    /// their order, keeping their home. When `keep_shown` (focus was in the
+    /// secondary) the tab it showed becomes the primary's active tab. The
+    /// primary becomes the focused pane. Returns the moved tabs; `None` when
+    /// the window is not split.
+    pub fn hide_secondary(&mut self, keep_shown: bool) -> Option<Vec<Rc<Tab>>> {
+        let secondary = self.secondary.take()?;
+        let moved = secondary.tabs();
+        let shown = secondary.active();
+        let primary_before = self.primary.active();
+        for tab in &moved {
+            self.primary.insert(usize::MAX, Rc::clone(tab));
+        }
+        if keep_shown {
+            self.primary.set_active(&shown);
+        }
+        self.restore = Some((Rc::downgrade(&shown), Rc::downgrade(&primary_before)));
+        self.focused = PaneRole::Primary;
+        Some(moved)
+    }
+
+    /// Shows the secondary: the primary's tabs whose home is the secondary
+    /// go back to it, in their order; `moving` (a tab of the primary) goes
+    /// along, right of the secondary's active tab, makes the secondary its
+    /// home and becomes active. With neither, the secondary opens with
+    /// `fresh()`. Nothing changes, and `None` comes back, when the primary
+    /// would be left empty. The secondary becomes the focused pane.
+    pub fn show_secondary(
+        &mut self,
+        moving: Option<&Rc<Tab>>,
+        fresh: impl FnOnce() -> Rc<Tab>,
+    ) -> Option<Rc<Pane>> {
+        if let Some(secondary) = self.secondary() {
+            return Some(secondary);
+        }
+        let moving = moving.filter(|t| self.primary.index_of(t).is_some());
+        let returning: Vec<Rc<Tab>> = self
+            .returning()
+            .into_iter()
+            .filter(|t| moving.is_none_or(|m| !Rc::ptr_eq(t, m)))
+            .collect();
+        let leaving = returning.len() + usize::from(moving.is_some());
+        if leaving >= self.primary.len() {
+            return None;
+        }
+        let (shown_then, primary_then) = self
+            .restore
+            .take()
+            .map_or_default(|(s, p)| (s.upgrade(), p.upgrade()));
+        let active_before = self.primary.active();
+        for tab in returning.iter().chain(moving) {
+            self.primary.remove(tab);
+        }
+        let active_left = self.primary.index_of(&active_before).is_none();
+        if let Some(before) = primary_then.filter(|t| active_left && self.primary.set_active(t)) {
+            tracing::trace!(tab = before.id.raw(), "panes: primary shows its tab again");
+        }
+        let first = match (returning.first(), moving) {
+            (Some(first), _) => Rc::clone(first),
+            (None, Some(moving)) => Rc::clone(moving),
+            (None, None) => {
+                let tab = fresh();
+                tab.home.set(PaneRole::Secondary);
+                tab
+            }
+        };
+        let secondary = Pane::new(first, PaneRole::Secondary);
+        for tab in returning.iter().skip(1) {
+            secondary.insert(usize::MAX, Rc::clone(tab));
+        }
+        if let Some(shown) = shown_then.filter(|t| returning.iter().any(|r| Rc::ptr_eq(r, t))) {
+            secondary.set_active(&shown);
+        }
+        if let Some(moving) = moving {
+            if !returning.is_empty() {
+                secondary.insert_after_active(Rc::clone(moving));
+            }
+            moving.home.set(PaneRole::Secondary);
+            secondary.set_active(moving);
+        }
+        self.secondary = Some(Rc::clone(&secondary));
+        self.focused = PaneRole::Secondary;
+        Some(secondary)
+    }
+
+    /// Moves `tab` into the pane of `to` at `place`: that pane becomes its
+    /// home and the focused pane, and it becomes that pane's active tab. The
+    /// source pane shows a neighbour by the removal rule; the secondary's
+    /// last tab moving away hides it; a move towards a hidden secondary shows
+    /// it first. The primary's only tab does not move. False when nothing
+    /// moved.
+    pub fn move_tab(&mut self, tab: &Rc<Tab>, to: PaneRole, place: Place) -> bool {
+        let Some(from) = self.pane_of(tab) else {
+            return false;
+        };
+        if from.role == to {
+            return false;
+        }
+        let target = match to {
+            PaneRole::Secondary if self.secondary.is_none() => {
+                return self.show_secondary(Some(tab), || Rc::clone(tab)).is_some();
+            }
+            PaneRole::Secondary => self.secondary(),
+            PaneRole::Primary => Some(self.primary()),
+        };
+        let Some(target) = target else {
+            return false;
+        };
+        if from.len() == 1 {
+            if from.role == PaneRole::Primary {
+                return false;
+            }
+            self.secondary = None;
+            self.restore = None;
+        } else if from.remove(tab).is_none() {
+            return false;
+        }
+        match place {
+            Place::AfterActive => target.insert_after_active(Rc::clone(tab)),
+            Place::At(index) => target.insert(index, Rc::clone(tab)),
+            Place::End => target.insert(usize::MAX, Rc::clone(tab)),
+        };
+        target.set_active(tab);
+        tab.home.set(to);
+        self.focused = to;
+        true
+    }
+}
+
+impl Panes {
+    /// Drops the secondary whose only tab is closing: the primary becomes
+    /// the focused pane.
+    pub fn drop_secondary(&mut self) -> Option<Rc<Pane>> {
+        let secondary = self.secondary.take()?;
+        self.restore = None;
+        self.focused = PaneRole::Primary;
+        Some(secondary)
     }
 }
 
 impl Default for Panes {
     fn default() -> Self {
-        Self::new(Pane::new(Tab::new()))
+        Self::new(Pane::new(Tab::new(), PaneRole::Primary))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{active_after_removal, Pane, Panes, Tab};
+    use super::{active_after_removal, Pane, PaneRole, Panes, Place, Tab};
     use std::rc::Rc;
 
     #[test]
@@ -488,7 +705,7 @@ mod tests {
 
     fn pane_of(n: usize) -> (Rc<Pane>, Vec<Rc<Tab>>) {
         let tabs: Vec<_> = (0..n).map(|_| Tab::new()).collect();
-        let pane = Pane::new(Rc::clone(&tabs[0]));
+        let pane = Pane::new(Rc::clone(&tabs[0]), PaneRole::Primary);
         for t in &tabs[1..] {
             pane.insert(usize::MAX, Rc::clone(t));
         }
@@ -552,8 +769,8 @@ mod tests {
     #[test]
     fn a_new_pane_shows_its_only_tab() {
         let tab = Tab::new();
-        assert_eq!(tab.home.get(), super::PaneRole::Primary);
-        let pane = Pane::new(Rc::clone(&tab));
+        assert_eq!(tab.home.get(), PaneRole::Primary);
+        let pane = Pane::new(Rc::clone(&tab), PaneRole::Primary);
         assert!(Rc::ptr_eq(&pane.active(), &tab));
         assert_eq!(pane.tabs().len(), 1);
     }
@@ -563,5 +780,194 @@ mod tests {
         let panes = Panes::default();
         assert!(Rc::ptr_eq(&panes.focused(), &panes.primary));
         assert_eq!(panes.all_tabs().len(), 1);
+    }
+
+    /// A window whose primary holds `n` tabs, the first active.
+    fn window_of(n: usize) -> (Panes, Vec<Rc<Tab>>) {
+        let (pane, tabs) = pane_of(n);
+        (Panes::new(pane), tabs)
+    }
+
+    fn ids(tabs: &[Rc<Tab>]) -> Vec<u64> {
+        tabs.iter().map(|t| t.id.raw()).collect()
+    }
+
+    fn secondary_tabs(panes: &Panes) -> Vec<Rc<Tab>> {
+        panes.secondary().map_or_default(|p| p.tabs())
+    }
+
+    #[test]
+    fn splitting_without_secondary_tabs_opens_a_fresh_focused_secondary() {
+        let (mut panes, tabs) = window_of(2);
+        let fresh = Tab::new();
+        let shown = panes.show_secondary(None, || Rc::clone(&fresh));
+        assert!(shown.is_some_and(|p| Rc::ptr_eq(&p.active(), &fresh)));
+        assert_eq!(fresh.home.get(), PaneRole::Secondary);
+        assert_eq!(panes.focused_role(), PaneRole::Secondary);
+        assert_eq!(ids(&panes.primary().tabs()), ids(&tabs));
+    }
+
+    #[test]
+    fn unsplitting_appends_the_secondary_tabs_keeping_their_home() {
+        let (mut panes, tabs) = window_of(2);
+        let a = Tab::new();
+        panes.show_secondary(None, || Rc::clone(&a));
+        let b = Tab::new();
+        panes
+            .secondary()
+            .map(|p| p.insert(usize::MAX, Rc::clone(&b)));
+        let moved = panes.hide_secondary(false).unwrap_or_default();
+        assert_eq!(ids(&moved), ids(&[Rc::clone(&a), Rc::clone(&b)]));
+        assert!(!panes.is_split());
+        assert_eq!(
+            ids(&panes.primary().tabs()),
+            ids(&[
+                Rc::clone(&tabs[0]),
+                Rc::clone(&tabs[1]),
+                Rc::clone(&a),
+                Rc::clone(&b)
+            ])
+        );
+        assert_eq!(a.home.get(), PaneRole::Secondary);
+        assert!(
+            Rc::ptr_eq(&panes.primary().active(), &tabs[0]),
+            "focus was not in the secondary: the primary's active tab stays"
+        );
+        assert_eq!(panes.focused_role(), PaneRole::Primary);
+    }
+
+    #[test]
+    fn unsplitting_from_the_secondary_shows_its_tab_in_the_primary() {
+        let (mut panes, _) = window_of(1);
+        let a = Tab::new();
+        panes.show_secondary(None, || Rc::clone(&a));
+        panes.hide_secondary(true);
+        assert!(Rc::ptr_eq(&panes.primary().active(), &a));
+    }
+
+    #[test]
+    fn splitting_again_restores_the_same_split() {
+        let (mut panes, tabs) = window_of(2);
+        panes.primary().set_active(&tabs[1]);
+        let a = Tab::new();
+        panes.show_secondary(None, || Rc::clone(&a));
+        let b = Tab::new();
+        b.home.set(PaneRole::Secondary);
+        panes
+            .secondary()
+            .map(|p| p.insert(usize::MAX, Rc::clone(&b)));
+        panes.secondary().map(|p| p.set_active(&b));
+        panes.hide_secondary(true);
+        assert!(Rc::ptr_eq(&panes.primary().active(), &b));
+        let again = panes.show_secondary(None, Tab::new);
+        assert!(again.is_some());
+        assert_eq!(
+            ids(&secondary_tabs(&panes)),
+            ids(&[Rc::clone(&a), Rc::clone(&b)])
+        );
+        assert!(panes
+            .secondary()
+            .is_some_and(|p| Rc::ptr_eq(&p.active(), &b)));
+        assert!(
+            Rc::ptr_eq(&panes.primary().active(), &tabs[1]),
+            "the primary shows what it showed before the unsplit"
+        );
+    }
+
+    #[test]
+    fn splitting_stays_refused_when_the_primary_would_run_empty() {
+        let (mut panes, tabs) = window_of(1);
+        tabs[0].home.set(PaneRole::Secondary);
+        assert!(panes.show_secondary(None, Tab::new).is_none());
+        assert!(!panes.is_split());
+        assert_eq!(panes.primary().len(), 1);
+    }
+
+    #[test]
+    fn moving_right_from_a_single_pane_brings_the_home_tabs_back_too() {
+        let (mut panes, tabs) = window_of(3);
+        tabs[2].home.set(PaneRole::Secondary);
+        panes.primary().set_active(&tabs[0]);
+        assert!(panes.move_tab(&tabs[0], PaneRole::Secondary, Place::AfterActive));
+        assert_eq!(
+            ids(&secondary_tabs(&panes)),
+            ids(&[Rc::clone(&tabs[2]), Rc::clone(&tabs[0])])
+        );
+        assert!(panes
+            .secondary()
+            .is_some_and(|p| Rc::ptr_eq(&p.active(), &tabs[0])));
+        assert_eq!(tabs[0].home.get(), PaneRole::Secondary);
+        assert_eq!(ids(&panes.primary().tabs()), ids(&[Rc::clone(&tabs[1])]));
+        assert_eq!(panes.focused_role(), PaneRole::Secondary);
+    }
+
+    #[test]
+    fn the_primary_only_tab_does_not_move() {
+        let (mut panes, tabs) = window_of(1);
+        assert!(!panes.move_tab(&tabs[0], PaneRole::Secondary, Place::AfterActive));
+        assert!(!panes.is_split());
+        let (mut panes, tabs) = window_of(2);
+        panes.show_secondary(None, Tab::new);
+        panes.primary().remove(&tabs[1]);
+        assert!(!panes.move_tab(&tabs[0], PaneRole::Secondary, Place::AfterActive));
+    }
+
+    #[test]
+    fn a_move_lands_right_of_the_active_tab_and_takes_focus() {
+        let (mut panes, tabs) = window_of(3);
+        let a = Tab::new();
+        panes.show_secondary(None, || Rc::clone(&a));
+        let b = Tab::new();
+        panes
+            .secondary()
+            .map(|p| p.insert(usize::MAX, Rc::clone(&b)));
+        panes.set_focused(PaneRole::Primary);
+        panes.primary().set_active(&tabs[1]);
+        assert!(panes.move_tab(&tabs[1], PaneRole::Secondary, Place::AfterActive));
+        assert_eq!(
+            ids(&secondary_tabs(&panes)),
+            ids(&[Rc::clone(&a), Rc::clone(&tabs[1]), Rc::clone(&b)])
+        );
+        assert!(
+            Rc::ptr_eq(&panes.primary().active(), &tabs[2]),
+            "the source shows the right neighbour"
+        );
+        assert_eq!(panes.focused_role(), PaneRole::Secondary);
+        assert!(panes.move_tab(&b, PaneRole::Primary, Place::End));
+        assert_eq!(panes.primary().index_of(&b), Some(2));
+        assert_eq!(b.home.get(), PaneRole::Primary);
+        assert!(panes.move_tab(&a, PaneRole::Primary, Place::At(0)));
+        assert_eq!(panes.primary().index_of(&a), Some(0));
+    }
+
+    #[test]
+    fn moving_the_secondary_last_tab_away_hides_it() {
+        let (mut panes, _) = window_of(1);
+        let a = Tab::new();
+        panes.show_secondary(None, || Rc::clone(&a));
+        assert!(panes.move_tab(&a, PaneRole::Primary, Place::AfterActive));
+        assert!(!panes.is_split());
+        assert_eq!(panes.focused_role(), PaneRole::Primary);
+        assert!(Rc::ptr_eq(&panes.primary().active(), &a));
+    }
+
+    #[test]
+    fn a_move_within_one_pane_changes_nothing() {
+        let (mut panes, tabs) = window_of(2);
+        assert!(!panes.move_tab(&tabs[0], PaneRole::Primary, Place::End));
+        assert_eq!(ids(&panes.primary().tabs()), ids(&tabs));
+    }
+
+    #[test]
+    fn the_focused_pane_is_always_a_shown_pane() {
+        let (mut panes, _) = window_of(1);
+        assert!(!panes.set_focused(PaneRole::Secondary));
+        panes.show_secondary(None, Tab::new);
+        assert_eq!(panes.focused_role(), PaneRole::Secondary);
+        assert!(panes.set_focused(PaneRole::Primary));
+        panes.set_focused(PaneRole::Secondary);
+        panes.hide_secondary(false);
+        assert_eq!(panes.focused_role(), PaneRole::Primary);
+        assert_eq!(panes.all().len(), 1);
     }
 }

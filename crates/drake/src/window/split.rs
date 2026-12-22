@@ -1,0 +1,890 @@
+//! The split view: the primary pane on the left and the optional secondary
+//! pane on the right, which of them is focused, and tabs moving between
+//! them.
+//!
+//! The pane model ([`Panes`]) changes first and the widgets follow it in one
+//! pass ([`DrakeWindow::reshape`]): every notebook is brought to its pane's
+//! tabs and active tab, and the window's shared parts to the focused pane.
+
+use gtk4::glib;
+use gtk4::prelude::*;
+use gtk4::subclass::prelude::*;
+use std::rc::Rc;
+
+use super::pane::{Pane, PaneRole, Panes, Place, Tab};
+use super::DrakeWindow;
+use crate::core::window_core::TabView;
+
+/// Where keyboard focus goes once the panes are rearranged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FocusAfter {
+    /// It stays where it was; focus in a pane that went away lands in the
+    /// primary's file list.
+    Keep,
+    /// It lands in this pane's file list.
+    Pane(PaneRole),
+}
+
+/// The region name of each pane, as the focus ring and the region-focus
+/// state report it.
+pub(super) fn region_name(role: PaneRole) -> &'static str {
+    match role {
+        PaneRole::Primary => "file-view",
+        PaneRole::Secondary => "file-view-secondary",
+    }
+}
+
+/// The notebook that holds `page`, if any.
+fn owning_notebook(page: &gtk4::Widget) -> Option<gtk4::Notebook> {
+    std::iter::successors(page.parent(), gtk4::Widget::parent)
+        .find_map(|w| w.downcast::<gtk4::Notebook>().ok())
+}
+
+/// Closes every popup anchored inside `root` as `Escape` would.
+fn close_popups_in(root: &gtk4::Widget) {
+    let mut stack = vec![root.clone()];
+    let mut seen = 0_u32;
+    while let Some(w) = stack.pop() {
+        seen += 1;
+        if seen > 50_000 {
+            break;
+        }
+        if let Some(popover) = w.downcast_ref::<gtk4::Popover>() {
+            if popover.is_visible() {
+                tracing::debug!("pane: popup of a hiding pane closes");
+                popover.popdown();
+            }
+            continue;
+        }
+        stack.extend(std::iter::successors(
+            w.first_child(),
+            gtk4::Widget::next_sibling,
+        ));
+    }
+}
+
+impl DrakeWindow {
+    /// The two panes side by side in one horizontal paned, under the jobs
+    /// overlay; returns the overlay.
+    pub(super) fn build_panes(&self, jobs_overlay: &gtk4::Box) -> gtk4::Overlay {
+        let primary = self.imp().pane();
+        let probe = self.build_notebook(&primary);
+        let first = self.imp().tab();
+        self.add_tab_page(&first, None);
+        self.setup_list_actions();
+        let primary_root = self.setup_pane_region(&probe, PaneRole::Primary);
+
+        let slot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        slot.set_hexpand(true);
+        slot.set_vexpand(true);
+        let secondary_root = self.setup_pane_region(&slot, PaneRole::Secondary);
+        secondary_root.set_visible(false);
+
+        let split = gtk4::Paned::new(gtk4::Orientation::Horizontal);
+        split.add_css_class("pane-split");
+        split.set_focusable(false);
+        split.set_wide_handle(true);
+        split.set_hexpand(true);
+        split.set_vexpand(true);
+        split.set_start_child(Some(&primary_root));
+        split.set_end_child(Some(&secondary_root));
+        split.set_resize_start_child(true);
+        split.set_resize_end_child(true);
+        split.set_shrink_start_child(false);
+        split.set_shrink_end_child(false);
+        self.watch_pane_divider(&split);
+
+        let host = gtk4::Overlay::new();
+        host.set_child(Some(&split));
+        host.add_overlay(jobs_overlay);
+
+        *self.imp().pane_split.borrow_mut() = Some(split);
+        *self.imp().primary_root.borrow_mut() = Some(primary_root);
+        *self.imp().secondary_root.borrow_mut() = Some(secondary_root);
+        *self.imp().secondary_slot.borrow_mut() = Some(slot);
+        self.mark_focused_pane();
+        host
+    }
+
+    /// One pane's region: its border and ring around `child`, the shared
+    /// `file-view` binding scope, the focused-pane tracking, and the drop
+    /// of a tab dragged from the other pane onto its list.
+    fn setup_pane_region(&self, child: &impl IsA<gtk4::Widget>, role: PaneRole) -> gtk4::Overlay {
+        let name = region_name(role);
+        let (overlay, ring) = super::focus::ring_wrap(child);
+        super::focus::mark_region(&overlay, name);
+        self.register_binding_scope(&overlay, "file-view");
+        {
+            let press = gtk4::GestureClick::new();
+            press.set_button(0);
+            press.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            let win = self.downgrade();
+            let root = overlay.downgrade();
+            press.connect_pressed(move |_, _, _, _| {
+                let (Some(win), Some(root)) = (win.upgrade(), root.upgrade()) else {
+                    return;
+                };
+                win.set_focused_pane(role);
+                let focus = gtk4::prelude::GtkWindowExt::focus(&win);
+                if !focus.is_some_and(|f| f.is_ancestor(&root)) {
+                    tracing::debug!(pane = ?role, "file view: click takes focus back");
+                    win.grab_active_view_focus();
+                }
+            });
+            overlay.add_controller(press);
+        }
+        {
+            let focus = gtk4::EventControllerFocus::new();
+            let win = self.downgrade();
+            focus.connect_enter(move |_| {
+                if let Some(win) = win.upgrade() {
+                    win.set_focused_pane(role);
+                }
+            });
+            overlay.add_controller(focus);
+        }
+        {
+            let drop = gtk4::DropTarget::new(
+                gtk4::NotebookPage::static_type(),
+                gtk4::gdk::DragAction::MOVE,
+            );
+            let win = self.downgrade();
+            drop.connect_drop(move |_, value, _, _| {
+                let Some(win) = win.upgrade() else {
+                    return false;
+                };
+                let Ok(page) = value.get::<gtk4::NotebookPage>() else {
+                    return false;
+                };
+                let child = page.child();
+                let tab = win
+                    .imp()
+                    .panes
+                    .borrow()
+                    .all_tabs()
+                    .into_iter()
+                    .find(|t| t.page.borrow().as_ref() == Some(&child));
+                if let Some(tab) = tab {
+                    // The move waits until the drag has finished with the page.
+                    let win = win.downgrade();
+                    let tab_ref = super::tabs::TabRef::of(&tab);
+                    glib::idle_add_local_once(move || {
+                        if let (Some(win), Some(tab)) = (win.upgrade(), tab_ref.open()) {
+                            win.move_tab_to(&tab, role, Place::End);
+                        }
+                    });
+                }
+                true
+            });
+            overlay.add_controller(drop);
+        }
+        {
+            let win = self.downgrade();
+            let wants = self.downgrade();
+            let node = super::focus::RegionNode::new(
+                name,
+                overlay.clone().upcast(),
+                ring,
+                false,
+                Box::new(move || win.upgrade().is_some_and(|w| w.focus_pane(role))),
+                Box::new(move || {
+                    wants
+                        .upgrade()
+                        .is_some_and(|w| w.imp().panes.borrow().get(role).is_some())
+                }),
+            );
+            self.imp().regions.borrow_mut().push(node);
+        }
+        overlay
+    }
+
+    /// A pane's width changed: its shown list fits its columns or its
+    /// thumbnails to the new width.
+    pub(super) fn on_pane_width(&self, pane: &Rc<Pane>) {
+        let width = pane
+            .strip_probe
+            .borrow()
+            .as_ref()
+            .map_or(0, super::width_probe::WidthProbe::last_width);
+        if width <= 0 || !self.imp().panes.borrow().is_split() {
+            return;
+        }
+        let tab = pane.active();
+        self.with_tab(&tab, || {
+            if tab.current_view.get() == super::ViewKind::Thumb {
+                if let Some(view) = tab.thumbnail_view.borrow().as_ref() {
+                    view.prepare_width(width);
+                }
+            }
+            self.refit_detail();
+        });
+    }
+
+    /// Whether `pane` is the focused pane.
+    pub(crate) fn is_focused_pane(&self, pane: &Rc<Pane>) -> bool {
+        Rc::ptr_eq(&self.imp().pane(), pane)
+    }
+
+    /// Makes the pane of `role` the focused pane: the accent line, the
+    /// header, the sidebar and the crumbs follow it.
+    pub(crate) fn set_focused_pane(&self, role: PaneRole) {
+        if self.imp().reshaping.get() {
+            return;
+        }
+        if !self.imp().panes.borrow_mut().set_focused(role) {
+            return;
+        }
+        tracing::debug!(pane = ?role, "pane: focused");
+        self.mark_focused_pane();
+        let tab = self.imp().shown_tab();
+        self.core().borrow_mut().activate_tab(tab.id.raw());
+        self.sync_window_parts();
+    }
+
+    /// Makes the pane of `role` the focused pane and puts keyboard focus in
+    /// its file list.
+    pub(crate) fn focus_pane(&self, role: PaneRole) -> bool {
+        let Some(pane) = self.imp().panes.borrow().get(role) else {
+            return false;
+        };
+        self.set_focused_pane(role);
+        self.with_tab(&pane.active(), || self.grab_active_view_focus())
+    }
+
+    /// The focused pane's strip carries the accent line.
+    pub(super) fn mark_focused_pane(&self) {
+        let panes = self.imp().panes.borrow();
+        let focused = panes.focused();
+        for pane in panes.all() {
+            if let Some(nb) = pane.notebook.borrow().as_ref() {
+                if Rc::ptr_eq(&pane, &focused) {
+                    nb.add_css_class("focused-pane");
+                } else {
+                    nb.remove_css_class("focused-pane");
+                }
+            }
+        }
+    }
+
+    /// The region name of the focused pane.
+    pub(super) fn focused_pane_name(&self) -> &'static str {
+        let role = self.imp().panes.borrow().focused_role();
+        region_name(role)
+    }
+
+    /// The region node of the focused pane.
+    pub(super) fn focused_pane_region(&self) -> Option<Rc<super::focus::RegionNode>> {
+        let name = self.focused_pane_name();
+        self.imp()
+            .regions
+            .borrow()
+            .iter()
+            .find(|r| r.name() == name)
+            .cloned()
+    }
+
+    fn focus_inside(&self, root: Option<&gtk4::Overlay>) -> bool {
+        let Some(root) = root else {
+            return false;
+        };
+        gtk4::prelude::GtkWindowExt::focus(self)
+            .is_some_and(|f| f.is_ancestor(root) || f == *root.upcast_ref::<gtk4::Widget>())
+    }
+
+    /// Changes the pane model with `change` and brings every widget along:
+    /// the notebooks show their pane's tabs, the secondary shows while the
+    /// window is split, the shared parts follow the focused pane and focus
+    /// goes where `focus` says. False, and nothing changes, when `change`
+    /// changed nothing.
+    pub(super) fn reshape(
+        &self,
+        change: impl FnOnce(&mut Panes) -> bool,
+        focus: FocusAfter,
+    ) -> bool {
+        let imp = self.imp();
+        let before: Vec<(PaneRole, Rc<Tab>)> = imp
+            .panes
+            .borrow()
+            .all()
+            .iter()
+            .map(|p| (p.role, p.active()))
+            .collect();
+        let was_split = imp.panes.borrow().is_split();
+        let focus_was_secondary = self.focus_inside(imp.secondary_root.borrow().as_ref());
+        if !change(&mut imp.panes.borrow_mut()) {
+            return false;
+        }
+        let split = imp.panes.borrow().is_split();
+        if was_split && !split {
+            if let Some(root) = imp.secondary_root.borrow().clone() {
+                close_popups_in(root.upcast_ref());
+            }
+        }
+        let after: Vec<(PaneRole, Rc<Tab>)> = imp
+            .panes
+            .borrow()
+            .all()
+            .iter()
+            .map(|p| (p.role, p.active()))
+            .collect();
+        for (_, tab) in &before {
+            if tab.open.get() && !after.iter().any(|(_, t)| Rc::ptr_eq(t, tab)) {
+                self.leave_shown_tab(tab);
+            }
+        }
+        imp.reshaping.set(true);
+        self.apply_panes();
+        imp.reshaping.set(false);
+        self.mark_focused_pane();
+        let shown = imp.shown_tab();
+        self.core().borrow_mut().activate_tab(shown.id.raw());
+        self.sync_window_parts();
+        for (role, tab) in &after {
+            let unchanged = before.iter().any(|(r, t)| r == role && Rc::ptr_eq(t, tab));
+            if !unchanged {
+                self.with_tab(tab, || {
+                    self.refit_detail();
+                    if let Some(view) = tab.detail_view.borrow().as_ref() {
+                        view.request_visible_metadata();
+                    }
+                });
+            }
+        }
+        if let Some(btn) = imp.split_btn.borrow().as_ref() {
+            if split {
+                btn.add_css_class("active");
+            } else {
+                btn.remove_css_class("active");
+            }
+        }
+        if was_split != split {
+            self.decide_sidebar(true);
+            self.schedule_fold_decision();
+        }
+        let lost = gtk4::prelude::GtkWindowExt::focus(self).is_none_or(|f| !f.is_mapped());
+        match focus {
+            FocusAfter::Pane(role) => {
+                self.focus_pane(role);
+            }
+            FocusAfter::Keep if (focus_was_secondary && !split) || lost => {
+                let role = imp.panes.borrow().focused_role();
+                self.focus_pane(role);
+            }
+            FocusAfter::Keep => {}
+        }
+        tracing::debug!(
+            split,
+            focused = ?imp.panes.borrow().focused_role(),
+            primary = imp.panes.borrow().primary().len(),
+            secondary = imp.panes.borrow().secondary().map_or(0, |p| p.len()),
+            "pane: rearranged"
+        );
+        true
+    }
+
+    /// The widgets follow the pane model: each notebook holds its pane's
+    /// pages in order and shows its active tab; the secondary's notebook
+    /// sits in its slot while the window is split.
+    fn apply_panes(&self) {
+        let imp = self.imp();
+        let (primary, secondary) = {
+            let panes = imp.panes.borrow();
+            (panes.primary(), panes.secondary())
+        };
+        let slot = imp.secondary_slot.borrow().clone();
+        if let (Some(secondary), Some(slot)) = (&secondary, &slot) {
+            if secondary.notebook.borrow().is_none() {
+                let probe = self.build_notebook(secondary);
+                slot.append(&probe);
+            }
+        }
+        self.sync_pages(&primary);
+        if let Some(secondary) = &secondary {
+            self.sync_pages(secondary);
+        }
+        if let Some(slot) = &slot {
+            let keep: Option<gtk4::Widget> = secondary
+                .as_ref()
+                .and_then(|p| p.strip_probe.borrow().clone())
+                .map(Into::into);
+            let stale: Vec<gtk4::Widget> =
+                std::iter::successors(slot.first_child(), gtk4::Widget::next_sibling)
+                    .filter(|w| Some(w) != keep.as_ref())
+                    .collect();
+            for w in stale {
+                slot.remove(&w);
+            }
+        }
+        let shown_before = imp
+            .secondary_root
+            .borrow()
+            .as_ref()
+            .is_some_and(gtk4::prelude::WidgetExt::is_visible);
+        if let Some(root) = imp.secondary_root.borrow().as_ref() {
+            root.set_visible(secondary.is_some());
+        }
+        if secondary.is_some() && !shown_before {
+            self.apply_split_ratio_after_layout();
+        }
+    }
+
+    /// Brings `pane`'s notebook to the pane's tabs, in order, showing its
+    /// active tab. A page still in the other notebook leaves it first.
+    fn sync_pages(&self, pane: &Rc<Pane>) {
+        let Some(notebook) = pane.notebook.borrow().clone() else {
+            return;
+        };
+        let tabs = pane.tabs();
+        for i in (0..notebook.n_pages()).rev() {
+            let Some(child) = notebook.nth_page(Some(i)) else {
+                continue;
+            };
+            if !tabs
+                .iter()
+                .any(|t| t.page.borrow().as_ref() == Some(&child))
+            {
+                notebook.remove_page(Some(i));
+            }
+        }
+        for (i, tab) in tabs.iter().enumerate() {
+            if tab.page.borrow().is_none() {
+                self.build_tab_page(tab);
+            }
+            let (Some(page), Some(label)) =
+                (tab.page.borrow().clone(), tab.strip_entry.borrow().clone())
+            else {
+                continue;
+            };
+            let at = u32::try_from(i).ok();
+            match notebook.page_num(&page) {
+                Some(n) if Some(n) == at => {}
+                Some(_) => notebook.reorder_child(&page, at),
+                None => {
+                    if let Some(old) = owning_notebook(&page) {
+                        if let Some(n) = old.page_num(&page) {
+                            old.remove_page(Some(n));
+                        }
+                    }
+                    notebook.insert_page(&page, Some(&label), at);
+                    notebook.set_tab_reorderable(&page, true);
+                    notebook.page(&page).set_tab_expand(true);
+                }
+            }
+        }
+        super::tabs::sync_detachable(pane);
+        notebook.set_current_page(u32::try_from(pane.active_index()).ok());
+        self.sync_strip(pane);
+    }
+
+    /// `pane.split`: shows the secondary, or hides it when the window is
+    /// split.
+    pub(crate) fn toggle_split(&self) {
+        let split = self.imp().panes.borrow().is_split();
+        if split {
+            self.unsplit();
+        } else if self.imp().secondary_folded.replace(false) {
+            tracing::debug!("pane: Ctrl+P on the folded secondary, it stays hidden");
+        } else {
+            self.split();
+        }
+    }
+
+    /// Shows the secondary: its home tabs come back, or it opens with one
+    /// tab on the active tab's folder. It takes focus.
+    pub(crate) fn split(&self) -> bool {
+        self.imp().secondary_folded.set(false);
+        let Some(folder) = self.tab_folder(&self.imp().shown_tab()) else {
+            return false;
+        };
+        let fresh = Tab::new();
+        fresh.home.set(PaneRole::Secondary);
+        self.core()
+            .borrow_mut()
+            .open_tab(fresh.id.raw(), TabView::new(folder.clone()));
+        let used = std::cell::Cell::new(false);
+        let shown = self.reshape(
+            |p| {
+                p.show_secondary(None, || {
+                    used.set(true);
+                    Rc::clone(&fresh)
+                })
+                .is_some()
+            },
+            FocusAfter::Pane(PaneRole::Secondary),
+        );
+        if used.get() {
+            tracing::debug!(tab = fresh.id.raw(), "pane: secondary opens with a new tab");
+            self.start_tab(&fresh, folder, super::ViewKind::Detail, false);
+            self.focus_pane(PaneRole::Secondary);
+        } else {
+            self.core().borrow_mut().close_tab(fresh.id.raw());
+        }
+        if !shown {
+            tracing::debug!("pane: split refused, the primary would run empty");
+        }
+        shown
+    }
+
+    /// Hides the secondary: its tabs move behind the primary's keeping
+    /// their home; with focus in the secondary its shown tab stays in view.
+    pub(crate) fn unsplit(&self) -> bool {
+        self.imp().secondary_folded.set(false);
+        let keep_shown = self.focus_inside(self.imp().secondary_root.borrow().as_ref());
+        self.reshape(|p| p.hide_secondary(keep_shown).is_some(), FocusAfter::Keep)
+    }
+
+    /// Moves `tab` into the pane of `to` at `place`; focus follows it.
+    pub(crate) fn move_tab_to(&self, tab: &Rc<Tab>, to: PaneRole, place: Place) -> bool {
+        let moved = self.reshape(|p| p.move_tab(tab, to, place), FocusAfter::Pane(to));
+        tracing::debug!(tab = tab.id.raw(), to = ?to, ?place, moved, "tab: moved to the other pane");
+        if !moved {
+            // A refused drag leaves the page where GTK put it: bring it back.
+            let panes: Vec<Rc<Pane>> = self.imp().panes.borrow().all();
+            let reshaping = self.imp().reshaping.replace(true);
+            for pane in &panes {
+                self.sync_pages(pane);
+            }
+            self.imp().reshaping.set(reshaping);
+        }
+        moved
+    }
+
+    /// `tab.move-left` / `tab.move-right`: the focused pane's active tab to
+    /// the pane on that side, right of its active tab. A move towards a side
+    /// without a pane does nothing.
+    pub(crate) fn move_active_tab(&self, to: PaneRole) -> bool {
+        let pane = self.imp().pane();
+        if pane.role == to {
+            return false;
+        }
+        self.move_tab_to(&pane.active(), to, Place::AfterActive)
+    }
+
+    /// The tab menu's move: to the other pane, or to a new secondary.
+    pub(crate) fn move_tab_across(&self, tab: &Rc<Tab>) -> bool {
+        let Some(pane) = self.imp().panes.borrow().pane_of(tab) else {
+            return false;
+        };
+        let to = match pane.role {
+            PaneRole::Primary => PaneRole::Secondary,
+            PaneRole::Secondary => PaneRole::Primary,
+        };
+        self.move_tab_to(tab, to, Place::AfterActive)
+    }
+
+    fn watch_pane_divider(&self, split: &gtk4::Paned) {
+        let watch = gtk4::EventControllerLegacy::new();
+        watch.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let win = self.downgrade();
+        watch.connect_event(move |c, event| {
+            let Some(win) = win.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            use gtk4::gdk::EventType;
+            match event.event_type() {
+                EventType::ButtonPress | EventType::TouchBegin
+                    if super::press_on_own_handle(c, event) =>
+                {
+                    win.imp().pane_divider_held.set(true);
+                    tracing::debug!("pane: divider held");
+                }
+                EventType::ButtonRelease | EventType::TouchEnd | EventType::TouchCancel
+                    if win.imp().pane_divider_held.replace(false) =>
+                {
+                    if let Some(paned) = c.widget().and_downcast::<gtk4::Paned>() {
+                        win.note_split_ratio(&paned);
+                    }
+                }
+                _ => {}
+            }
+            glib::Propagation::Proceed
+        });
+        split.add_controller(watch);
+    }
+
+    /// A divider the user moved sets the ratio both panes keep.
+    fn note_split_ratio(&self, paned: &gtk4::Paned) {
+        let room = paned.width() - super::split_handle_px(paned);
+        if room <= 0 {
+            return;
+        }
+        let ratio = (f64::from(paned.position()) / f64::from(room)).clamp(0.05, 0.95);
+        self.imp().split_ratio.set(ratio);
+        tracing::debug!(ratio, "pane: divider set by the user");
+    }
+
+    /// Puts the divider at the user's ratio once the split view has its
+    /// width.
+    pub(super) fn apply_split_ratio_after_layout(&self) {
+        let Some(paned) = self.imp().pane_split.borrow().clone() else {
+            return;
+        };
+        let win = self.downgrade();
+        let frames = std::cell::Cell::new(0);
+        paned.add_tick_callback(move |paned, _| {
+            frames.set(frames.get() + 1);
+            if paned.width() <= 0 && frames.get() < 10 {
+                return glib::ControlFlow::Continue;
+            }
+            if let Some(win) = win.upgrade() {
+                win.apply_split_ratio();
+            }
+            glib::ControlFlow::Break
+        });
+    }
+
+    /// Puts the divider at the user's ratio of the panes' width.
+    pub(super) fn apply_split_ratio(&self) {
+        let imp = self.imp();
+        if imp.pane_divider_held.get() || !imp.panes.borrow().is_split() {
+            return;
+        }
+        let Some(paned) = imp.pane_split.borrow().clone() else {
+            return;
+        };
+        let room = paned.width() - super::split_handle_px(&paned);
+        if room <= 0 {
+            return;
+        }
+        #[allow(clippy::cast_possible_truncation)] // a share of a pixel width
+        let pos = (imp.split_ratio.get() * f64::from(room)).round() as i32;
+        if paned.position() != pos {
+            paned.set_position(pos);
+        }
+    }
+
+    /// The panes for the Wayland suites: whether the window is split, which
+    /// pane is focused and each pane's tabs.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn validation_panes(&self) -> serde_json::Value {
+        let panes = self.imp().panes.borrow();
+        let pane_json = |pane: &Rc<Pane>| {
+            let rect = pane
+                .strip_probe
+                .borrow()
+                .as_ref()
+                .and_then(|p| p.compute_bounds(self))
+                .map(|b| serde_json::json!([b.x(), b.y(), b.width(), b.height()]));
+            serde_json::json!({
+                "tabs": pane.tabs().iter().map(|t| serde_json::json!({
+                    "id": t.id.raw(),
+                    "path": t.dir_model.current_path(),
+                    "home": format!("{:?}", t.home.get()),
+                    "detachable": pane.notebook.borrow().as_ref().zip(t.page.borrow().clone())
+                        .is_some_and(|(nb, page)| nb.tab_is_detachable(&page)),
+                })).collect::<Vec<_>>(),
+                "active": pane.active_index(),
+                "accent": pane.notebook.borrow().as_ref().is_some_and(|nb| nb.has_css_class("focused-pane")),
+                "strip_shown": pane.notebook.borrow().as_ref().is_some_and(gtk4::Notebook::shows_tabs),
+                "pages": pane.notebook.borrow().as_ref().map_or(0, gtk4::Notebook::n_pages),
+                "rect": rect,
+            })
+        };
+        let split_pos = self
+            .imp()
+            .pane_split
+            .borrow()
+            .as_ref()
+            .map(|p| (p.position(), p.width()));
+        let mut popovers = 0_u32;
+        let mut stack: Vec<gtk4::Widget> = vec![self.clone().upcast()];
+        while let Some(w) = stack.pop() {
+            if w.is::<gtk4::Popover>() && w.is_mapped() {
+                popovers += 1;
+            }
+            stack.extend(std::iter::successors(
+                w.first_child(),
+                gtk4::Widget::next_sibling,
+            ));
+        }
+        serde_json::json!({
+            "popovers": popovers,
+            "split": panes.is_split(),
+            "focused": format!("{:?}", panes.focused_role()),
+            "primary": pane_json(&panes.primary()),
+            "secondary": panes.secondary().as_ref().map(pane_json),
+            "folded": self.imp().secondary_folded.get(),
+            "preview_folded": self.imp().preview_folded.get(),
+            "folds": self.imp().folds.borrow().clone(),
+            "need": self.fold_widths().map(|w| w.need),
+            "avail": self.fold_widths().map(|w| w.avail),
+            "divider": split_pos,
+            "ratio": self.imp().split_ratio.get(),
+            "secondary_root_visible": self.imp().secondary_root.borrow().as_ref().is_some_and(gtk4::prelude::WidgetExt::is_visible),
+        })
+    }
+}
+
+impl DrakeWindow {
+    fn file_view_width(&self) -> i32 {
+        self.imp()
+            .file_view_probe
+            .borrow()
+            .as_ref()
+            .map_or(0, super::width_probe::WidthProbe::last_width)
+    }
+
+    fn theater_on(&self) -> bool {
+        #[cfg(feature = "preview-rich")]
+        {
+            self.imp()
+                .preview_panel
+                .borrow()
+                .as_ref()
+                .is_some_and(super::preview::PreviewPanel::theater_on)
+        }
+        #[cfg(not(feature = "preview-rich"))]
+        {
+            false
+        }
+    }
+
+    /// Something is still moving: a divider is held, the sidebar slides or
+    /// has not taken its first decision, or a preview drag is pending.
+    fn fold_holds(&self) -> bool {
+        let imp = self.imp();
+        imp.preview_divider_held.get()
+            || imp.pane_divider_held.get()
+            || imp.sidebar_dragging.get()
+            || imp.sidebar_slide.borrow().is_some()
+            || !imp.sidebar_slide_ready.get()
+            || imp.preview_width_debounce.borrow().is_some()
+    }
+
+    /// Takes the next folding decision once the widths have stopped moving
+    /// for a few frames and nothing is held: never mid-slide.
+    pub(super) fn schedule_fold_decision(&self) {
+        let imp = self.imp();
+        let wanted =
+            imp.panes.borrow().is_split() || imp.secondary_folded.get() || imp.preview_folded.get();
+        if !wanted || imp.fold_settle.borrow().is_some() {
+            return;
+        }
+        let last = std::cell::Cell::new((-1, -1));
+        let stable = std::cell::Cell::new(0_u32);
+        let id = self.add_tick_callback(move |win, _| {
+            if win.theater_on() {
+                win.imp().fold_settle.borrow_mut().take();
+                return glib::ControlFlow::Break;
+            }
+            let now = (win.file_view_width(), win.preview_row_width().unwrap_or(0));
+            if win.fold_holds() || now != last.get() || now.0 <= 0 {
+                last.set(now);
+                stable.set(0);
+                return glib::ControlFlow::Continue;
+            }
+            stable.set(stable.get() + 1);
+            if stable.get() < crate::tuning::tabs::FOLD_STABLE_FRAMES {
+                return glib::ControlFlow::Continue;
+            }
+            win.imp().fold_settle.borrow_mut().take();
+            win.decide_folds();
+            glib::ControlFlow::Break
+        });
+        *imp.fold_settle.borrow_mut() = Some(id);
+    }
+
+    /// The widths a folding decision is taken on; `None` before the file
+    /// lists have a width.
+    pub(super) fn fold_widths(&self) -> Option<super::fold::Widths> {
+        let imp = self.imp();
+        let file_view = self.file_view_width();
+        let row = self.preview_row_width()?;
+        if file_view <= 0 {
+            return None;
+        }
+        let sidebar = imp
+            .sidebar_paned
+            .borrow()
+            .as_ref()
+            .filter(|p| p.start_child().is_some_and(|s| s.is_visible()))
+            .map_or(0, |p| p.position() + super::split_handle_px(p));
+        let paned = self.preview_paned_in_use();
+        #[allow(clippy::cast_possible_truncation)] // a share of a pixel width
+        let preview = match &paned {
+            Some(p) => p.width() - p.position(),
+            None => {
+                (super::preview_width::share() * f64::from(row)).round() as i32
+                    + imp
+                        .preview_paned
+                        .borrow()
+                        .as_ref()
+                        .map_or(5, super::split_handle_px)
+            }
+        };
+        let split = imp.panes.borrow().is_split();
+        let need = if split {
+            self.min_file_view()
+        } else {
+            let primary = imp.panes.borrow().primary();
+            let chrome = Self::pane_chrome(&primary);
+            let returning = imp.panes.borrow().returning().into_iter().next();
+            let second = match returning {
+                Some(tab) => Self::tab_min(&tab, chrome),
+                None => crate::config::get().sidebar.min_file_view_px,
+            };
+            Self::pane_min(&primary)
+                .saturating_add(second)
+                .saturating_add(self.split_handle())
+        };
+        Some(super::fold::Widths {
+            split,
+            secondary_folded: imp.secondary_folded.get(),
+            preview_shown: paned.is_some(),
+            preview_folded: imp.preview_folded.get(),
+            avail: file_view + sidebar,
+            preview,
+            need,
+            slack: crate::tuning::tabs::UNFOLD_SLACK_PX,
+        })
+    }
+
+    #[cfg_attr(not(feature = "test-hooks"), allow(clippy::unused_self))]
+    fn note_fold(&self, what: &'static str) {
+        tracing::debug!(what, "pane: fold step");
+        #[cfg(feature = "test-hooks")]
+        self.imp().folds.borrow_mut().push(what);
+    }
+
+    /// One folding step on settled widths; the next follows once the widths
+    /// it changes have settled.
+    fn decide_folds(&self) {
+        let Some(w) = self.fold_widths() else {
+            return;
+        };
+        let row = self.preview_row_width().unwrap_or(0);
+        let cause = if self.imp().fold_row_width.replace(row) == row {
+            super::fold::Cause::Preview
+        } else {
+            super::fold::Cause::Window
+        };
+        let step = super::fold::decide(w, cause);
+        tracing::debug!(?w, ?cause, ?step, "pane: fold decision");
+        match step {
+            super::fold::Step::Stay => self.apply_split_ratio(),
+            super::fold::Step::FoldPreview => {
+                self.toggle_preview();
+                self.imp().preview_folded.set(true);
+                self.note_fold("fold-preview");
+            }
+            super::fold::Step::UnfoldPreview => {
+                self.toggle_preview();
+                self.note_fold("unfold-preview");
+            }
+            super::fold::Step::FoldSecondary => {
+                let keep_shown = self.focus_inside(self.imp().secondary_root.borrow().as_ref());
+                if self.reshape(|p| p.hide_secondary(keep_shown).is_some(), FocusAfter::Keep) {
+                    self.imp().secondary_folded.set(true);
+                    self.note_fold("fold-secondary");
+                }
+            }
+            super::fold::Step::UnfoldSecondary => {
+                if self.split() {
+                    self.note_fold("unfold-secondary");
+                } else {
+                    self.imp().secondary_folded.set(false);
+                }
+            }
+        }
+    }
+}

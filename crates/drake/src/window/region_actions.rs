@@ -150,14 +150,7 @@ impl DrakeWindow {
     }
 
     fn enter_file_view(&self) {
-        let node = self
-            .imp()
-            .regions
-            .borrow()
-            .iter()
-            .find(|r| r.name() == "file-view")
-            .cloned();
-        if let Some(node) = node {
+        if let Some(node) = self.focused_pane_region() {
             node.enter(true);
         }
     }

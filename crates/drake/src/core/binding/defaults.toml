@@ -43,6 +43,9 @@
 "tab.go-last" = ["Alt+9"]
 "tab.duplicate" = []
 "tab.close-others" = []
+"tab.move-left" = ["Alt+Shift+Left"]
+"tab.move-right" = ["Alt+Shift+Right"]
+"pane.split" = ["Ctrl+P"]
 "focus.tabs" = ["Alt+K"]
 "media.play-pause" = ["space"]
 # Mode transitions: one action per edge, each with its

@@ -353,7 +353,11 @@ impl DrakeWindow {
             }
             "confirm.control" => yes(self.focus_widget_class() == WidgetClass::Button),
             "tab.new" => yes(not_text && !self.popup_open() && self.new_tab_folder().is_some()),
-            action if action.starts_with("tab.") || action == "focus.tabs" => {
+            action
+                if action.starts_with("tab.")
+                    || action == "focus.tabs"
+                    || action == "pane.split" =>
+            {
                 yes(not_text && !self.popup_open())
             }
             "region.up" | "region.down" | "region.left" | "region.right" => {
@@ -716,16 +720,30 @@ impl DrakeWindow {
                 true
             }
             // binding: region.up / region.down / region.left / region.right (window) — spatial region moves
-            "region.up" => super::focus::spatial_move(self, &regions(), super::focus::Arrow::Up),
-            "region.down" => {
-                super::focus::spatial_move(self, &regions(), super::focus::Arrow::Down)
-            }
-            "region.left" => {
-                super::focus::spatial_move(self, &regions(), super::focus::Arrow::Left)
-            }
-            "region.right" => {
-                super::focus::spatial_move(self, &regions(), super::focus::Arrow::Right)
-            }
+            "region.up" => super::focus::spatial_move(
+                self,
+                &regions(),
+                super::focus::Arrow::Up,
+                self.focused_pane_name(),
+            ),
+            "region.down" => super::focus::spatial_move(
+                self,
+                &regions(),
+                super::focus::Arrow::Down,
+                self.focused_pane_name(),
+            ),
+            "region.left" => super::focus::spatial_move(
+                self,
+                &regions(),
+                super::focus::Arrow::Left,
+                self.focused_pane_name(),
+            ),
+            "region.right" => super::focus::spatial_move(
+                self,
+                &regions(),
+                super::focus::Arrow::Right,
+                self.focused_pane_name(),
+            ),
             // binding: tab.new (window) — the folder the focused region names, in a new tab
             "tab.new" => match self.new_tab_folder() {
                 Some(folder) => {
@@ -749,6 +767,14 @@ impl DrakeWindow {
             }
             "tab.close-others" => {
                 self.close_other_tabs(&self.imp().shown_tab());
+                true
+            }
+            // binding: tab.move-left / tab.move-right (window) — the focused pane's active tab to the pane on that side
+            "tab.move-left" => self.move_active_tab(super::pane::PaneRole::Primary),
+            "tab.move-right" => self.move_active_tab(super::pane::PaneRole::Secondary),
+            // binding: pane.split (window) — show or hide the secondary pane
+            "pane.split" => {
+                self.toggle_split();
                 true
             }
             // binding: tab.next / tab.previous (window) — wrapping

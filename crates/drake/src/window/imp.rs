@@ -122,8 +122,34 @@ pub struct DrakeWindow {
     /// result bound to one tab acts on that tab even while another is shown.
     pub acting: RefCell<Vec<Rc<super::pane::Tab>>>,
     pub closed_tabs: RefCell<Vec<super::pane::ClosedTab>>,
-    /// Whether focus was in the file list when the strip began a switch.
-    pub switch_from_list: Cell<bool>,
+    /// The two panes side by side, each pane's region root (its border,
+    /// ring and binding scope), and the box the secondary's strip and pages
+    /// sit in while the window is split.
+    pub pane_split: RefCell<Option<gtk4::Paned>>,
+    pub primary_root: RefCell<Option<gtk4::Overlay>>,
+    pub secondary_root: RefCell<Option<gtk4::Overlay>>,
+    pub secondary_slot: RefCell<Option<gtk4::Box>>,
+    /// True while the panes are rearranged: the notebooks' own signals then
+    /// change nothing, the rearrangement settles every pane itself.
+    pub reshaping: Cell<bool>,
+    /// The primary's share of the two panes' width, as the user last set it
+    /// by dragging the divider between them.
+    pub split_ratio: Cell<f64>,
+    /// Whether a press on the panes' own divider holds it.
+    pub pane_divider_held: Cell<bool>,
+    /// The secondary is hidden for lack of space and comes back with room.
+    pub secondary_folded: Cell<bool>,
+    /// The preview is hidden for lack of space beside two panes and comes
+    /// back with room.
+    pub preview_folded: Cell<bool>,
+    /// The row's width at the last folding decision: a change says the
+    /// window, not the preview, made the panes narrower.
+    pub fold_row_width: Cell<i32>,
+    #[cfg(feature = "test-hooks")]
+    pub folds: RefCell<Vec<&'static str>>,
+    /// The pending decision on folding or unfolding the secondary, taken
+    /// once the widths have stopped moving.
+    pub fold_settle: RefCell<Option<gtk4::TickCallbackId>>,
 
     pub core: RefCell<Option<Rc<RefCell<WindowCore>>>>,
 
@@ -132,6 +158,7 @@ pub struct DrakeWindow {
     pub up_btn: RefCell<Option<gtk4::Button>>,
     pub view_btn: RefCell<Option<gtk4::Button>>,
     pub flat_btn: RefCell<Option<gtk4::Button>>,
+    pub split_btn: RefCell<Option<gtk4::Button>>,
     pub preview_btn: RefCell<Option<gtk4::Button>>,
     pub preview_paned: RefCell<Option<gtk4::Paned>>,
     pub preview_panel: RefCell<Option<super::preview::PreviewPanel>>,
@@ -243,7 +270,19 @@ impl Default for DrakeWindow {
             panes: RefCell::default(),
             acting: RefCell::new(Vec::new()),
             closed_tabs: RefCell::new(Vec::new()),
-            switch_from_list: Cell::new(false),
+            pane_split: RefCell::new(None),
+            primary_root: RefCell::new(None),
+            secondary_root: RefCell::new(None),
+            secondary_slot: RefCell::new(None),
+            reshaping: Cell::new(false),
+            split_ratio: Cell::new(0.5),
+            pane_divider_held: Cell::new(false),
+            secondary_folded: Cell::new(false),
+            preview_folded: Cell::new(false),
+            fold_row_width: Cell::new(0),
+            #[cfg(feature = "test-hooks")]
+            folds: RefCell::new(Vec::new()),
+            fold_settle: RefCell::new(None),
             core: RefCell::new(None),
 
             back_btn: RefCell::new(None),
@@ -251,6 +290,7 @@ impl Default for DrakeWindow {
             up_btn: RefCell::new(None),
             view_btn: RefCell::new(None),
             flat_btn: RefCell::new(None),
+            split_btn: RefCell::new(None),
             preview_btn: RefCell::new(None),
             preview_paned: RefCell::new(None),
             preview_panel: RefCell::new(None),
@@ -360,9 +400,16 @@ impl DrakeWindow {
     }
 
     /// Whether the tab code acts on is the one the window's shared parts
-    /// (header, preview, status, focus) work for.
-    pub fn acting_is_shown(&self) -> bool {
+    /// (header, preview, status, search line) work for: the focused pane's
+    /// active tab.
+    pub fn acting_drives_window(&self) -> bool {
         Rc::ptr_eq(&self.tab(), &self.shown_tab())
+    }
+
+    /// Whether the tab code acts on is on screen, the active tab of either
+    /// pane: it may take focus and fit its columns.
+    pub fn acting_is_visible(&self) -> bool {
+        self.panes.borrow().is_visible(&self.tab())
     }
 }
 

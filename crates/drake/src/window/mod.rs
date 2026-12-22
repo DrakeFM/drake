@@ -5,6 +5,7 @@ mod bulk;
 mod col_widths;
 mod command_line;
 pub mod focus;
+mod fold;
 pub mod jobs_bar;
 mod key_router;
 pub mod keys;
@@ -28,6 +29,7 @@ pub mod shelf;
 mod shelf_height;
 pub mod sidebar;
 mod sidebar_slide;
+mod split;
 mod trash_end;
 #[cfg(feature = "test-hooks")]
 mod validation;
@@ -482,6 +484,16 @@ fn press_on_own_handle(c: &gtk4::EventControllerLegacy, event: &gtk4::gdk::Event
         )
         .is_some_and(|w| w.type_().name() == "GtkPanedHandle" && w.parent().as_ref() == Some(&p))
     })
+}
+
+/// The width of a paned's handle, from its separator.
+fn split_handle_px(paned: &gtk4::Paned) -> i32 {
+    use gtk4::prelude::*;
+    std::iter::successors(paned.first_child(), gtk4::Widget::next_sibling)
+        .find(|w| w.type_().name() == "GtkPanedHandle")
+        .map(|h| h.width())
+        .filter(|w| *w > 0)
+        .unwrap_or(5)
 }
 
 fn grab_first_selectable_row(list: &gtk4::Widget) -> bool {
@@ -1278,6 +1290,24 @@ impl DrakeWindow {
         flat_btn.set_action_name(Some("win.toggle-flat"));
         header.append(&flat_btn);
 
+        let split_btn = gtk4::Button::from_icon_name("view-dual-symbolic");
+        split_btn.set_tooltip_text(Some(&match crate::window::keys::hint("pane.split", "") {
+            Some(chord) => format!("{} ({chord})", strings::LBL_SPLIT_VIEW_TIP),
+            None => strings::LBL_SPLIT_VIEW_TIP.to_string(),
+        }));
+        split_btn.add_css_class("flat");
+        split_btn.add_css_class("drake-split-toggle");
+        {
+            let win = self.downgrade();
+            split_btn.connect_clicked(move |_| {
+                if let Some(win) = win.upgrade() {
+                    win.toggle_split();
+                }
+            });
+        }
+        header.append(&split_btn);
+        *self.imp().split_btn.borrow_mut() = Some(split_btn);
+
         let preview_btn = gtk4::Button::from_icon_name("video-display-symbolic");
         preview_btn.set_tooltip_text(Some("Preview"));
         preview_btn.add_css_class("flat");
@@ -1553,19 +1583,14 @@ impl DrakeWindow {
 
         let file_area = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
 
-        let pane_root = self.build_notebook(&self.imp().pane());
-        let first = self.imp().tab();
-        self.add_tab_page(&first, None);
-        self.setup_list_actions();
-        let file_overlay = self.setup_file_view_region(&pane_root);
         let jobs_overlay = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         jobs_overlay.add_css_class("jobs-overlay");
         jobs_overlay.set_valign(gtk4::Align::End);
         jobs_overlay.set_halign(gtk4::Align::Fill);
         jobs_overlay.set_can_target(true);
-        file_overlay.add_overlay(&jobs_overlay);
+        let panes_host = self.build_panes(&jobs_overlay);
 
-        file_area.append(&file_overlay);
+        file_area.append(&panes_host);
 
         let bottom_bar = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         bottom_bar.add_css_class("bottom-bar");
@@ -2005,43 +2030,6 @@ impl DrakeWindow {
         });
 
         self.build_region_ring();
-    }
-
-    fn setup_file_view_region(&self, pane_root: &impl IsA<gtk4::Widget>) -> gtk4::Overlay {
-        let (overlay, ring) = crate::window::focus::ring_wrap(pane_root);
-        crate::window::focus::mark_region(&overlay, "file-view");
-        self.register_binding_scope(&overlay, "file-view");
-        {
-            let press = gtk4::GestureClick::new();
-            press.set_button(0);
-            press.set_propagation_phase(gtk4::PropagationPhase::Capture);
-            let win = self.downgrade();
-            let root = overlay.downgrade();
-            press.connect_pressed(move |_, _, _, _| {
-                let (Some(win), Some(root)) = (win.upgrade(), root.upgrade()) else {
-                    return;
-                };
-                let focus = gtk4::prelude::GtkWindowExt::focus(&win);
-                if !focus.is_some_and(|f| f.is_ancestor(&root)) {
-                    tracing::debug!("file view: click takes focus back");
-                    win.grab_active_view_focus();
-                }
-            });
-            overlay.add_controller(press);
-        }
-        {
-            let win = self.downgrade();
-            let node = crate::window::focus::RegionNode::new(
-                "file-view",
-                overlay.clone().upcast(),
-                ring,
-                false,
-                Box::new(move || win.upgrade().is_some_and(|w| w.grab_active_view_focus())),
-                Box::new(|| true),
-            );
-            self.imp().regions.borrow_mut().push(node);
-        }
-        overlay
     }
 
     fn unselect_if_view_empty_space(&self, scroll: &gtk4::ScrolledWindow, sx: f64, sy: f64) {
@@ -2858,7 +2846,7 @@ impl DrakeWindow {
             .flat_btn
             .borrow()
             .as_ref()
-            .filter(|_| self.imp().acting_is_shown())
+            .filter(|_| self.imp().acting_drives_window())
         {
             if on {
                 btn.add_css_class("active");
@@ -2922,7 +2910,7 @@ impl DrakeWindow {
             .view_btn
             .borrow()
             .as_ref()
-            .filter(|_| self.imp().acting_is_shown())
+            .filter(|_| self.imp().acting_drives_window())
         {
             match kind {
                 ViewKind::Detail => btn.set_icon_name("view-grid-symbolic"),
@@ -3058,14 +3046,16 @@ impl DrakeWindow {
                 .map_or(0, gtk4::prelude::WidgetExt::width);
             self.apply_preview_width_after_relayout(theater_width);
         }
-        let target = if on { "preview" } else { "file-view" };
-        let node = self
-            .imp()
-            .regions
-            .borrow()
-            .iter()
-            .find(|r| r.name() == target)
-            .cloned();
+        let node = if on {
+            self.imp()
+                .regions
+                .borrow()
+                .iter()
+                .find(|r| r.name() == "preview")
+                .cloned()
+        } else {
+            self.focused_pane_region()
+        };
         if let Some(node) = node {
             node.enter(!on);
         }
@@ -3320,38 +3310,80 @@ impl DrakeWindow {
             .borrow()
             .as_ref()
             .map_or(0, width_probe::WidthProbe::last_width);
-        if imp.tab().current_view.get() == ViewKind::Thumb {
+        if !imp.panes.borrow().is_split() && imp.tab().current_view.get() == ViewKind::Thumb {
             if let Some(view) = imp.tab().thumbnail_view.borrow().as_ref() {
                 view.prepare_width(file_view);
             }
         }
         self.decide_sidebar_for_width(file_view);
         self.refit_detail();
+        self.schedule_fold_decision();
     }
 
+    /// The width the file lists need: the shown pane's minimum, or both
+    /// panes' and their divider while the window is split.
     fn min_file_view(&self) -> i32 {
-        let configured = crate::config::get().sidebar.min_file_view_px;
-        let imp = self.imp();
-        if configured == 0 || imp.tab().current_view.get() != ViewKind::Detail {
-            return configured;
-        }
-        let tab = imp.tab();
-        let view_ref = tab.detail_view.borrow();
-        let Some(view) = view_ref.as_ref() else {
-            return configured;
+        let (primary, secondary) = {
+            let panes = self.imp().panes.borrow();
+            (panes.primary(), panes.secondary())
         };
-        let file_view = imp
-            .file_view_probe
+        let first = Self::pane_min(&primary);
+        match secondary {
+            Some(secondary) => first
+                .saturating_add(Self::pane_min(&secondary))
+                .saturating_add(self.split_handle()),
+            None => first,
+        }
+    }
+
+    /// The width the divider between the panes takes.
+    fn split_handle(&self) -> i32 {
+        self.imp()
+            .pane_split
+            .borrow()
+            .as_ref()
+            .map_or(5, split_handle_px)
+    }
+
+    /// The width `pane`'s list needs: the configured minimum, raised in the
+    /// detail view to what its columns require.
+    fn pane_min(pane: &pane::Pane) -> i32 {
+        Self::tab_min(&pane.active(), Self::pane_chrome(pane))
+    }
+
+    /// What `pane` takes around its list's body (scrollbar, borders),
+    /// measured on its shown list.
+    fn pane_chrome(pane: &pane::Pane) -> i32 {
+        let width = pane
+            .strip_probe
             .borrow()
             .as_ref()
             .map_or(0, width_probe::WidthProbe::last_width);
-        let body = view.body_width();
-        let chrome = if file_view > 0 && body > 0 {
-            (file_view - body).max(0)
+        let body = pane
+            .active()
+            .detail_view
+            .borrow()
+            .as_ref()
+            .map_or(0, views::detail::DetailView::body_width);
+        if width > 0 && body > 0 {
+            (width - body).max(0)
         } else {
             0
-        };
-        configured.max(view.required_width() + chrome)
+        }
+    }
+
+    /// The width `tab`'s list needs with `chrome` px around its body.
+    fn tab_min(tab: &pane::Tab, chrome: i32) -> i32 {
+        let configured = crate::config::get().sidebar.min_file_view_px;
+        if configured == 0 || tab.current_view.get() != ViewKind::Detail {
+            return configured;
+        }
+        tab.detail_view
+            .borrow()
+            .as_ref()
+            .map_or(configured, |view| {
+                configured.max(view.required_width() + chrome)
+            })
     }
 
     fn layout_pending(&self) -> bool {
@@ -3652,6 +3684,7 @@ impl DrakeWindow {
     }
 
     pub fn toggle_preview(&self) {
+        self.imp().preview_folded.set(false);
         let paned_ref = self.imp().preview_paned.borrow();
         let panel_ref = self.imp().preview_panel.borrow();
         let (Some(paned), Some(panel)) = (paned_ref.as_ref(), panel_ref.as_ref()) else {
@@ -3771,7 +3804,7 @@ impl DrakeWindow {
     }
 
     fn preview_path(&self, path: Option<&std::path::Path>) {
-        if !self.imp().acting_is_shown() {
+        if !self.imp().acting_drives_window() {
             return;
         }
         let panel_ref = self.imp().preview_panel.borrow();
@@ -3825,7 +3858,9 @@ impl DrakeWindow {
     }
 
     fn queue_preview_refresh(&self) {
-        if !self.imp().acting_is_shown() || self.imp().preview_refresh_debounce.borrow().is_some() {
+        if !self.imp().acting_drives_window()
+            || self.imp().preview_refresh_debounce.borrow().is_some()
+        {
             return;
         }
         let Some(path) = self.imp().last_preview_path.borrow().clone() else {
@@ -5810,7 +5845,7 @@ impl DrakeWindow {
         });
         self.arm_watch(path);
         self.update_strip_label();
-        if self.imp().acting_is_shown() {
+        if self.imp().acting_drives_window() {
             if let Some(pb) = self.imp().path_bar.borrow().as_ref() {
                 pb.exit_edit_mode();
             }
@@ -5883,7 +5918,7 @@ impl DrakeWindow {
             });
         }
 
-        if self.imp().acting_is_shown() {
+        if self.imp().acting_drives_window() {
             self.show_tab_location(path);
         }
     }
@@ -5998,7 +6033,7 @@ impl DrakeWindow {
             };
             if win.git_slot(slot) != id
                 || win.imp().tab().dir_model.current_path() != dir
-                || (slot == GitSlot::Label && !win.imp().acting_is_shown())
+                || (slot == GitSlot::Label && !win.imp().acting_drives_window())
             {
                 tracing::debug!(what = perf_label, dir = %dir.display(), "git: stale result dropped");
                 return;
@@ -6094,7 +6129,7 @@ impl DrakeWindow {
     }
 
     fn start_pending_rename_after_listing(&self) {
-        if !self.imp().acting_is_shown() {
+        if !self.imp().acting_is_visible() {
             return;
         }
         let cur = self.imp().tab().dir_model.current_path();
@@ -6956,7 +6991,7 @@ impl DrakeWindow {
     }
 
     fn focus_active_view(&self, idx: u32) {
-        if !self.imp().acting_is_shown() {
+        if !self.imp().acting_is_visible() {
             tracing::debug!(idx, "focus_active_view: the tab is not shown; no focus");
             return;
         }
@@ -6994,7 +7029,7 @@ impl DrakeWindow {
             let Some(_acting) = win.enter(&tab_ref) else {
                 return glib::ControlFlow::Break;
             };
-            if !win.imp().acting_is_shown() {
+            if !win.imp().acting_is_visible() {
                 return glib::ControlFlow::Break;
             }
             attempts.set(attempts.get() + 1);
@@ -7027,7 +7062,7 @@ impl DrakeWindow {
     }
 
     pub(crate) fn grab_active_view_focus(&self) -> bool {
-        if !self.imp().acting_is_shown() {
+        if !self.imp().acting_is_visible() {
             return false;
         }
         match self.imp().tab().current_view.get() {
@@ -7053,7 +7088,13 @@ impl DrakeWindow {
     }
 
     fn build_region_ring(&self) {
-        const ORDER: [&str; 4] = ["file-view", "preview", "header", "sidebar"];
+        const ORDER: [&str; 5] = [
+            "file-view",
+            "file-view-secondary",
+            "preview",
+            "header",
+            "sidebar",
+        ];
         let mut ordered = Vec::with_capacity(ORDER.len());
         {
             let regions = self.imp().regions.borrow();
@@ -7825,7 +7866,7 @@ impl DrakeWindow {
     }
 
     fn update_status(&self, total: u32, selected: u32) {
-        if self.has_active_status_message() || !self.imp().acting_is_shown() {
+        if self.has_active_status_message() || !self.imp().acting_drives_window() {
             return;
         }
         let selected = self.recursive_marks_len().map_or(selected, |n| {

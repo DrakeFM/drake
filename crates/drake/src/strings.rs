@@ -192,6 +192,7 @@ pub fn type_label(mime: &str, name: &str) -> String {
 
 pub const LBL_PREVIEW_LINE_NUMBERS: &str = "#";
 pub const LBL_FLAT_VIEW_TIP: &str = "Flat view — every file in this folder and its subfolders";
+pub const LBL_SPLIT_VIEW_TIP: &str = "Split view";
 pub const LBL_PREVIEW_LINE_NUMBERS_TIP: &str = "Toggle line numbers";
 pub const MSG_PREVIEW_EXTERNAL_LINKS_OFF: &str =
     "External links are off: set external_links = true under [preview] in drake.toml";

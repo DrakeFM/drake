@@ -286,6 +286,22 @@ fn silence_notebook_keys(notebook: &gtk4::Notebook) {
     }
 }
 
+/// Every tab of `pane` can be dragged to the other pane, except the
+/// primary's only tab, which never leaves.
+pub(super) fn sync_detachable(pane: &Rc<Pane>) {
+    let Some(notebook) = pane.notebook.borrow().clone() else {
+        return;
+    };
+    let pinned = pane.role == super::pane::PaneRole::Primary && pane.len() < 2;
+    for tab in pane.tabs() {
+        if let Some(page) = tab.page.borrow().as_ref() {
+            if notebook.page_num(page).is_some() {
+                notebook.set_tab_detachable(page, !pinned);
+            }
+        }
+    }
+}
+
 /// The name a tab shows: the folder's own name, or the whole path for the
 /// root.
 pub(crate) fn tab_title(path: &Path) -> String {
@@ -301,7 +317,6 @@ impl DrakeWindow {
     pub(super) fn build_notebook(&self, pane: &Rc<Pane>) -> super::width_probe::WidthProbe {
         let notebook = gtk4::Notebook::new();
         notebook.add_css_class("drake-tabs");
-        notebook.add_css_class("focused-pane");
         notebook.set_show_border(false);
         notebook.set_scrollable(true);
         notebook.set_hexpand(true);
@@ -351,12 +366,14 @@ impl DrakeWindow {
                 let (Some(win), Some(pane)) = (win.upgrade(), weak_pane.upgrade()) else {
                     return;
                 };
+                if win.imp().reshaping.get() {
+                    return;
+                }
                 let strip = gtk4::prelude::GtkWindowExt::focus(&win)
                     .is_some_and(|f| f == *nb.upcast_ref::<gtk4::Widget>());
-                win.imp()
-                    .switch_from_list
-                    .set(!strip && win.focus_is_in_file_view());
                 let old = pane.active();
+                let from_list = !strip && win.with_tab(&old, || win.focus_is_in_file_view());
+                pane.switch_from_list.set(from_list);
                 win.leave_shown_tab(&old);
             });
         }
@@ -367,9 +384,22 @@ impl DrakeWindow {
                 let (Some(win), Some(pane)) = (win.upgrade(), weak_pane.upgrade()) else {
                     return;
                 };
+                if win.imp().reshaping.get() {
+                    return;
+                }
                 let Some(child) = nb.nth_page(nb.current_page()) else {
                     return;
                 };
+                let old = pane.active();
+                let detached = old
+                    .page
+                    .borrow()
+                    .as_ref()
+                    .is_none_or(|p| nb.page_num(p).is_none());
+                if detached {
+                    // A tab dragged out of this strip: the move settles both panes.
+                    return;
+                }
                 let Some(new) = pane
                     .tabs()
                     .into_iter()
@@ -377,22 +407,28 @@ impl DrakeWindow {
                 else {
                     return;
                 };
-                if Rc::ptr_eq(&new, &pane.active()) {
+                if Rc::ptr_eq(&new, &old) {
                     return;
                 }
                 pane.set_active(&new);
                 size_strip(&pane);
-                win.core().borrow_mut().activate_tab(new.id.raw());
-                tracing::debug!(tab = new.id.raw(), "tab: shown");
-                win.enter_shown_tab(win.imp().switch_from_list.replace(false));
+                if win.is_focused_pane(&pane) {
+                    win.core().borrow_mut().activate_tab(new.id.raw());
+                }
+                tracing::debug!(tab = new.id.raw(), pane = ?pane.role, "tab: shown");
+                win.enter_shown_tab(&pane, pane.switch_from_list.replace(false));
             });
         }
         {
+            let win = self.downgrade();
             let weak_pane = Rc::downgrade(pane);
             notebook.connect_page_reordered(move |_, child, index| {
-                let Some(pane) = weak_pane.upgrade() else {
+                let (Some(win), Some(pane)) = (win.upgrade(), weak_pane.upgrade()) else {
                     return;
                 };
+                if win.imp().reshaping.get() {
+                    return;
+                }
                 let tab = pane
                     .tabs()
                     .into_iter()
@@ -401,6 +437,38 @@ impl DrakeWindow {
                     pane.reorder(&tab, index as usize);
                     tracing::debug!(tab = tab.id.raw(), index, "tab: reordered");
                 }
+            });
+        }
+        {
+            let win = self.downgrade();
+            let role = pane.role;
+            notebook.connect_page_added(move |_, child, index| {
+                let Some(win) = win.upgrade() else {
+                    return;
+                };
+                if win.imp().reshaping.get() {
+                    return;
+                }
+                let tab = win.imp().panes.borrow().all().into_iter().find_map(|p| {
+                    p.tabs()
+                        .into_iter()
+                        .find(|t| t.page.borrow().as_ref() == Some(child))
+                        .filter(|_| p.role != role)
+                });
+                let Some(tab) = tab else {
+                    return;
+                };
+                // A tab dropped here from the other strip; GTK has moved its
+                // page. The panes settle once the drag has finished.
+                let win = win.downgrade();
+                let tab_ref = TabRef::of(&tab);
+                glib::idle_add_local_once(move || {
+                    let (Some(win), Some(tab)) = (win.upgrade(), tab_ref.open()) else {
+                        return;
+                    };
+                    let place = super::pane::Place::At(index as usize);
+                    win.move_tab_to(&tab, role, place);
+                });
             });
         }
         #[cfg(feature = "test-hooks")]
@@ -418,11 +486,16 @@ impl DrakeWindow {
         let probe = super::width_probe::WidthProbe::new(&notebook);
         {
             let weak_pane = Rc::downgrade(pane);
+            let win = self.downgrade();
             probe.connect_width_changed(move |_| {
                 let weak_pane = weak_pane.clone();
+                let win = win.clone();
                 glib::idle_add_local_once(move || {
                     if let Some(pane) = weak_pane.upgrade() {
                         size_strip(&pane);
+                        if let Some(win) = win.upgrade() {
+                            win.on_pane_width(&pane);
+                        }
                     }
                 });
             });
@@ -445,6 +518,12 @@ impl DrakeWindow {
     /// Builds `tab`'s list stack and its strip entry, and inserts its page at
     /// strip position `at` (the end for `None`).
     pub(super) fn add_tab_page(&self, tab: &Rc<Tab>, at: Option<usize>) {
+        self.build_tab_page(tab);
+        self.insert_tab_page(tab, at);
+    }
+
+    /// Builds `tab`'s list stack and strip entry unless it has them.
+    pub(super) fn build_tab_page(&self, tab: &Rc<Tab>) {
         if tab.page.borrow().is_none() {
             let page = self.build_tab_stack(tab);
             #[cfg(feature = "test-hooks")]
@@ -464,7 +543,6 @@ impl DrakeWindow {
             let label = self.build_strip_entry(tab);
             tab.strip_entry.replace(Some(label));
         }
-        self.insert_tab_page(tab, at);
     }
 
     fn insert_tab_page(&self, tab: &Rc<Tab>, at: Option<usize>) {
@@ -483,6 +561,7 @@ impl DrakeWindow {
         notebook.insert_page(&page, Some(&label), position);
         notebook.set_tab_reorderable(&page, true);
         notebook.page(&page).set_tab_expand(true);
+        sync_detachable(&pane);
         self.sync_strip(&pane);
     }
 
@@ -567,12 +646,20 @@ impl DrakeWindow {
         use super::popup::list::{List, Row, RowState};
         use super::popup::menu::Menu;
         let can_reopen = !self.imp().closed_tabs.borrow().is_empty();
-        let alone = self
-            .imp()
-            .panes
-            .borrow()
-            .pane_of(tab)
-            .is_none_or(|p| p.len() < 2);
+        let (pane, split) = {
+            let panes = self.imp().panes.borrow();
+            (panes.pane_of(tab), panes.is_split())
+        };
+        let alone = pane.as_ref().is_none_or(|p| p.len() < 2);
+        let pinned = alone
+            && pane
+                .as_ref()
+                .is_none_or(|p| p.role == super::pane::PaneRole::Primary);
+        let move_label = if split {
+            strings::LBL_TAB_MENU_MOVE_OTHER
+        } else {
+            strings::LBL_TAB_MENU_MOVE_NEW
+        };
         let disabled = |row: Row, off: bool| {
             if off {
                 row.state(RowState::Disabled)
@@ -582,7 +669,7 @@ impl DrakeWindow {
         };
         let root = List::menu()
             .header(tab_title(&tab.dir_model.current_path()), None)
-            .row(Row::new("move", strings::LBL_TAB_MENU_MOVE_NEW).state(RowState::Disabled))
+            .row(disabled(Row::new("move", move_label), pinned))
             .rule()
             .row(Row::new("duplicate", strings::LBL_TAB_MENU_DUPLICATE).key("tab.duplicate"))
             .rule()
@@ -611,6 +698,9 @@ impl DrakeWindow {
                     return;
                 };
                 match id.as_deref() {
+                    Some("move") => {
+                        win.move_tab_across(&tab);
+                    }
                     Some("duplicate") => win.duplicate_tab(&tab),
                     Some("close") => win.close_tab(&tab),
                     Some("close-others") => win.close_other_tabs(&tab),
@@ -646,19 +736,19 @@ impl DrakeWindow {
             .is_some_and(|f| f == *notebook.upcast_ref::<gtk4::Widget>())
     }
 
-    /// Whether keyboard focus is on the focused pane's strip.
+    /// Whether keyboard focus is on a pane's strip.
     pub(crate) fn focus_in_strip(&self) -> bool {
-        self.imp()
-            .pane()
-            .notebook
-            .borrow()
-            .as_ref()
-            .is_some_and(|nb| self.strip_has_focus(nb))
+        self.imp().panes.borrow().all().iter().any(|p| {
+            p.notebook
+                .borrow()
+                .as_ref()
+                .is_some_and(|nb| self.strip_has_focus(nb))
+        })
     }
 
     /// The tab that leaves the screen: an open rename commits, an open search
     /// line ends for it, and focus it asked for and did not get is dropped.
-    fn leave_shown_tab(&self, old: &Rc<Tab>) {
+    pub(super) fn leave_shown_tab(&self, old: &Rc<Tab>) {
         self.with_tab(old, || {
             if let Some(cell) = self.editing_name_cell() {
                 tracing::debug!("tab: leaving, the rename commits");
@@ -685,9 +775,28 @@ impl DrakeWindow {
         });
     }
 
-    /// The window's shared parts follow the newly shown tab; focus that was
-    /// in the file list lands on the new tab's cursor row.
-    fn enter_shown_tab(&self, from_list: bool) {
+    /// `pane` shows a new tab: when it is the focused pane the window's
+    /// shared parts follow it; focus that was in the file list lands on the
+    /// new tab's cursor row.
+    pub(super) fn enter_shown_tab(&self, pane: &Rc<Pane>, from_list: bool) {
+        let tab = pane.active();
+        if self.is_focused_pane(pane) {
+            self.sync_window_parts();
+        }
+        self.with_tab(&tab, || {
+            if from_list {
+                self.grab_active_view_focus();
+            }
+            self.refit_detail();
+            if let Some(view) = tab.detail_view.borrow().as_ref() {
+                view.request_visible_metadata();
+            }
+        });
+    }
+
+    /// The header, the view buttons, the status bar and the preview show
+    /// the focused pane's active tab.
+    pub(super) fn sync_window_parts(&self) {
         let tab = self.imp().shown_tab();
         self.with_tab(&tab, || {
             let path = tab.dir_model.current_path();
@@ -711,13 +820,6 @@ impl DrakeWindow {
             if let Some(sel) = tab.selection.borrow().clone() {
                 self.update_preview(&sel);
             }
-            if from_list {
-                self.grab_active_view_focus();
-            }
-            self.refit_detail();
-            if let Some(view) = tab.detail_view.borrow().as_ref() {
-                view.request_visible_metadata();
-            }
         });
     }
 
@@ -738,13 +840,15 @@ impl DrakeWindow {
     pub(crate) fn open_tab(&self, folder: PathBuf, activate: bool) -> Rc<Tab> {
         let pane = self.imp().pane();
         let at = pane.active_index() + 1;
-        self.open_tab_at(&pane, at, Tab::new(), folder, None, activate)
+        let tab = Tab::new();
+        tab.home.set(pane.role);
+        self.open_tab_at(&pane, at, tab, folder, None, activate)
     }
 
     /// Builds `tab` at strip position `at` of `pane` and lists `folder` in
     /// it; `state`, when given, is the history, cursor, marks, scroll, view
     /// settings and pin it starts with.
-    fn open_tab_at(
+    pub(super) fn open_tab_at(
         &self,
         pane: &Rc<Pane>,
         at: usize,
@@ -770,9 +874,19 @@ impl DrakeWindow {
             .borrow_mut()
             .open_tab(tab.id.raw(), TabView::new(folder.clone()));
         self.add_tab_page(&tab, Some(at));
-        tracing::debug!(tab = tab.id.raw(), at, activate, folder = %folder.display(), "tab: opened");
+        tracing::debug!(tab = tab.id.raw(), at, activate, pane = ?pane.role, folder = %folder.display(), "tab: opened");
+        self.start_tab(&tab, folder, view, flat);
+        if activate {
+            self.show_tab(&tab);
+        }
+        tab
+    }
+
+    /// Lists `folder` in the freshly built `tab` and applies its view
+    /// settings.
+    pub(super) fn start_tab(&self, tab: &Rc<Tab>, folder: PathBuf, view: ViewKind, flat: bool) {
         let replace = !tab.nav_history.borrow().is_empty();
-        self.with_tab(&tab, || {
+        self.with_tab(tab, || {
             if replace {
                 self.navigate_intent(&folder, NavIntent::ReplacePos(tab.nav_pos.get()));
             } else {
@@ -785,10 +899,6 @@ impl DrakeWindow {
                 self.set_flat_view(true, "restore");
             }
         });
-        if activate {
-            self.show_tab(&tab);
-        }
-        tab
     }
 
     /// Scrolls the acting tab's list to `value` once its rows are laid out.
@@ -909,25 +1019,59 @@ impl DrakeWindow {
             return;
         };
         let folder = state.folder.clone();
-        self.open_tab_at(&pane, index + 1, Tab::new(), folder, Some(state), true);
+        let copy = Tab::new();
+        copy.home.set(pane.role);
+        self.open_tab_at(&pane, index + 1, copy, folder, Some(state), true);
     }
 
-    /// `tab.close`: closes `tab`. The last tab of a pane closes the window.
+    /// `tab.close`: closes `tab`. The secondary's last tab hides the
+    /// secondary; the primary's last tab while the window is split takes the
+    /// secondary's tabs in first; the last tab of a single pane closes the
+    /// window.
     pub(crate) fn close_tab(&self, tab: &Rc<Tab>) {
+        let (pane, split) = {
+            let panes = self.imp().panes.borrow();
+            (panes.pane_of(tab), panes.is_split())
+        };
+        let Some(pane) = pane else {
+            return;
+        };
+        if pane.len() == 1 {
+            match (pane.role, split) {
+                (_, false) => {
+                    tracing::debug!(
+                        tab = tab.id.raw(),
+                        "tab: last tab closed, the window closes"
+                    );
+                    self.close();
+                    return;
+                }
+                (super::pane::PaneRole::Secondary, true) => {
+                    self.close_secondary_last(tab);
+                    return;
+                }
+                (super::pane::PaneRole::Primary, true) => {
+                    tracing::debug!(
+                        tab = tab.id.raw(),
+                        "tab: the primary's last tab closes, the secondary's tabs move in"
+                    );
+                    let focus_lands = self.is_focused_pane(&pane);
+                    self.reshape(
+                        |p| p.hide_secondary(true).is_some(),
+                        super::split::FocusAfter::Keep,
+                    );
+                    if focus_lands {
+                        self.grab_active_view_focus();
+                    }
+                }
+            }
+        }
         let Some(pane) = self.imp().panes.borrow().pane_of(tab) else {
             return;
         };
         let Some(index) = pane.index_of(tab) else {
             return;
         };
-        if pane.len() == 1 {
-            tracing::debug!(
-                tab = tab.id.raw(),
-                "tab: last tab closed, the window closes"
-            );
-            self.close();
-            return;
-        }
         if Rc::ptr_eq(&pane.active(), tab) {
             if let Some(next) =
                 super::pane::active_after_removal(pane.len(), index, pane.active_index())
@@ -938,6 +1082,45 @@ impl DrakeWindow {
                 }
             }
         }
+        let closed = self.closing_tab(tab, pane.role, index);
+        if pane.remove(tab).is_none() {
+            return;
+        }
+        self.detach_tab_page(&pane, tab);
+        self.core().borrow_mut().close_tab(tab.id.raw());
+        self.push_closed(closed);
+        self.sync_strip(&pane);
+        sync_detachable(&pane);
+    }
+
+    /// Closes the secondary's only tab: the secondary hides and the primary
+    /// becomes the focused pane, taking keyboard focus when the secondary
+    /// had it.
+    fn close_secondary_last(&self, tab: &Rc<Tab>) {
+        let Some(secondary) = self.imp().panes.borrow().secondary() else {
+            return;
+        };
+        let closed = self.closing_tab(tab, super::pane::PaneRole::Secondary, 0);
+        self.detach_tab_page(&secondary, tab);
+        self.reshape(
+            |p| p.drop_secondary().is_some(),
+            super::split::FocusAfter::Keep,
+        );
+        self.core().borrow_mut().close_tab(tab.id.raw());
+        self.push_closed(closed);
+        tracing::debug!(
+            tab = tab.id.raw(),
+            "tab: the secondary's last tab closed, it hides"
+        );
+    }
+
+    /// Commits `tab`'s rename, takes its state for the stack and stops it.
+    fn closing_tab(
+        &self,
+        tab: &Rc<Tab>,
+        from: super::pane::PaneRole,
+        index: usize,
+    ) -> Option<ClosedTab> {
         self.with_tab(tab, || {
             if let Some(cell) = self.editing_name_cell() {
                 cell.stop_editing(true);
@@ -945,33 +1128,39 @@ impl DrakeWindow {
         });
         let state = self.tab_state(tab);
         tab.retire();
-        if pane.remove(tab).is_none() {
-            return;
-        }
+        tracing::debug!(tab = tab.id.raw(), index, from = ?from, "tab: closed");
+        state.map(|state| ClosedTab {
+            id: tab.id,
+            state,
+            home: tab.home.get(),
+            from,
+            index,
+        })
+    }
+
+    fn detach_tab_page(&self, pane: &Rc<Pane>, tab: &Rc<Tab>) {
         if let (Some(notebook), Some(page)) =
             (pane.notebook.borrow().clone(), tab.page.borrow().clone())
         {
             if let Some(n) = notebook.page_num(&page) {
+                let reshaping = self.imp().reshaping.replace(true);
                 notebook.remove_page(Some(n));
+                self.imp().reshaping.set(reshaping);
             }
         }
         tab.page.take();
         tab.strip_entry.take();
         tab.strip_label.take();
-        self.core().borrow_mut().close_tab(tab.id.raw());
-        tracing::debug!(tab = tab.id.raw(), index, "tab: closed");
-        if let Some(state) = state {
-            let mut closed = self.imp().closed_tabs.borrow_mut();
-            closed.push(ClosedTab {
-                id: tab.id,
-                state,
-                pane: Rc::downgrade(&pane),
-                index,
-            });
-            let over = closed.len().saturating_sub(crate::tuning::tabs::CLOSED_MAX);
-            closed.drain(..over);
-        }
-        self.sync_strip(&pane);
+    }
+
+    fn push_closed(&self, closed: Option<ClosedTab>) {
+        let Some(closed) = closed else {
+            return;
+        };
+        let mut stack = self.imp().closed_tabs.borrow_mut();
+        stack.push(closed);
+        let over = stack.len().saturating_sub(crate::tuning::tabs::CLOSED_MAX);
+        stack.drain(..over);
     }
 
     /// `tab.close-others`: closes every other tab of `tab`'s pane, left to
@@ -988,32 +1177,31 @@ impl DrakeWindow {
         }
     }
 
-    /// `tab.reopen`: the newest closed tab, back where it stood (or at the
-    /// end of the focused pane when its pane is gone), active and focused.
+    /// `tab.reopen`: the newest closed tab, back into the pane it stood in
+    /// at its old place (or the end when that pane has fewer tabs now);
+    /// while its home pane is hidden, at the end of the primary, keeping its
+    /// home. It becomes active, its pane the focused pane, and focus follows.
     pub(crate) fn reopen_tab(&self) {
         let Some(closed) = self.imp().closed_tabs.borrow_mut().pop() else {
             tracing::debug!("tab: nothing to reopen");
             return;
         };
-        let (pane, index) = match closed
-            .pane
-            .upgrade()
-            .filter(|p| self.imp().panes.borrow().holds(p))
-        {
-            Some(pane) => (pane, closed.index),
-            None => (self.imp().pane(), usize::MAX),
+        let (pane, index) = {
+            let panes = self.imp().panes.borrow();
+            match panes
+                .get(closed.from)
+                .filter(|_| panes.get(closed.home).is_some())
+            {
+                Some(pane) => (pane, closed.index),
+                None => (panes.primary(), usize::MAX),
+            }
         };
         let folder = closed.state.folder.clone();
-        let tab = self.open_tab_at(
-            &pane,
-            index,
-            Tab::with_id(closed.id),
-            folder,
-            Some(closed.state),
-            true,
-        );
-        tracing::debug!(tab = tab.id.raw(), "tab: reopened");
-        self.grab_active_view_focus();
+        let tab = Tab::with_id(closed.id);
+        tab.home.set(closed.home);
+        let tab = self.open_tab_at(&pane, index, tab, folder, Some(closed.state), true);
+        tracing::debug!(tab = tab.id.raw(), pane = ?pane.role, "tab: reopened");
+        self.focus_pane(pane.role);
     }
 
     /// `tab.next` / `tab.previous`: the neighbouring tab, wrapping around.
@@ -1144,6 +1332,7 @@ impl DrakeWindow {
             "window_height": self.height(),
             "layout": self.validation_layout(),
             "closed": self.imp().closed_tabs.borrow().len(),
+            "panes": self.validation_panes(),
             "frames": STRIP_FRAMES.with(|f| f.borrow().iter().cloned().collect::<Vec<_>>()),
         })
     }

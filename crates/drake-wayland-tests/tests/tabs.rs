@@ -296,7 +296,7 @@ fn tabs_share_the_strip_and_narrow_tabs_drop_their_close_button() {
             let w = widths(b)?;
             Ok(w.len() == 3 && w.iter().all(|w| (170.0..=180.5).contains(w)))
         })?;
-        b.run.set_window_size(640, 600)?;
+        b.run.set_window_size(680, 600)?;
         for n in 4..=9 {
             chord(&["ctrl"], "t")?;
             b.settle("one more tab", |b| Ok(count(b)? == n))?;

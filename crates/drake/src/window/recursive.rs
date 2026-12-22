@@ -383,7 +383,7 @@ impl DrakeWindow {
     }
 
     pub(super) fn recursive_changed(&self) {
-        if !self.in_recursive_mode() || !self.imp().acting_is_shown() {
+        if !self.in_recursive_mode() || !self.imp().acting_drives_window() {
             return;
         }
         let Some(line) = self.imp().command_line.borrow().clone() else {
