@@ -12,6 +12,7 @@ pub mod scheduler;
 pub mod state;
 pub mod stop;
 pub mod version;
+pub mod window_sockets;
 
 #[allow(dead_code)]
 pub mod tuning {

@@ -235,6 +235,9 @@ pub async fn serve_socket(state: Arc<DaemonState>) {
     let path = sock_path();
     if let Some(parent) = path.parent() {
         ensure_socket_dir(parent).await;
+        let dir = parent.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || drake_core::window_sockets::sweep_orphan(&dir))
+            .await;
     }
     let _ = tokio::fs::remove_file(&path).await;
 
