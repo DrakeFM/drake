@@ -66,13 +66,13 @@ impl DrakeWindow {
     }
 
     pub(super) fn take_search_start(&self) -> Option<PathBuf> {
-        let start = std::mem::take(&mut *self.imp().search.borrow_mut()).start;
+        let start = std::mem::take(&mut *self.imp().tab().search.borrow_mut()).start;
         self.show_search_marks();
         start
     }
 
     pub(super) fn search_resume(&self, start: Option<PathBuf>) {
-        *self.imp().search.borrow_mut() = SearchState {
+        *self.imp().tab().search.borrow_mut() = SearchState {
             start,
             ..SearchState::default()
         };
@@ -93,7 +93,7 @@ impl DrakeWindow {
             .then(|| self.focused_path())
             .flatten();
         tracing::debug!(target: "drake::search", ?start, "search: begin");
-        *self.imp().search.borrow_mut() = SearchState {
+        *self.imp().tab().search.borrow_mut() = SearchState {
             start,
             ..SearchState::default()
         };
@@ -134,7 +134,8 @@ impl DrakeWindow {
             );
         }
         {
-            let mut st = self.imp().search.borrow_mut();
+            let tab = self.imp().tab();
+            let mut st = tab.search.borrow_mut();
             st.term = term;
             st.term_error = term_error;
             st.current = current;
@@ -144,12 +145,13 @@ impl DrakeWindow {
 
     fn search_confirm(&self) {
         let (current, start) = {
-            let st = self.imp().search.borrow();
+            let tab = self.imp().tab();
+            let st = tab.search.borrow();
             (st.current.clone(), st.start.clone())
         };
         tracing::debug!(target: "drake::search", ?current, "search: confirm");
         self.close_search_line();
-        self.imp().search.borrow_mut().current = None;
+        self.imp().tab().search.borrow_mut().current = None;
         self.show_search_marks();
         match current.or(start).and_then(|p| self.index_of_path(&p)) {
             Some(i) => {
@@ -163,8 +165,8 @@ impl DrakeWindow {
     }
 
     fn search_cancel(&self) {
-        let keep_cursor = self.imp().search_keep_cursor.replace(false);
-        let start = std::mem::take(&mut *self.imp().search.borrow_mut()).start;
+        let keep_cursor = self.imp().tab().search_keep_cursor.replace(false);
+        let start = std::mem::take(&mut *self.imp().tab().search.borrow_mut()).start;
         tracing::debug!(target: "drake::search", keep_cursor, ?start, "search: cancel");
         let line_had_focus = self.search_line_has_focus();
         self.close_search_line();
@@ -182,6 +184,7 @@ impl DrakeWindow {
     pub(super) fn focus_start_or_first(&self, start: Option<PathBuf>) {
         let n = self
             .imp()
+            .tab()
             .selection
             .borrow()
             .as_ref()
@@ -193,7 +196,13 @@ impl DrakeWindow {
             self.focus_active_view(i);
         } else {
             self.grab_active_view_focus();
-            if let Some(state) = self.imp().pending_select_restore.borrow_mut().as_mut() {
+            if let Some(state) = self
+                .imp()
+                .tab()
+                .pending_select_restore
+                .borrow_mut()
+                .as_mut()
+            {
                 state.had_view_focus = true;
             }
         }
@@ -213,7 +222,7 @@ impl DrakeWindow {
     pub(super) fn search_folder_changed(&self, nav: Option<&LineNavKind>) {
         if let Some(nav) = nav.filter(|_| self.in_search_mode()) {
             self.line_step_done(nav);
-            *self.imp().search.borrow_mut() = SearchState::default();
+            *self.imp().tab().search.borrow_mut() = SearchState::default();
             if let Some(line) = self.imp().command_line.borrow().as_ref() {
                 line.clear();
             }
@@ -232,7 +241,7 @@ impl DrakeWindow {
     }
 
     fn search_current_kind(&self) -> Option<MatchKind> {
-        let current = self.imp().search.borrow().current.clone();
+        let current = self.imp().tab().search.borrow().current.clone();
         self.match_kind(current)
     }
 
@@ -251,7 +260,7 @@ impl DrakeWindow {
     }
 
     pub(super) fn search_open_file_in_place(&self) -> bool {
-        let Some(path) = self.imp().search.borrow().current.clone() else {
+        let Some(path) = self.imp().tab().search.borrow().current.clone() else {
             return false;
         };
         tracing::debug!(target: "drake::search", ?path, "search: open file, line stays");
@@ -271,7 +280,7 @@ impl DrakeWindow {
     }
 
     fn search_open_file(&self) {
-        let current = self.imp().search.borrow().current.clone();
+        let current = self.imp().tab().search.borrow().current.clone();
         tracing::debug!(target: "drake::search", ?current, "search: open file");
         self.search_confirm();
         if let Some(path) = current {
@@ -280,10 +289,10 @@ impl DrakeWindow {
     }
 
     pub(super) fn search_enter_folder(&self) -> bool {
-        let Some(dir) = self.imp().search.borrow().current.clone() else {
+        let Some(dir) = self.imp().tab().search.borrow().current.clone() else {
             return false;
         };
-        let from = self.imp().dir_model.current_path();
+        let from = self.imp().tab().dir_model.current_path();
         tracing::debug!(target: "drake::search", ?dir, "search: enter folder");
         self.line_navigate(dir, LineNavKind::Enter { from });
         true
@@ -291,20 +300,20 @@ impl DrakeWindow {
 
     pub(super) fn line_top_entered(&self) -> bool {
         matches!(
-            self.imp().line_steps.borrow().last(),
+            self.imp().tab().line_steps.borrow().last(),
             Some(LineStep::Entered { .. })
         )
     }
 
     pub(super) fn line_top_recursive(&self) -> bool {
         matches!(
-            self.imp().line_steps.borrow().last(),
+            self.imp().tab().line_steps.borrow().last(),
             Some(LineStep::Recursive)
         )
     }
 
     pub(super) fn line_back(&self) -> bool {
-        let Some(LineStep::Entered { from }) = self.imp().line_steps.borrow().last().cloned()
+        let Some(LineStep::Entered { from }) = self.imp().tab().line_steps.borrow().last().cloned()
         else {
             tracing::debug!(target: "drake::search", "line: back refused, nothing left");
             return false;
@@ -316,13 +325,13 @@ impl DrakeWindow {
 
     pub(super) fn line_navigate(&self, dir: PathBuf, kind: LineNavKind) {
         self.navigate(dir);
-        let generation = self.imp().nav_generation.get();
-        *self.imp().line_nav.borrow_mut() = Some(LineNav { kind, generation });
+        let generation = self.imp().tab().nav_generation.get();
+        *self.imp().tab().line_nav.borrow_mut() = Some(LineNav { kind, generation });
     }
 
     pub(super) fn line_nav_arrived(&self) -> Option<LineNavKind> {
-        let nav = self.imp().line_nav.borrow_mut().take()?;
-        let current = self.imp().nav_generation.get();
+        let nav = self.imp().tab().line_nav.borrow_mut().take()?;
+        let current = self.imp().tab().nav_generation.get();
         if nav.generation != current {
             tracing::debug!(target: "drake::search", stamp = nav.generation.0, current = current.0, "line nav: stale stamp ignored");
             return None;
@@ -331,7 +340,8 @@ impl DrakeWindow {
     }
 
     pub(super) fn line_nav_failed(&self, generation: crate::core::effect::EffectId) {
-        let mut nav = self.imp().line_nav.borrow_mut();
+        let tab = self.imp().tab();
+        let mut nav = tab.line_nav.borrow_mut();
         if nav.as_ref().is_some_and(|n| n.generation == generation) {
             tracing::debug!(target: "drake::search", stamp = generation.0, "line nav: failed, the line keeps its state");
             *nav = None;
@@ -339,7 +349,8 @@ impl DrakeWindow {
     }
 
     pub(super) fn line_step_done(&self, nav: &LineNavKind) {
-        let mut steps = self.imp().line_steps.borrow_mut();
+        let tab = self.imp().tab();
+        let mut steps = tab.line_steps.borrow_mut();
         match nav {
             LineNavKind::Enter { from } => steps.push(LineStep::Entered { from: from.clone() }),
             LineNavKind::Back => {
@@ -352,13 +363,15 @@ impl DrakeWindow {
     }
 
     pub(super) fn line_push_recursive(&self) {
-        let mut steps = self.imp().line_steps.borrow_mut();
+        let tab = self.imp().tab();
+        let mut steps = tab.line_steps.borrow_mut();
         steps.push(LineStep::Recursive);
         tracing::debug!(target: "drake::search", depth = steps.len(), "line: push //");
     }
 
     pub(super) fn line_pop_recursive(&self) {
-        let mut steps = self.imp().line_steps.borrow_mut();
+        let tab = self.imp().tab();
+        let mut steps = tab.line_steps.borrow_mut();
         if matches!(steps.last(), Some(LineStep::Recursive)) {
             steps.pop();
         } else {
@@ -368,8 +381,8 @@ impl DrakeWindow {
     }
 
     pub(super) fn line_closed(&self) {
-        let depth = std::mem::take(&mut *self.imp().line_steps.borrow_mut()).len();
-        let nav = self.imp().line_nav.borrow_mut().take();
+        let depth = std::mem::take(&mut *self.imp().tab().line_steps.borrow_mut()).len();
+        let nav = self.imp().tab().line_nav.borrow_mut().take();
         if depth > 0 || nav.is_some() {
             tracing::debug!(target: "drake::search", depth, pending_nav = nav.is_some(), "line: closed, steps dropped");
         }
@@ -377,19 +390,19 @@ impl DrakeWindow {
 
     fn end_search_keeping_cursor(&self, why: &str) {
         tracing::debug!(target: "drake::search", why, "search: end");
-        self.imp().search_keep_cursor.set(true);
+        self.imp().tab().search_keep_cursor.set(true);
         let result = self.dispatch(Command::ModeTransition {
             window_id: self.window_id(),
             action: "mode.search-cancel".into(),
         });
         if !matches!(result, crate::core::CommandResult::Ok) {
-            self.imp().search_keep_cursor.set(false);
+            self.imp().tab().search_keep_cursor.set(false);
             tracing::debug!(target: "drake::search", ?result, "search: end refused");
         }
     }
 
     pub(super) fn clear_search_term(&self) -> bool {
-        let had = self.imp().search.borrow_mut().term.take().is_some();
+        let had = self.imp().tab().search.borrow_mut().term.take().is_some();
         if had {
             self.show_search_marks();
         }
@@ -397,16 +410,17 @@ impl DrakeWindow {
     }
 
     pub(super) fn search_term_active(&self) -> bool {
-        self.imp().search.borrow().term.is_some()
+        self.imp().tab().search.borrow().term.is_some()
     }
 
     pub(super) fn search_step(&self, forward: bool) -> bool {
-        let Some(term) = self.imp().search.borrow().term.clone() else {
+        let Some(term) = self.imp().tab().search.borrow().term.clone() else {
             return false;
         };
         let in_line = self.in_search_mode();
         let from = if in_line {
-            let st = self.imp().search.borrow();
+            let tab = self.imp().tab();
+            let st = tab.search.borrow();
             st.current.clone().or(st.start.clone())
         } else {
             self.focused_path()
@@ -417,7 +431,7 @@ impl DrakeWindow {
         };
         tracing::debug!(target: "drake::search", term = term.text(), ?from, i, forward, in_line, "search: step");
         if in_line {
-            self.imp().search.borrow_mut().current = self.path_at(i);
+            self.imp().tab().search.borrow_mut().current = self.path_at(i);
             self.reveal_row(i);
             self.show_search_marks();
         } else {
@@ -433,7 +447,7 @@ impl DrakeWindow {
         from: Option<u32>,
         forward: bool,
     ) -> Option<u32> {
-        let sel = self.imp().selection.borrow().clone()?;
+        let sel = self.imp().tab().selection.borrow().clone()?;
         let n = sel.n_items();
         if n == 0 {
             return None;
@@ -457,6 +471,7 @@ impl DrakeWindow {
 
     pub(super) fn path_at(&self, i: u32) -> Option<PathBuf> {
         self.imp()
+            .tab()
             .selection
             .borrow()
             .as_ref()?
@@ -466,16 +481,16 @@ impl DrakeWindow {
     }
 
     pub(super) fn reveal_row(&self, i: u32) {
-        let view = self.imp().current_view.get();
+        let view = self.imp().tab().current_view.get();
         tracing::debug!(i, ?view, "reveal_row");
         match view {
             ViewKind::Detail => {
-                if let Some(dv) = self.imp().detail_view.borrow().as_ref() {
+                if let Some(dv) = self.imp().tab().detail_view.borrow().as_ref() {
                     dv.reveal(i);
                 }
             }
             ViewKind::Thumb => {
-                if let Some(tv) = self.imp().thumbnail_view.borrow().as_ref() {
+                if let Some(tv) = self.imp().tab().thumbnail_view.borrow().as_ref() {
                     tv.reveal(i);
                 }
             }
@@ -509,20 +524,22 @@ impl DrakeWindow {
 
     fn show_search_marks(&self) {
         let (term, current) = {
-            let st = self.imp().search.borrow();
+            let tab = self.imp().tab();
+            let st = tab.search.borrow();
             (st.term.clone(), st.current.clone())
         };
-        if let Some(dv) = self.imp().detail_view.borrow().as_ref() {
+        if let Some(dv) = self.imp().tab().detail_view.borrow().as_ref() {
             dv.set_search(term.as_ref(), current.as_deref());
         }
-        if let Some(tv) = self.imp().thumbnail_view.borrow().as_ref() {
+        if let Some(tv) = self.imp().tab().thumbnail_view.borrow().as_ref() {
             tv.set_search(term.as_ref(), current.as_deref());
         }
     }
 
     #[cfg(feature = "test-hooks")]
     pub(super) fn search_validation_state(&self) -> serde_json::Value {
-        let st = self.imp().search.borrow();
+        let tab = self.imp().tab();
+        let st = tab.search.borrow();
         let line = self.imp().command_line.borrow().clone();
         serde_json::json!({
             "open": line.as_ref().is_some_and(super::command_line::CommandLine::is_open),

@@ -1009,14 +1009,14 @@ impl DetailView {
             let Some(win) = window.upgrade() else { return };
             if let Some(path) = focus.take() {
                 if let Some(pos) = model.upgrade().and_then(|m| m.position_of(&path)) {
-                    match win.imp().current_view.get() {
+                    match win.imp().tab().current_view.get() {
                         super::ViewKind::Detail => {
-                            if let Some(dv) = win.imp().detail_view.borrow().as_ref() {
+                            if let Some(dv) = win.imp().tab().detail_view.borrow().as_ref() {
                                 dv.focus_to(pos);
                             }
                         }
                         super::ViewKind::Thumb => {
-                            if let Some(tv) = win.imp().thumbnail_view.borrow().as_ref() {
+                            if let Some(tv) = win.imp().tab().thumbnail_view.borrow().as_ref() {
                                 tv.focus_to(pos);
                             }
                         }

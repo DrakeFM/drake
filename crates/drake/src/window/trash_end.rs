@@ -34,10 +34,10 @@ impl DrakeWindow {
     pub(super) fn listing_session(&self) -> ListingSession {
         let imp = self.imp();
         ListingSession {
-            dir: imp.dir_model.current_path(),
-            flat: imp.flat_view.get(),
+            dir: imp.tab().dir_model.current_path(),
+            flat: imp.tab().flat_view.get(),
             search_hit_view: self.search_hit_view_id(),
-            epoch: imp.nav_epoch.get(),
+            epoch: imp.tab().nav_epoch.get(),
         }
     }
 
@@ -47,7 +47,7 @@ impl DrakeWindow {
         }
         let start = TrashStart {
             session: self.listing_session(),
-            marks_gen: self.imp().marks_gen.get(),
+            marks_gen: self.imp().tab().marks_gen.get(),
         };
         let result = self.dispatch(Command::TrashExpecting { operands });
         if let crate::core::CommandResult::JobStarted { id } = result {
@@ -70,12 +70,13 @@ impl DrakeWindow {
         if self.imp().closed.get() {
             return;
         }
-        if start.session == self.listing_session() && start.marks_gen == self.imp().marks_gen.get()
+        if start.session == self.listing_session()
+            && start.marks_gen == self.imp().tab().marks_gen.get()
         {
             *self.imp().trash_remark.borrow_mut() = Some(Remark {
                 session: start.session,
                 marks_gen: start.marks_gen,
-                after_generation: self.imp().dir_model.generation(),
+                after_generation: self.imp().tab().dir_model.generation(),
                 paths: report.not_trashed(),
             });
         }
@@ -101,19 +102,19 @@ impl DrakeWindow {
             return;
         };
         if remark.session != self.listing_session()
-            || remark.marks_gen != self.imp().marks_gen.get()
+            || remark.marks_gen != self.imp().tab().marks_gen.get()
         {
             tracing::debug!(target: "drake::selection", "trash remark dropped: listing or marks changed");
             self.imp().trash_remark.replace(None);
             return;
         }
         // Wait for the post-job listing; a rename intent owns this restore.
-        if self.imp().pending_rename.borrow().is_some()
-            || self.imp().dir_model.generation() <= remark.after_generation
+        if self.imp().tab().pending_rename.borrow().is_some()
+            || self.imp().tab().dir_model.generation() <= remark.after_generation
         {
             return;
         }
-        let Some(sel) = self.imp().selection.borrow().clone() else {
+        let Some(sel) = self.imp().tab().selection.borrow().clone() else {
             return;
         };
         let marked = gtk4::Bitset::new_empty();

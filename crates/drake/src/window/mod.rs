@@ -35,6 +35,7 @@ pub mod views;
 mod width_probe;
 
 mod imp;
+mod pane;
 
 use glib::subclass::prelude::*;
 use gtk4::prelude::*;
@@ -708,7 +709,7 @@ impl DrakeWindow {
         };
 
         win.imp().window_id.set(window_id);
-        win.imp().dir_model.set_window_id(window_id);
+        win.imp().tab().dir_model.set_window_id(window_id);
         register_window(&win);
         start_effect_pump_once();
 
@@ -755,14 +756,14 @@ impl DrakeWindow {
             glib::Propagation::Stop
         });
 
-        match win.imp().current_view.get() {
+        match win.imp().tab().current_view.get() {
             ViewKind::Detail => {
-                if let Some(dv) = win.imp().detail_view.borrow().as_ref() {
+                if let Some(dv) = win.imp().tab().detail_view.borrow().as_ref() {
                     dv.widget().grab_focus();
                 }
             }
             ViewKind::Thumb => {
-                if let Some(tv) = win.imp().thumbnail_view.borrow().as_ref() {
+                if let Some(tv) = win.imp().tab().thumbnail_view.borrow().as_ref() {
                     tv.widget().grab_focus();
                 }
             }
@@ -811,7 +812,7 @@ impl DrakeWindow {
 
     fn apply_mode_change(&self) {
         let mode = self.core().borrow().mode();
-        self.imp().bulk.replace(None);
+        self.imp().tab().bulk.replace(None);
         let line_modes = [
             crate::core::binding::DRAKE.mode("search"),
             crate::core::binding::DRAKE.mode("recursive"),
@@ -926,15 +927,16 @@ impl DrakeWindow {
                                 }
                                 if let Some(path) = pasted {
                                     if path.parent()
-                                        == Some(win.imp().dir_model.current_path().as_path())
+                                        == Some(win.imp().tab().dir_model.current_path().as_path())
                                     {
-                                        *win.imp().pending_rename_focus.borrow_mut() = Some((
-                                            path,
-                                            2,
-                                            std::time::Instant::now()
-                                                + std::time::Duration::from_secs(2),
-                                            win.imp().marks_gen.get(),
-                                        ));
+                                        *win.imp().tab().pending_rename_focus.borrow_mut() =
+                                            Some((
+                                                path,
+                                                2,
+                                                std::time::Instant::now()
+                                                    + std::time::Duration::from_secs(2),
+                                                win.imp().tab().marks_gen.get(),
+                                            ));
                                     }
                                 }
                                 win.on_job_finished(id, &result);
@@ -985,7 +987,7 @@ impl DrakeWindow {
                     Some(crate::core::ClipKind::Cut) => paths.iter().cloned().collect(),
                     _ => std::collections::HashSet::new(),
                 };
-                self.imp().dir_model.mark_cut(&cut_set);
+                self.imp().tab().dir_model.mark_cut(&cut_set);
                 match kind {
                     Some(k) => self.write_system_clipboard(k, paths),
                     None => Self::clear_system_clipboard(),
@@ -1151,7 +1153,7 @@ impl DrakeWindow {
             let win = self.downgrade();
             loc_bar.connect_navigate(move |p| {
                 let Some(win) = win.upgrade() else { return };
-                win.imp().nav_focus_intent.set(true);
+                win.imp().tab().nav_focus_intent.set(true);
                 win.navigate(p);
             });
         }
@@ -1239,17 +1241,17 @@ impl DrakeWindow {
             action.connect_activate(move |_, _| {
                 let Some(win) = win.upgrade() else { return };
                 let started = glib::monotonic_time();
-                let new_val = !win.imp().show_hidden.get();
-                win.imp().show_hidden.set(new_val);
+                let new_val = !win.imp().tab().show_hidden.get();
+                win.imp().tab().show_hidden.set(new_val);
                 tracing::debug!(show = new_val, "hidden: toggled");
-                if let Some(f) = win.imp().dir_filter.borrow().as_ref() {
+                if let Some(f) = win.imp().tab().dir_filter.borrow().as_ref() {
                     f.changed(if new_val {
                         gtk4::FilterChange::LessStrict
                     } else {
                         gtk4::FilterChange::MoreStrict
                     });
                 }
-                if win.imp().flat_view.get() {
+                if win.imp().tab().flat_view.get() {
                     win.refresh();
                 } else {
                     win.recursive_hidden_changed();
@@ -1273,7 +1275,7 @@ impl DrakeWindow {
             let action = gio::SimpleAction::new("toggle-flat", None);
             action.connect_activate(move |_, _| {
                 let Some(win) = win.upgrade() else { return };
-                let on = !win.imp().flat_view.get();
+                let on = !win.imp().tab().flat_view.get();
                 win.set_flat_view(on, "button");
             });
             self.add_action(&action);
@@ -1337,7 +1339,7 @@ impl DrakeWindow {
             let win = self.downgrade();
             sidebar::Sidebar::new(move |p| {
                 let Some(win) = win.upgrade() else { return };
-                win.imp().nav_focus_intent.set(true);
+                win.imp().tab().nav_focus_intent.set(true);
                 win.navigate(p);
             })
         };
@@ -1445,10 +1447,10 @@ impl DrakeWindow {
                 }
             })
         };
-        *self.imp().dir_filter.borrow_mut() = Some(filter.clone());
+        *self.imp().tab().dir_filter.borrow_mut() = Some(filter.clone());
 
         let filter_model =
-            gtk4::FilterListModel::new(Some(self.imp().dir_model.clone()), Some(filter));
+            gtk4::FilterListModel::new(Some(self.imp().tab().dir_model.clone()), Some(filter));
         let sort_model = crate::model::sorted::SortedModel::new(&filter_model);
         let selection = gtk4::MultiSelection::new(Some(sort_model.clone()));
 
@@ -1459,9 +1461,10 @@ impl DrakeWindow {
                 if let Some(parent) = path.parent() {
                     let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
                     let new_path = parent.join(new_name.trim());
-                    *win.imp().pending_rename_focus.borrow_mut() =
-                        Some((new_path.clone(), 2, until, win.imp().marks_gen.get()));
-                    let mut renamed = win.imp().renamed_marks.borrow_mut();
+                    *win.imp().tab().pending_rename_focus.borrow_mut() =
+                        Some((new_path.clone(), 2, until, win.imp().tab().marks_gen.get()));
+                    let tab = win.imp().tab();
+                    let mut renamed = tab.renamed_marks.borrow_mut();
                     renamed.retain(|(_, _, deadline)| std::time::Instant::now() <= *deadline);
                     renamed.push((path.clone(), new_path, until));
                 }
@@ -1514,7 +1517,7 @@ impl DrakeWindow {
             let win = self.downgrade();
             detail_view.connect_sort_changed(move || {
                 let Some(win) = win.upgrade() else { return };
-                if win.imp().applying_sort.get() {
+                if win.imp().tab().applying_sort.get() {
                     return;
                 }
                 win.save_sort_memory();
@@ -1552,9 +1555,9 @@ impl DrakeWindow {
                 };
                 let mods = ctrl.current_event_state();
                 if mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK) {
-                    if win.imp().current_view.get() == ViewKind::Thumb {
-                        if let Some(tv) = win.imp().thumbnail_view.borrow().as_ref() {
-                            let cur = win.imp().thumb_cell_size.get();
+                    if win.imp().tab().current_view.get() == ViewKind::Thumb {
+                        if let Some(tv) = win.imp().tab().thumbnail_view.borrow().as_ref() {
+                            let cur = win.imp().tab().thumb_cell_size.get();
                             let view_width = u32::try_from(tv.widget().width()).unwrap_or(0);
                             let view_width = if view_width > 40 { view_width } else { 1200 };
                             let max_px = (view_width / 2).saturating_sub(12).max(64);
@@ -1565,7 +1568,7 @@ impl DrakeWindow {
                             };
                             if new_px != cur {
                                 tracing::debug!(cur, new_px, max_px, view_width, "thumb zoom");
-                                win.imp().thumb_cell_size.set(new_px);
+                                win.imp().tab().thumb_cell_size.set(new_px);
                                 tv.set_pixel_size(new_px);
                             }
                         }
@@ -1916,11 +1919,11 @@ impl DrakeWindow {
             }));
         }
         *self.imp().path_bar.borrow_mut() = Some(loc_bar);
-        *self.imp().file_scroll.borrow_mut() = Some(scroll);
-        *self.imp().detail_view.borrow_mut() = Some(detail_view);
-        *self.imp().thumbnail_view.borrow_mut() = Some(thumbnail_view);
-        *self.imp().selection.borrow_mut() = Some(selection.clone());
-        *self.imp().sort_model.borrow_mut() = Some(sort_model);
+        *self.imp().tab().file_scroll.borrow_mut() = Some(scroll);
+        *self.imp().tab().detail_view.borrow_mut() = Some(detail_view);
+        *self.imp().tab().thumbnail_view.borrow_mut() = Some(thumbnail_view);
+        *self.imp().tab().selection.borrow_mut() = Some(selection.clone());
+        *self.imp().tab().sort_model.borrow_mut() = Some(sort_model);
         *self.imp().status_bar.borrow_mut() = Some(status_bar);
         *self.imp().bottom_bar.borrow_mut() = Some(bottom_bar);
         *self.imp().jobs_overlay.borrow_mut() = Some(jobs_overlay);
@@ -1931,10 +1934,10 @@ impl DrakeWindow {
                 return;
             };
             let _s = crate::perf::span("selection-changed");
-            let total = saturating_u32(win.imp().dir_model.imp().items.borrow().len());
+            let total = saturating_u32(win.imp().tab().dir_model.imp().items.borrow().len());
             let selected = saturating_u32(sel.selection().size());
             tracing::debug!(selected, total, position, n_items, "selection changed");
-            if win.imp().recursive_marks_quiet.get() {
+            if win.imp().tab().recursive_marks_quiet.get() {
                 win.update_status(total, selected);
                 return;
             }
@@ -1960,6 +1963,7 @@ impl DrakeWindow {
         {
             let weak = self.downgrade();
             self.imp()
+                .tab()
                 .dir_model
                 .connect_items_changed(move |model, _, _, added| {
                     if added > 0 && model.n_items() > 0 {
@@ -1972,15 +1976,15 @@ impl DrakeWindow {
 
         {
             let weak = self.downgrade();
-            self.imp().dir_model.connect_closure(
+            self.imp().tab().dir_model.connect_closure(
                 "load-started",
                 false,
                 glib::closure_local!(move |_model: crate::model::DirModel| {
                     if let Some(win) = weak.upgrade() {
-                        if let Some(view) = win.imp().detail_view.borrow().as_ref() {
+                        if let Some(view) = win.imp().tab().detail_view.borrow().as_ref() {
                             view.cancel_autofit();
                         }
-                        if let Some(sort) = win.imp().sort_model.borrow().as_ref() {
+                        if let Some(sort) = win.imp().tab().sort_model.borrow().as_ref() {
                             sort.set_streaming(true);
                         }
                     }
@@ -1990,7 +1994,7 @@ impl DrakeWindow {
 
         {
             let win_weak = self.downgrade();
-            self.imp().dir_model.connect_closure(
+            self.imp().tab().dir_model.connect_closure(
                 "delta-applied",
                 false,
                 glib::closure_local!(move |model: crate::model::DirModel| {
@@ -2006,7 +2010,7 @@ impl DrakeWindow {
                             crate::model::dir_model::mark_cut_in(&added, &set);
                         }
                     }
-                    if let Some(pinned) = win.imp().pinned_preview.borrow().clone() {
+                    if let Some(pinned) = win.imp().tab().pinned_preview.borrow().clone() {
                         for e in &added {
                             if e.path_is(&pinned) {
                                 e.set_pinned(true);
@@ -2022,7 +2026,7 @@ impl DrakeWindow {
 
         {
             let win_weak = self.downgrade();
-            self.imp().dir_model.connect_closure(
+            self.imp().tab().dir_model.connect_closure(
                 "delta-failed",
                 false,
                 glib::closure_local!(move |_model: crate::model::DirModel| {
@@ -2034,41 +2038,42 @@ impl DrakeWindow {
         }
 
         let win_weak2 = self.downgrade();
-        self.imp().dir_model.connect_closure(
+        self.imp().tab().dir_model.connect_closure(
             "load-done",
             false,
             glib::closure_local!(move |model: crate::model::DirModel| {
                 let Some(win) = win_weak2.upgrade() else {
                     return;
                 };
-                if let Some(sort) = win.imp().sort_model.borrow().as_ref() {
+                if let Some(sort) = win.imp().tab().sort_model.borrow().as_ref() {
                     sort.set_streaming(false);
                 }
                 model.resolve_links();
                 let mut load_done_span = crate::perf::span("load-done");
                 let entered = win
                     .imp()
+                    .tab()
                     .zoxide_entered
                     .borrow()
                     .clone()
-                    .filter(|d| *d == win.imp().dir_model.current_path());
+                    .filter(|d| *d == win.imp().tab().dir_model.current_path());
                 if let Some(dir) = entered {
                     let weak = win.downgrade();
                     glib::idle_add_local_once(move || {
                         let Some(win) = weak.upgrade() else { return };
-                        let still = win.imp().zoxide_entered.borrow().as_ref() == Some(&dir);
+                        let still = win.imp().tab().zoxide_entered.borrow().as_ref() == Some(&dir);
                         if still {
-                            win.imp().zoxide_entered.replace(None);
+                            win.imp().tab().zoxide_entered.replace(None);
                             crate::core::zoxide::submit_add(dir);
                         }
                     });
                 }
-                let total = saturating_u32(win.imp().dir_model.imp().items.borrow().len());
+                let total = saturating_u32(win.imp().tab().dir_model.imp().items.borrow().len());
                 load_done_span.count(total as usize);
                 win.recount_dot_entries();
                 win.update_status(total, 0);
                 use crate::model::dir_model::FlatEnd;
-                match win.imp().dir_model.flat_end() {
+                match win.imp().tab().dir_model.flat_end() {
                     Some(FlatEnd::Partial(u)) => {
                         win.show_status_message(
                             &strings::msg_flat_partial(&u),
@@ -2103,43 +2108,43 @@ impl DrakeWindow {
                     win.stat_rows_for_sort();
                 }
                 #[cfg(feature = "git")]
-                win.update_git_symbols(&win.imp().dir_model.current_path());
+                win.update_git_symbols(&win.imp().tab().dir_model.current_path());
 
                 if let Some(clip) = win.core().borrow().clipboard.clone() {
                     if clip.kind == crate::core::ClipKind::Cut {
                         let _s = crate::perf::span("load-done-mark-cut");
                         let set: std::collections::HashSet<PathBuf> =
                             clip.paths.into_iter().collect();
-                        win.imp().dir_model.mark_cut(&set);
+                        win.imp().tab().dir_model.mark_cut(&set);
                     }
                 }
-                let pinned = win.imp().pinned_preview.borrow().clone();
+                let pinned = win.imp().tab().pinned_preview.borrow().clone();
                 if pinned.is_some() {
                     let _s = crate::perf::span("load-done-mark-pinned");
-                    win.imp().dir_model.mark_pinned(pinned.as_deref());
+                    win.imp().tab().dir_model.mark_pinned(pinned.as_deref());
                 }
 
-                let restore = win.imp().pending_select_restore.borrow_mut().take();
+                let restore = win.imp().tab().pending_select_restore.borrow_mut().take();
                 if let Some(state) = restore {
-                    let cur = win.imp().dir_model.current_path();
-                    let gen_now = win.imp().dir_model.generation();
+                    let cur = win.imp().tab().dir_model.current_path();
+                    let gen_now = win.imp().tab().dir_model.generation();
                     let belongs = state.dir == cur && state.generation == gen_now;
-                    if belongs && win.imp().pending_rename.borrow().is_none() {
+                    if belongs && win.imp().tab().pending_rename.borrow().is_none() {
                         let _s = crate::perf::span("load-done-restore");
                         let intent_path = state.intent.then(|| state.focus_path.clone()).flatten();
                         win.restore_after_refresh(state);
                         if let Some(path) = intent_path {
                             win.consume_rename_focus_intent(&path);
                         }
-                        if let Some(sel) = win.imp().selection.borrow().as_ref() {
+                        if let Some(sel) = win.imp().tab().selection.borrow().as_ref() {
                             win.update_status(total, saturating_u32(sel.selection().size()));
                         }
                     }
                 }
                 win.apply_trash_remark();
-                let gen_now = win.imp().dir_model.generation();
-                if win.imp().refresh_after_load.get() == Some(gen_now) {
-                    win.imp().refresh_after_load.set(None);
+                let gen_now = win.imp().tab().dir_model.generation();
+                if win.imp().tab().refresh_after_load.get() == Some(gen_now) {
+                    win.imp().tab().refresh_after_load.set(None);
                     win.queue_watch_refresh();
                 }
 
@@ -2155,33 +2160,41 @@ impl DrakeWindow {
         );
 
         let applying_win = self.downgrade();
-        self.imp().dir_model.connect_closure(
+        self.imp().tab().dir_model.connect_closure(
             "refresh-applying",
             false,
             glib::closure_local!(move |_model: crate::model::DirModel| {
                 let Some(win) = applying_win.upgrade() else {
                     return;
                 };
-                let cursor_gen = win.imp().cursor_gen.get();
-                let (should_capture, marks_stale) =
-                    win.imp().pending_select_restore.borrow().as_ref().map_or(
-                        (false, false),
-                        |state| {
-                            (
-                                !state.intent || state.cursor_gen != cursor_gen,
-                                state.marks_gen != win.imp().marks_gen.get(),
-                            )
-                        },
-                    );
+                let cursor_gen = win.imp().tab().cursor_gen.get();
+                let (should_capture, marks_stale) = win
+                    .imp()
+                    .tab()
+                    .pending_select_restore
+                    .borrow()
+                    .as_ref()
+                    .map_or((false, false), |state| {
+                        (
+                            !state.intent || state.cursor_gen != cursor_gen,
+                            state.marks_gen != win.imp().tab().marks_gen.get(),
+                        )
+                    });
                 if !should_capture {
                     if marks_stale {
                         win.recapture_restore_marks("refresh");
                     }
                     return;
                 }
-                let select_all = win.imp().selection.borrow().as_ref().is_some_and(|sel| {
-                    sel.n_items() > 0 && sel.selection().size() == u64::from(sel.n_items())
-                });
+                let select_all = win
+                    .imp()
+                    .tab()
+                    .selection
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|sel| {
+                        sel.n_items() > 0 && sel.selection().size() == u64::from(sel.n_items())
+                    });
                 let selection = if select_all {
                     Vec::new()
                 } else {
@@ -2195,7 +2208,8 @@ impl DrakeWindow {
                 let (landing_after, landing_before) =
                     win.vanish_landing(focus_path.is_some().then_some(focus_index));
                 let had_view_focus = win.focus_is_in_file_view() && !win.focus_in_headers();
-                let mut restore = win.imp().pending_select_restore.borrow_mut();
+                let tab = win.imp().tab();
+                let mut restore = tab.pending_select_restore.borrow_mut();
                 if let Some(state) = restore.as_mut() {
                     state.selection = selection;
                     state.select_all = select_all;
@@ -2205,13 +2219,13 @@ impl DrakeWindow {
                     state.landing_before = landing_before;
                     state.had_view_focus = had_view_focus;
                     state.intent = false;
-                    state.marks_gen = win.imp().marks_gen.get();
+                    state.marks_gen = win.imp().tab().marks_gen.get();
                 }
             }),
         );
 
         let fold_win = self.downgrade();
-        self.imp().dir_model.connect_closure(
+        self.imp().tab().dir_model.connect_closure(
             "listing-applying",
             false,
             glib::closure_local!(move |_model: crate::model::DirModel| {
@@ -2220,28 +2234,32 @@ impl DrakeWindow {
                 };
                 let stale = win
                     .imp()
+                    .tab()
                     .pending_select_restore
                     .borrow()
                     .as_ref()
-                    .is_some_and(|state| state.marks_gen != win.imp().marks_gen.get());
+                    .is_some_and(|state| state.marks_gen != win.imp().tab().marks_gen.get());
                 if stale {
                     win.recapture_restore_marks("load");
                 }
                 win.imp()
+                    .tab()
                     .fold_had_view_focus
                     .set(win.focus_is_in_file_view());
             }),
         );
 
         let cleared_win = self.downgrade();
-        self.imp().dir_model.connect_closure(
+        self.imp().tab().dir_model.connect_closure(
             "listing-cleared",
             false,
             glib::closure_local!(move |_model: crate::model::DirModel| {
                 let Some(win) = cleared_win.upgrade() else {
                     return;
                 };
-                if win.imp().fold_had_view_focus.replace(false) && !win.focus_is_in_file_view() {
+                if win.imp().tab().fold_had_view_focus.replace(false)
+                    && !win.focus_is_in_file_view()
+                {
                     let grabbed = win.grab_active_view_focus();
                     tracing::debug!(
                         grabbed,
@@ -2252,22 +2270,22 @@ impl DrakeWindow {
         );
 
         let tier_win = self.downgrade();
-        self.imp().dir_model.connect_closure(
+        self.imp().tab().dir_model.connect_closure(
             "link-tier-changed",
             false,
             glib::closure_local!(move |_model: crate::model::DirModel| {
                 let Some(win) = tier_win.upgrade() else {
                     return;
                 };
-                if win.imp().tier_resort_armed.replace(true) {
+                if win.imp().tab().tier_resort_armed.replace(true) {
                     return;
                 }
                 let weak = win.downgrade();
                 glib::timeout_add_local_once(crate::tuning::listing::RESORT_GAP, move || {
                     let Some(win) = weak.upgrade() else { return };
-                    win.imp().tier_resort_armed.set(false);
+                    win.imp().tab().tier_resort_armed.set(false);
                     tracing::debug!("sort: re-sort, links resolved (folders' tier, Type, Size)");
-                    let sort = win.imp().sort_model.borrow().clone();
+                    let sort = win.imp().tab().sort_model.borrow().clone();
                     if let Some(sort) = sort {
                         sort.resort();
                     }
@@ -2275,7 +2293,7 @@ impl DrakeWindow {
             }),
         );
         let refreshed_win = self.downgrade();
-        self.imp().dir_model.connect_closure(
+        self.imp().tab().dir_model.connect_closure(
             "refreshed",
             false,
             glib::closure_local!(move |_model: crate::model::DirModel| {
@@ -2283,10 +2301,10 @@ impl DrakeWindow {
                     return;
                 };
                 let _refresh = crate::perf::span("refresh-window");
-                win.imp().dir_model.resolve_links();
-                let total = saturating_u32(win.imp().dir_model.imp().items.borrow().len());
+                win.imp().tab().dir_model.resolve_links();
+                let total = saturating_u32(win.imp().tab().dir_model.imp().items.borrow().len());
                 win.recount_dot_entries();
-                let recent = win.imp().dir_model.take_recent();
+                let recent = win.imp().tab().dir_model.take_recent();
                 if !recent.is_empty() {
                     if let Some(clip) = win.core().borrow().clipboard.clone() {
                         if clip.kind == crate::core::ClipKind::Cut {
@@ -2297,7 +2315,7 @@ impl DrakeWindow {
                             }
                         }
                     }
-                    let pinned = win.imp().pinned_preview.borrow().clone();
+                    let pinned = win.imp().tab().pinned_preview.borrow().clone();
                     for entry in &recent {
                         entry.set_pinned(pinned.as_deref().is_some_and(|p| entry.path_is(p)));
                     }
@@ -2306,18 +2324,18 @@ impl DrakeWindow {
                     let _stat = crate::perf::span("refresh-window-stat");
                     win.stat_rows_for_sort();
                 }
-                if let Some(view) = win.imp().detail_view.borrow().as_ref() {
+                if let Some(view) = win.imp().tab().detail_view.borrow().as_ref() {
                     let _visible = crate::perf::span("refresh-window-visible");
                     view.request_visible_metadata();
                 }
                 #[cfg(feature = "git")]
-                win.update_git_symbols(&win.imp().dir_model.current_path());
-                let restore = win.imp().pending_select_restore.borrow_mut().take();
+                win.update_git_symbols(&win.imp().tab().dir_model.current_path());
+                let restore = win.imp().tab().pending_select_restore.borrow_mut().take();
                 if let Some(state) = restore {
-                    let model = &win.imp().dir_model;
+                    let model = &win.imp().tab().dir_model;
                     if state.dir == model.current_path()
                         && state.generation == model.generation()
-                        && win.imp().pending_rename.borrow().is_none()
+                        && win.imp().tab().pending_rename.borrow().is_none()
                     {
                         let intent_path = state.intent.then(|| state.focus_path.clone()).flatten();
                         let _restore = crate::perf::span("refresh-window-restore");
@@ -2330,6 +2348,7 @@ impl DrakeWindow {
                 win.apply_trash_remark();
                 let selected = win
                     .imp()
+                    .tab()
                     .selection
                     .borrow()
                     .as_ref()
@@ -2344,23 +2363,23 @@ impl DrakeWindow {
         );
 
         let failed_win = self.downgrade();
-        self.imp().dir_model.connect_closure(
+        self.imp().tab().dir_model.connect_closure(
             "refresh-failed",
             false,
             glib::closure_local!(move |_model: crate::model::DirModel, message: String| {
                 if let Some(win) = failed_win.upgrade() {
-                    win.imp().pending_select_restore.borrow_mut().take();
+                    win.imp().tab().pending_select_restore.borrow_mut().take();
                     win.show_status_message(&message, tracing::Level::WARN);
                 }
             }),
         );
         let load_failed_win = self.downgrade();
-        self.imp().dir_model.connect_closure(
+        self.imp().tab().dir_model.connect_closure(
             "load-failed",
             false,
             glib::closure_local!(move |_model: crate::model::DirModel, message: String| {
                 if let Some(win) = load_failed_win.upgrade() {
-                    if let Some(dir) = win.imp().zoxide_entered.borrow_mut().take() {
+                    if let Some(dir) = win.imp().tab().zoxide_entered.borrow_mut().take() {
                         tracing::debug!(target: "drake::zoxide", ?dir, "zoxide: not told, the listing failed");
                     }
                     win.show_status_message(&message, tracing::Level::WARN);
@@ -2369,7 +2388,7 @@ impl DrakeWindow {
         );
 
         let win_weak3 = self.downgrade();
-        self.imp().dir_model.connect_closure(
+        self.imp().tab().dir_model.connect_closure(
             "flat-batch",
             false,
             glib::closure_local!(move |_model: crate::model::DirModel| {
@@ -2415,7 +2434,7 @@ impl DrakeWindow {
             let fallout = last_focus
                 .upgrade()
                 .is_none_or(|before| !before.is_mapped());
-            win.imp().focus_by_fallout.set(fallout);
+            win.imp().tab().focus_by_fallout.set(fallout);
             let Some(w) = gtk4::prelude::GtkWindowExt::focus(win) else {
                 let before = last_focus.upgrade();
                 let gone = before.as_ref().and_then(|b| {
@@ -2500,9 +2519,10 @@ impl DrakeWindow {
                     let win = self.downgrade();
                     Box::new(move || {
                         win.upgrade()
-                            .filter(|w| w.imp().current_view.get() == ViewKind::Detail)
+                            .filter(|w| w.imp().tab().current_view.get() == ViewKind::Detail)
                             .and_then(|w| {
                                 w.imp()
+                                    .tab()
                                     .detail_view
                                     .borrow()
                                     .as_ref()
@@ -2516,6 +2536,7 @@ impl DrakeWindow {
                     Box::new(move || {
                         win.upgrade().and_then(|w| {
                             w.imp()
+                                .tab()
                                 .detail_view
                                 .borrow()
                                 .as_ref()
@@ -2527,7 +2548,7 @@ impl DrakeWindow {
                     let win = self.downgrade();
                     Box::new(move |i| {
                         if let Some(w) = win.upgrade() {
-                            if let Some(dv) = w.imp().detail_view.borrow().as_ref() {
+                            if let Some(dv) = w.imp().tab().detail_view.borrow().as_ref() {
                                 if let Some(t) = dv.header_titles().get(i) {
                                     t.grab_focus();
                                 }
@@ -2539,7 +2560,7 @@ impl DrakeWindow {
                     let win = self.downgrade();
                     Box::new(move || {
                         if let Some(w) = win.upgrade() {
-                            if let Some(dv) = w.imp().detail_view.borrow().as_ref() {
+                            if let Some(dv) = w.imp().tab().detail_view.borrow().as_ref() {
                                 dv.focus_first_header();
                             }
                         }
@@ -2549,7 +2570,7 @@ impl DrakeWindow {
                     let win = self.downgrade();
                     Box::new(move |i| {
                         if let Some(w) = win.upgrade() {
-                            if let Some(dv) = w.imp().detail_view.borrow().as_ref() {
+                            if let Some(dv) = w.imp().tab().detail_view.borrow().as_ref() {
                                 dv.sort_header_at(i);
                             }
                         }
@@ -2559,10 +2580,10 @@ impl DrakeWindow {
                     let win = self.downgrade();
                     Box::new(move || {
                         if let Some(w) = win.upgrade() {
-                            if let Some(dv) = w.imp().detail_view.borrow().as_ref() {
+                            if let Some(dv) = w.imp().tab().detail_view.borrow().as_ref() {
                                 dv.set_header_focusable(false);
                             }
-                            let ret = w.imp().header_return.take();
+                            let ret = w.imp().tab().header_return.take();
                             let back = ret.as_ref().and_then(|p| w.index_of_path(p));
                             tracing::debug!(?ret, ?back, "headers: return to body");
                             match back {
@@ -2576,9 +2597,9 @@ impl DrakeWindow {
                 },
             };
             let ops = std::rc::Rc::new(ops);
-            self.imp().header_ops.replace(Some(ops.clone()));
+            self.imp().tab().header_ops.replace(Some(ops.clone()));
             let yielder = crate::window::focus::body_header_yield(ops);
-            if let Some(dv) = self.imp().detail_view.borrow().as_ref() {
+            if let Some(dv) = self.imp().tab().detail_view.borrow().as_ref() {
                 dv.set_header_yield(yielder);
             }
         }
@@ -2618,7 +2639,7 @@ impl DrakeWindow {
             let leave = gtk4::EventControllerFocus::new();
             leave.connect_leave(move |_| {
                 if let Some(w) = win.upgrade() {
-                    if let Some(dv) = w.imp().detail_view.borrow().as_ref() {
+                    if let Some(dv) = w.imp().tab().detail_view.borrow().as_ref() {
                         dv.set_header_focusable(false);
                     }
                 }
@@ -2670,7 +2691,7 @@ impl DrakeWindow {
             }
         }
         self.user_changed_marks("click on empty space");
-        if let Some(sel) = self.imp().selection.borrow().as_ref() {
+        if let Some(sel) = self.imp().tab().selection.borrow().as_ref() {
             if sel.selection().size() > 0 {
                 sel.unselect_all();
             }
@@ -2684,10 +2705,11 @@ impl DrakeWindow {
         sx: f64,
         sy: f64,
     ) -> bool {
-        if self.imp().current_view.get() != ViewKind::Detail {
+        if self.imp().tab().current_view.get() != ViewKind::Detail {
             return false;
         }
-        let dv_ref = self.imp().detail_view.borrow();
+        let tab = self.imp().tab();
+        let dv_ref = tab.detail_view.borrow();
         let Some(dv) = dv_ref.as_ref() else {
             return false;
         };
@@ -2703,7 +2725,7 @@ impl DrakeWindow {
 
     pub(crate) fn clear_selection(&self) {
         self.user_changed_marks("click on a cell's padding");
-        if let Some(sel) = self.imp().selection.borrow().as_ref() {
+        if let Some(sel) = self.imp().tab().selection.borrow().as_ref() {
             if sel.selection().size() > 0 {
                 sel.unselect_all();
             }
@@ -2716,7 +2738,7 @@ impl DrakeWindow {
             p.file_name()
                 .map_or_default(|n| n.to_string_lossy().into_owned())
         };
-        let old = self.imp().sel_anchor.borrow().clone();
+        let old = self.imp().tab().sel_anchor.borrow().clone();
         let old_idx = old.as_deref().and_then(|p| self.index_of_path(p));
         let new_idx = path.as_deref().and_then(|p| self.index_of_path(p));
         tracing::debug!(
@@ -2726,7 +2748,7 @@ impl DrakeWindow {
             new = path.as_deref().map(name), new_idx,
             "sel/anchor",
         );
-        self.imp().sel_anchor.replace(path);
+        self.imp().tab().sel_anchor.replace(path);
     }
 
     pub fn select_path_with_modifiers(
@@ -2754,7 +2776,8 @@ impl DrakeWindow {
             return;
         }
         self.user_placed_cursor();
-        let sel_ref = self.imp().selection.borrow();
+        let tab = self.imp().tab();
+        let sel_ref = tab.selection.borrow();
         let Some(sel) = sel_ref.as_ref() else { return };
 
         let mut idx: Option<u32> = None;
@@ -2773,6 +2796,7 @@ impl DrakeWindow {
 
         let anchor_idx: Option<u32> = if shift {
             self.imp()
+                .tab()
                 .sel_anchor
                 .borrow()
                 .as_deref()
@@ -2821,15 +2845,15 @@ impl DrakeWindow {
     }
 
     fn focus_row_at_index(&self, i: u32) {
-        tracing::debug!(i, view = ?self.imp().current_view.get(), "focus_row_at_index");
-        match self.imp().current_view.get() {
+        tracing::debug!(i, view = ?self.imp().tab().current_view.get(), "focus_row_at_index");
+        match self.imp().tab().current_view.get() {
             ViewKind::Detail => {
-                if let Some(dv) = self.imp().detail_view.borrow().as_ref() {
+                if let Some(dv) = self.imp().tab().detail_view.borrow().as_ref() {
                     dv.focus_to(i);
                 }
             }
             ViewKind::Thumb => {
-                if let Some(tv) = self.imp().thumbnail_view.borrow().as_ref() {
+                if let Some(tv) = self.imp().tab().thumbnail_view.borrow().as_ref() {
                     tv.focus_to(i);
                 }
             }
@@ -2843,7 +2867,7 @@ impl DrakeWindow {
     }
 
     pub(crate) fn commit_rename_and_step(&self, downward: bool) {
-        self.imp().cursor_placed.set(true);
+        self.imp().tab().cursor_placed.set(true);
         let Some(cell) = self.editing_name_cell() else {
             return;
         };
@@ -2854,7 +2878,8 @@ impl DrakeWindow {
             return;
         };
         let neighbour = {
-            let sel_ref = self.imp().selection.borrow();
+            let tab = self.imp().tab();
+            let sel_ref = tab.selection.borrow();
             let Some(sel) = sel_ref.as_ref() else { return };
             let n = sel.n_items();
             let j = match downward {
@@ -2871,9 +2896,15 @@ impl DrakeWindow {
             if self.mode_policy().target_marks {
                 self.user_changed_marks("rename step");
             }
-            let mut pending = self.imp().pending_rename_focus.borrow_mut();
+            let tab = self.imp().tab();
+            let mut pending = tab.pending_rename_focus.borrow_mut();
             if let Some((_, n, until, _)) = pending.take() {
-                *pending = Some((neighbour.clone(), n, until, self.imp().marks_gen.get()));
+                *pending = Some((
+                    neighbour.clone(),
+                    n,
+                    until,
+                    self.imp().tab().marks_gen.get(),
+                ));
             }
         }
         self.place_target(&neighbour);
@@ -2898,6 +2929,7 @@ impl DrakeWindow {
         use gtk4::gdk::Key;
         let n = self
             .imp()
+            .tab()
             .selection
             .borrow()
             .as_ref()
@@ -2911,19 +2943,22 @@ impl DrakeWindow {
         }
         let height = self
             .imp()
+            .tab()
             .file_scroll
             .borrow()
             .as_ref()
             .map_or(1.0, |scroll| scroll.vadjustment().page_size());
-        let step = match self.imp().current_view.get() {
+        let step = match self.imp().tab().current_view.get() {
             ViewKind::Detail => self
                 .imp()
+                .tab()
                 .detail_view
                 .borrow()
                 .as_ref()
                 .map_or(1, |view| view.page_step(height)),
             ViewKind::Thumb => self
                 .imp()
+                .tab()
                 .thumbnail_view
                 .borrow()
                 .as_ref()
@@ -2936,6 +2971,7 @@ impl DrakeWindow {
         use gtk4::gdk::Key;
         let n = self
             .imp()
+            .tab()
             .selection
             .borrow()
             .as_ref()
@@ -2948,6 +2984,7 @@ impl DrakeWindow {
             let (down, step) = self.page_step(key)?;
             let current = cursor.unwrap_or_else(|| {
                 self.imp()
+                    .tab()
                     .selection
                     .borrow()
                     .as_ref()
@@ -2961,9 +2998,10 @@ impl DrakeWindow {
                 current.saturating_sub(step)
             });
         }
-        let thumb = self.imp().current_view.get() == ViewKind::Thumb;
+        let thumb = self.imp().tab().current_view.get() == ViewKind::Thumb;
         let row = if thumb {
             self.imp()
+                .tab()
                 .thumbnail_view
                 .borrow()
                 .as_ref()
@@ -2985,7 +3023,8 @@ impl DrakeWindow {
     pub(super) fn move_and_select(&self, target: u32) {
         self.user_changed_marks("move");
         let path = {
-            let sel_ref = self.imp().selection.borrow();
+            let tab = self.imp().tab();
+            let sel_ref = tab.selection.borrow();
             let Some(sel) = sel_ref.as_ref() else { return };
             sel.select_item(target, true);
             sel.item(target)
@@ -3002,6 +3041,7 @@ impl DrakeWindow {
         self.user_changed_marks("extend");
         let anchor = self
             .imp()
+            .tab()
             .sel_anchor
             .borrow()
             .as_deref()
@@ -3023,7 +3063,7 @@ impl DrakeWindow {
         } else {
             (target, anchor)
         };
-        if let Some(sel) = self.imp().selection.borrow().as_ref() {
+        if let Some(sel) = self.imp().tab().selection.borrow().as_ref() {
             sel.select_range(lo, hi - lo + 1, true);
         }
         tracing::debug!(target: "drake::selection", anchor, target, lo, hi, "sel/extend");
@@ -3032,7 +3072,7 @@ impl DrakeWindow {
     }
 
     fn unmark_click(&self, target: u32) -> Option<u32> {
-        let sel = self.imp().selection.borrow().clone()?;
+        let sel = self.imp().tab().selection.borrow().clone()?;
         if target >= sel.n_items() {
             return None;
         }
@@ -3041,6 +3081,7 @@ impl DrakeWindow {
             .and_then(|p| self.index_of_path(&p))
             .or_else(|| {
                 self.imp()
+                    .tab()
                     .sel_anchor
                     .borrow()
                     .as_deref()
@@ -3058,16 +3099,16 @@ impl DrakeWindow {
     }
 
     fn bulk_click(&self, target: u32) -> Option<u32> {
-        let sel = self.imp().selection.borrow().clone()?;
+        let sel = self.imp().tab().selection.borrow().clone()?;
         let n = sel.n_items();
         if target >= n {
             return None;
         }
         let path_at = |i: u32| sel.item(i).and_downcast::<FileEntry>().map(|e| e.path());
         let live = sel.selection();
-        let cursor_gen = self.imp().cursor_gen.get();
+        let cursor_gen = self.imp().tab().cursor_gen.get();
         let cursor = self.focused_path().and_then(|p| self.index_of_path(&p));
-        let open = self.imp().bulk.borrow().clone().and_then(|b| {
+        let open = self.imp().tab().bulk.borrow().clone().and_then(|b| {
             if b.still_open(n, path_at, &live, cursor_gen) {
                 Some(b)
             } else {
@@ -3085,6 +3126,7 @@ impl DrakeWindow {
             let from = cursor
                 .or_else(|| {
                     self.imp()
+                        .tab()
                         .sel_anchor
                         .borrow()
                         .as_deref()
@@ -3123,26 +3165,26 @@ impl DrakeWindow {
         let marks = range.marks();
         tracing::debug!(target: "drake::selection", target, fixed, opened, lo = range.lo, hi = range.hi,
             marked = marks.size(), "sel/bulk-click");
-        self.imp().bulk.replace(Some(range));
+        self.imp().tab().bulk.replace(Some(range));
         sel.set_selection(&marks, &gtk4::Bitset::new_range(0, n));
         Some(moving)
     }
 
     fn adjust_selection_edge(&self, grow: bool, downward: bool, step: u32) {
         self.user_changed_marks("bulk step");
-        let Some(sel) = self.imp().selection.borrow().clone() else {
+        let Some(sel) = self.imp().tab().selection.borrow().clone() else {
             return;
         };
         let n = sel.n_items();
         if n == 0 {
-            self.imp().bulk.replace(None);
+            self.imp().tab().bulk.replace(None);
             return;
         }
         let path_at = |i: u32| sel.item(i).and_downcast::<FileEntry>().map(|e| e.path());
         let live = sel.selection();
-        let cursor_gen = self.imp().cursor_gen.get();
+        let cursor_gen = self.imp().tab().cursor_gen.get();
         let cursor = self.focused_path().and_then(|p| self.index_of_path(&p));
-        let open = self.imp().bulk.borrow().clone().and_then(|b| {
+        let open = self.imp().tab().bulk.borrow().clone().and_then(|b| {
             if b.still_open(n, path_at, &live, cursor_gen) {
                 Some(b)
             } else {
@@ -3156,7 +3198,7 @@ impl DrakeWindow {
         let (base, holes, lo, hi, opened) = if let Some(b) = open {
             (b.base, b.holes, b.lo, b.hi, false)
         } else {
-            self.imp().bulk.replace(None);
+            self.imp().tab().bulk.replace(None);
             let Some(c) = cursor else {
                 tracing::debug!(target: "drake::selection", "sel/bulk: no cursor row");
                 return;
@@ -3205,17 +3247,17 @@ impl DrakeWindow {
         let marks = range.marks();
         tracing::debug!(target: "drake::selection", grow, downward, step, opened, lo, hi,
             marked = marks.size(), "sel/bulk");
-        self.imp().bulk.replace(Some(range));
+        self.imp().tab().bulk.replace(Some(range));
         sel.set_selection(&marks, &gtk4::Bitset::new_range(0, n));
 
-        match self.imp().current_view.get() {
+        match self.imp().tab().current_view.get() {
             ViewKind::Detail => {
-                if let Some(dv) = self.imp().detail_view.borrow().as_ref() {
+                if let Some(dv) = self.imp().tab().detail_view.borrow().as_ref() {
                     dv.focus_to(edge);
                 }
             }
             ViewKind::Thumb => {
-                if let Some(tv) = self.imp().thumbnail_view.borrow().as_ref() {
+                if let Some(tv) = self.imp().tab().thumbnail_view.borrow().as_ref() {
                     tv.focus_to(edge);
                 }
             }
@@ -3243,10 +3285,11 @@ impl DrakeWindow {
     }
 
     fn press_is_on_detail_header(&self, x: f64, y: f64) -> bool {
-        if self.imp().current_view.get() != ViewKind::Detail {
+        if self.imp().tab().current_view.get() != ViewKind::Detail {
             return false;
         }
-        let dv_ref = self.imp().detail_view.borrow();
+        let tab = self.imp().tab();
+        let dv_ref = tab.detail_view.borrow();
         let Some(dv) = dv_ref.as_ref() else {
             return false;
         };
@@ -3266,7 +3309,8 @@ impl DrakeWindow {
     }
 
     fn focus_is_in_file_view(&self) -> bool {
-        let scroll_ref = self.imp().file_scroll.borrow();
+        let tab = self.imp().tab();
+        let scroll_ref = tab.file_scroll.borrow();
         let Some(scroll) = scroll_ref.as_ref() else {
             return false;
         };
@@ -3289,7 +3333,8 @@ impl DrakeWindow {
     }
 
     fn focus_is_in_headers(&self) -> bool {
-        let dv_ref = self.imp().detail_view.borrow();
+        let tab = self.imp().tab();
+        let dv_ref = tab.detail_view.borrow();
         let Some(dv) = dv_ref.as_ref() else {
             return false;
         };
@@ -3347,7 +3392,8 @@ impl DrakeWindow {
     }
 
     pub(crate) fn editing_name_cell(&self) -> Option<views::DrakeNameCell> {
-        let scroll_ref = self.imp().file_scroll.borrow();
+        let tab = self.imp().tab();
+        let scroll_ref = tab.file_scroll.borrow();
         let root = scroll_ref.as_ref()?.child()?;
         find_editing_name_cell(&root)
     }
@@ -3407,7 +3453,7 @@ impl DrakeWindow {
     }
 
     pub fn toggle_view(&self) {
-        let next = match self.imp().current_view.get() {
+        let next = match self.imp().tab().current_view.get() {
             ViewKind::Detail => ViewKind::Thumb,
             ViewKind::Thumb => ViewKind::Detail,
         };
@@ -3421,11 +3467,11 @@ impl DrakeWindow {
     }
 
     pub fn set_flat_view(&self, on: bool, reason: &str) {
-        if self.imp().flat_view.get() == on {
+        if self.imp().tab().flat_view.get() == on {
             return;
         }
         tracing::info!(on, reason, "flat: switch");
-        self.imp().flat_view.set(on);
+        self.imp().tab().flat_view.set(on);
         self.dispatch(Command::SetFlatView {
             window_id: self.window_id(),
             on,
@@ -3437,10 +3483,10 @@ impl DrakeWindow {
                 btn.remove_css_class("active");
             }
         }
-        if let Some(dv) = self.imp().detail_view.borrow().as_ref() {
-            self.imp().applying_sort.set(true);
+        if let Some(dv) = self.imp().tab().detail_view.borrow().as_ref() {
+            self.imp().tab().applying_sort.set(true);
             dv.set_flat(on);
-            self.imp().applying_sort.set(false);
+            self.imp().tab().applying_sort.set(false);
         }
         if reason != "navigate" {
             self.refresh();
@@ -3448,22 +3494,24 @@ impl DrakeWindow {
     }
 
     fn load_folder(&self, path: &std::path::Path) {
-        if self.imp().flat_view.get() {
+        if self.imp().tab().flat_view.get() {
             self.imp()
+                .tab()
                 .dir_model
-                .load_flat(path, self.imp().show_hidden.get());
+                .load_flat(path, self.imp().tab().show_hidden.get());
         } else {
-            self.imp().dir_model.load(path);
+            self.imp().tab().dir_model.load(path);
         }
     }
 
     pub fn apply_view(&self, kind: ViewKind) {
-        let scroll_ref = self.imp().file_scroll.borrow();
+        let tab = self.imp().tab();
+        let scroll_ref = tab.file_scroll.borrow();
         let Some(scroll) = scroll_ref.as_ref() else {
             return;
         };
 
-        if self.imp().current_view.get() == kind {
+        if self.imp().tab().current_view.get() == kind {
             return;
         }
         let _span = crate::perf::span("view-apply");
@@ -3478,13 +3526,13 @@ impl DrakeWindow {
         };
 
         if kind != ViewKind::Detail {
-            if let Some(dv) = self.imp().detail_view.borrow().as_ref() {
+            if let Some(dv) = self.imp().tab().detail_view.borrow().as_ref() {
                 dv.set_header_focusable(false);
             }
-            self.imp().header_return.take();
+            self.imp().tab().header_return.take();
         }
 
-        self.imp().current_view.set(kind);
+        self.imp().tab().current_view.set(kind);
 
         if let Some(btn) = self.imp().view_btn.borrow().as_ref() {
             match kind {
@@ -3493,10 +3541,10 @@ impl DrakeWindow {
             }
         }
 
-        let selection = self.imp().selection.borrow().clone();
+        let selection = self.imp().tab().selection.borrow().clone();
         if let (Some(dv), Some(tv)) = (
-            self.imp().detail_view.borrow().as_ref(),
-            self.imp().thumbnail_view.borrow().as_ref(),
+            self.imp().tab().detail_view.borrow().as_ref(),
+            self.imp().tab().thumbnail_view.borrow().as_ref(),
         ) {
             match kind {
                 ViewKind::Detail => {
@@ -3523,14 +3571,14 @@ impl DrakeWindow {
         match kind {
             ViewKind::Detail => {
                 scroll.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Automatic);
-                if let Some(dv) = self.imp().detail_view.borrow().as_ref() {
+                if let Some(dv) = self.imp().tab().detail_view.borrow().as_ref() {
                     scroll.set_child(Some(&dv.widget()));
                 }
             }
             ViewKind::Thumb => {
                 scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
-                if let Some(tv) = self.imp().thumbnail_view.borrow().as_ref() {
-                    tv.set_pixel_size(self.imp().thumb_cell_size.get());
+                if let Some(tv) = self.imp().tab().thumbnail_view.borrow().as_ref() {
+                    tv.set_pixel_size(self.imp().tab().thumb_cell_size.get());
                     scroll.set_child(Some(tv.widget()));
                 }
             }
@@ -3656,9 +3704,10 @@ impl DrakeWindow {
             .as_ref()
             .is_some_and(|p| p.widget().is_visible());
         if !visible {
-            let pinned = self.imp().pinned_preview.borrow().is_some();
+            let pinned = self.imp().tab().pinned_preview.borrow().is_some();
             let candidate = self
                 .imp()
+                .tab()
                 .selection
                 .borrow()
                 .as_ref()
@@ -3882,8 +3931,8 @@ impl DrakeWindow {
             .borrow()
             .as_ref()
             .map_or(0, width_probe::WidthProbe::last_width);
-        if imp.current_view.get() == ViewKind::Thumb {
-            if let Some(view) = imp.thumbnail_view.borrow().as_ref() {
+        if imp.tab().current_view.get() == ViewKind::Thumb {
+            if let Some(view) = imp.tab().thumbnail_view.borrow().as_ref() {
                 view.prepare_width(file_view);
             }
         }
@@ -3894,10 +3943,11 @@ impl DrakeWindow {
     fn min_file_view(&self) -> i32 {
         let configured = crate::config::get().sidebar.min_file_view_px;
         let imp = self.imp();
-        if configured == 0 || imp.current_view.get() != ViewKind::Detail {
+        if configured == 0 || imp.tab().current_view.get() != ViewKind::Detail {
             return configured;
         }
-        let view_ref = imp.detail_view.borrow();
+        let tab = imp.tab();
+        let view_ref = tab.detail_view.borrow();
         let Some(view) = view_ref.as_ref() else {
             return configured;
         };
@@ -3925,11 +3975,11 @@ impl DrakeWindow {
 
     fn refit_detail(&self) {
         let imp = self.imp();
-        if imp.current_view.get() != ViewKind::Detail {
+        if imp.tab().current_view.get() != ViewKind::Detail {
             return;
         }
         let settled = !self.layout_pending();
-        if let Some(view) = imp.detail_view.borrow().as_ref() {
+        if let Some(view) = imp.tab().detail_view.borrow().as_ref() {
             view.refit(settled);
         }
     }
@@ -4243,7 +4293,7 @@ impl DrakeWindow {
             drop(panel_ref);
             drop(paned_ref);
             self.apply_preview_width();
-            if let Some(sel) = self.imp().selection.borrow().as_ref() {
+            if let Some(sel) = self.imp().tab().selection.borrow().as_ref() {
                 self.update_preview(sel);
             }
         }
@@ -4251,10 +4301,10 @@ impl DrakeWindow {
 
     pub fn reload_column_config(&self) {
         let folders_first = crate::config::load_folders_first();
-        if let Some(scroll) = self.imp().file_scroll.borrow().as_ref() {
+        if let Some(scroll) = self.imp().tab().file_scroll.borrow().as_ref() {
             set_density_class(scroll);
         }
-        if let Some(dv) = self.imp().detail_view.borrow().as_ref() {
+        if let Some(dv) = self.imp().tab().detail_view.borrow().as_ref() {
             dv.apply_column_config();
             dv.apply_folders_first(folders_first);
         }
@@ -4270,15 +4320,17 @@ impl DrakeWindow {
     }
 
     fn autofit_detail_columns(&self) {
-        if self.imp().current_view.get() != ViewKind::Detail {
+        if self.imp().tab().current_view.get() != ViewKind::Detail {
             return;
         }
         let win = self.downgrade();
         glib::idle_add_local_once(move || {
             let Some(win) = win.upgrade() else { return };
-            let dv_ref = win.imp().detail_view.borrow();
+            let tab = win.imp().tab();
+            let dv_ref = tab.detail_view.borrow();
             let Some(dv) = dv_ref.as_ref() else { return };
-            let sm_ref = win.imp().sort_model.borrow();
+            let tab = win.imp().tab();
+            let sm_ref = tab.sort_model.borrow();
             let Some(sm) = sm_ref.as_ref() else { return };
             dv.autofit_sliced(sm.upcast_ref::<gtk4::gio::ListModel>());
         });
@@ -4333,7 +4385,7 @@ impl DrakeWindow {
         if !panel.widget().is_visible() {
             return;
         }
-        let pinned = self.imp().pinned_preview.borrow().clone();
+        let pinned = self.imp().tab().pinned_preview.borrow().clone();
         let path = pinned.as_deref().or(path);
         let same = self.imp().last_preview_path.borrow().as_deref() == path;
         if same {
@@ -4405,7 +4457,7 @@ impl DrakeWindow {
 
     #[cfg(feature = "preview-rich")]
     fn toggle_preview_pin(&self) {
-        if self.imp().pinned_preview.borrow().is_some() {
+        if self.imp().tab().pinned_preview.borrow().is_some() {
             self.unpin_preview("button");
             return;
         }
@@ -4413,23 +4465,23 @@ impl DrakeWindow {
             return;
         };
         tracing::debug!(path = %path.display(), "preview: pin");
-        self.imp().dir_model.mark_pinned(Some(&path));
-        *self.imp().pinned_preview.borrow_mut() = Some(path);
+        self.imp().tab().dir_model.mark_pinned(Some(&path));
+        *self.imp().tab().pinned_preview.borrow_mut() = Some(path);
         if let Some(panel) = self.imp().preview_panel.borrow().as_ref() {
             panel.set_pinned_state(true);
         }
     }
 
     fn unpin_preview(&self, reason: &str) {
-        let Some(path) = self.imp().pinned_preview.borrow_mut().take() else {
+        let Some(path) = self.imp().tab().pinned_preview.borrow_mut().take() else {
             return;
         };
         tracing::debug!(path = %path.display(), reason, "preview: unpin");
-        self.imp().dir_model.mark_pinned(None);
+        self.imp().tab().dir_model.mark_pinned(None);
         if let Some(panel) = self.imp().preview_panel.borrow().as_ref() {
             panel.set_pinned_state(false);
         }
-        let sel = self.imp().selection.borrow().clone();
+        let sel = self.imp().tab().selection.borrow().clone();
         if let Some(sel) = sel {
             self.update_preview(&sel);
         }
@@ -4437,7 +4489,7 @@ impl DrakeWindow {
 
     #[cfg(feature = "preview-rich")]
     fn goto_pinned_preview(&self) {
-        let Some(path) = self.imp().pinned_preview.borrow().clone() else {
+        let Some(path) = self.imp().tab().pinned_preview.borrow().clone() else {
             return;
         };
         tracing::debug!(path = %path.display(), "preview: go to pinned file");
@@ -4509,19 +4561,19 @@ impl DrakeWindow {
         let Some(dir) = path.parent().map(std::path::Path::to_path_buf) else {
             return;
         };
-        let here = dir == self.imp().dir_model.current_path();
+        let here = dir == self.imp().tab().dir_model.current_path();
         let search_hit_view = self.search_hit_view_shown();
-        tracing::debug!(path = %path.display(), here, flat = self.imp().flat_view.get(), search_hit_view, "reveal in folder");
+        tracing::debug!(path = %path.display(), here, flat = self.imp().tab().flat_view.get(), search_hit_view, "reveal in folder");
         if here && search_hit_view {
             self.recursive_reveal_in_root(path);
             return;
         }
-        if here && !self.imp().flat_view.get() {
+        if here && !self.imp().tab().flat_view.get() {
             self.focus_file(&path);
             return;
         }
-        *self.imp().pending_reveal.borrow_mut() =
-            Some((dir.clone(), path, self.imp().marks_gen.get()));
+        *self.imp().tab().pending_reveal.borrow_mut() =
+            Some((dir.clone(), path, self.imp().tab().marks_gen.get()));
         if here {
             self.set_flat_view(false, "show-in-folder");
         } else {
@@ -4548,8 +4600,8 @@ impl DrakeWindow {
     }
 
     fn clear_type_ahead(&self) {
-        self.imp().type_ahead_buf.borrow_mut().clear();
-        if let Some(id) = self.imp().type_ahead_reset.borrow_mut().take() {
+        self.imp().tab().type_ahead_buf.borrow_mut().clear();
+        if let Some(id) = self.imp().tab().type_ahead_reset.borrow_mut().take() {
             id.remove();
         }
     }
@@ -4560,7 +4612,8 @@ impl DrakeWindow {
 
         let ch = ch.to_ascii_lowercase();
         let query = {
-            let mut buf = self.imp().type_ahead_buf.borrow_mut();
+            let tab = self.imp().tab();
+            let mut buf = tab.type_ahead_buf.borrow_mut();
             buf.push(ch);
             buf.clone()
         };
@@ -4570,15 +4623,15 @@ impl DrakeWindow {
             best = self.best_type_ahead_match(&restart);
             if best.is_some() {
                 tracing::debug!(dropped = %query, "type-ahead: no match, restarted from the last key");
-                *self.imp().type_ahead_buf.borrow_mut() = restart;
+                *self.imp().tab().type_ahead_buf.borrow_mut() = restart;
             }
         }
         if best.is_none() {
             tracing::debug!(query = %query, "type-ahead: no match, buffer cleared");
-            self.imp().type_ahead_buf.borrow_mut().clear();
+            self.imp().tab().type_ahead_buf.borrow_mut().clear();
         }
 
-        if let Some(id) = self.imp().type_ahead_reset.borrow_mut().take() {
+        if let Some(id) = self.imp().tab().type_ahead_reset.borrow_mut().take() {
             id.remove();
         }
         {
@@ -4590,10 +4643,10 @@ impl DrakeWindow {
             });
             let id = glib::timeout_add_local_once(delay, move || {
                 let Some(win) = win.upgrade() else { return };
-                win.imp().type_ahead_buf.borrow_mut().clear();
-                *win.imp().type_ahead_reset.borrow_mut() = None;
+                win.imp().tab().type_ahead_buf.borrow_mut().clear();
+                *win.imp().tab().type_ahead_reset.borrow_mut() = None;
             });
-            *self.imp().type_ahead_reset.borrow_mut() = Some(id);
+            *self.imp().tab().type_ahead_reset.borrow_mut() = Some(id);
         }
 
         if let Some(i) = best {
@@ -4608,6 +4661,7 @@ impl DrakeWindow {
     fn stat_rows_for_sort(&self) {
         let key = self
             .imp()
+            .tab()
             .detail_view
             .borrow()
             .as_ref()
@@ -4623,7 +4677,7 @@ impl DrakeWindow {
             }
         });
         crate::model::stat_entry::request_all(
-            &self.imp().dir_model,
+            &self.imp().tab().dir_model,
             self.window_id(),
             key == "acl",
             hook,
@@ -4633,6 +4687,7 @@ impl DrakeWindow {
     fn metadata_landed(&self, filled: &[FileEntry]) {
         let by_meta = self
             .imp()
+            .tab()
             .detail_view
             .borrow()
             .as_ref()
@@ -4643,20 +4698,21 @@ impl DrakeWindow {
         }
         let sorting = self
             .imp()
+            .tab()
             .sort_model
             .borrow()
             .as_ref()
             .is_some_and(super::model::sorted::SortedModel::pending);
         if !sorting && filled.len() <= crate::tuning::listing::SORT_UPDATE_ROWS {
-            self.imp().dir_model.entries_changed(filled);
+            self.imp().tab().dir_model.entries_changed(filled);
         } else {
             self.schedule_resort();
         }
     }
 
     fn schedule_resort(&self) {
-        if self.imp().resort_timer.borrow().is_some() {
-            self.imp().resort_pending.set(true);
+        if self.imp().tab().resort_timer.borrow().is_some() {
+            self.imp().tab().resort_pending.set(true);
             return;
         }
         let win = self.downgrade();
@@ -4673,17 +4729,18 @@ impl DrakeWindow {
         let win = self.downgrade();
         let id = glib::timeout_add_local_once(RESORT_GAP, move || {
             let Some(win) = win.upgrade() else { return };
-            *win.imp().resort_timer.borrow_mut() = None;
-            if win.imp().resort_pending.replace(false) {
+            *win.imp().tab().resort_timer.borrow_mut() = None;
+            if win.imp().tab().resort_pending.replace(false) {
                 win.resort_by_meta("coalesced batches");
                 win.arm_resort_gap();
             }
         });
-        *self.imp().resort_timer.borrow_mut() = Some(id);
+        *self.imp().tab().resort_timer.borrow_mut() = Some(id);
     }
 
     fn resort_by_meta(&self, why: &str) {
-        let dv = self.imp().detail_view.borrow();
+        let tab = self.imp().tab();
+        let dv = tab.detail_view.borrow();
         let by_meta = dv
             .as_ref()
             .and_then(views::detail::DetailView::primary_sort)
@@ -4700,7 +4757,8 @@ impl DrakeWindow {
     }
 
     pub(super) fn best_match_by(&self, score: impl Fn(&str) -> Option<u32>) -> Option<u32> {
-        let sel_ref = self.imp().selection.borrow();
+        let tab = self.imp().tab();
+        let sel_ref = tab.selection.borrow();
         let sel = sel_ref.as_ref()?;
         let mut best: Option<(u32, u32)> = None;
         for i in 0..sel.n_items() {
@@ -4725,6 +4783,7 @@ impl DrakeWindow {
         };
         let len = self
             .imp()
+            .tab()
             .selection
             .borrow()
             .as_ref()
@@ -4735,6 +4794,7 @@ impl DrakeWindow {
         };
         let Some(path) = self
             .imp()
+            .tab()
             .selection
             .borrow()
             .as_ref()
@@ -4761,20 +4821,22 @@ impl DrakeWindow {
     }
 
     fn select_and_scroll_to(&self, path: &std::path::Path) {
-        let sel_ref = self.imp().selection.borrow();
+        let tab = self.imp().tab();
+        let sel_ref = tab.selection.borrow();
         if let Some(sel) = sel_ref.as_ref() {
             for i in 0..sel.n_items() {
                 if let Some(e) = sel.item(i).and_downcast::<FileEntry>() {
                     if e.path() == path {
                         sel.select_item(i, true);
-                        match self.imp().current_view.get() {
+                        match self.imp().tab().current_view.get() {
                             ViewKind::Detail => {
-                                if let Some(dv) = self.imp().detail_view.borrow().as_ref() {
+                                if let Some(dv) = self.imp().tab().detail_view.borrow().as_ref() {
                                     dv.scroll_to(i);
                                 }
                             }
                             ViewKind::Thumb => {
-                                if let Some(tv) = self.imp().thumbnail_view.borrow().as_ref() {
+                                if let Some(tv) = self.imp().tab().thumbnail_view.borrow().as_ref()
+                                {
                                     tv.scroll_to(i);
                                 }
                             }
@@ -4942,7 +5004,7 @@ impl DrakeWindow {
                                 },
                             )
                         };
-                        let prev = win.imp().hover_probe_gen.replace(id);
+                        let prev = win.imp().tab().hover_probe_gen.replace(id);
                         crate::SCHEDULER.cancel(prev);
                         tracing::debug!(
                             gen = id.0,
@@ -4955,7 +5017,7 @@ impl DrakeWindow {
                         glib::spawn_future_local(async move {
                             let Ok(probe) = rx.recv().await else { return };
                             let Some(win2) = win2.upgrade() else { return };
-                            if win2.imp().hover_probe_gen.get() != id {
+                            if win2.imp().tab().hover_probe_gen.get() != id {
                                 tracing::debug!(
                                     gen = id.0,
                                     "drop-hover: probe superseded, dropping"
@@ -5005,7 +5067,7 @@ impl DrakeWindow {
                 let Some((paths, is_move)) = crate::window::views::drop_paths(target, value) else {
                     return false;
                 };
-                let dest = into.unwrap_or_else(|| win.imp().dir_model.current_path());
+                let dest = into.unwrap_or_else(|| win.imp().tab().dir_model.current_path());
                 tracing::debug!(dest = %dest.display(), "drop: destination");
                 win.drop_files_to(paths, dest, is_move)
             });
@@ -5037,7 +5099,7 @@ impl DrakeWindow {
                 return false;
             };
             let drop = drop.clone();
-            let dest = win.imp().dir_model.current_path();
+            let dest = win.imp().tab().dir_model.current_path();
             glib::spawn_future_local(async move {
                 let local = read_dropped_local_files(&drop).await;
                 if !local.is_empty() {
@@ -5071,7 +5133,7 @@ impl DrakeWindow {
     }
 
     fn pick_row_at(&self, x: f64, y: f64) -> Option<(gtk4::Widget, PathBuf)> {
-        let scroll = self.imp().file_scroll.borrow().clone()?;
+        let scroll = self.imp().tab().file_scroll.borrow().clone()?;
         let mut w = scroll.pick(x, y, gtk4::PickFlags::DEFAULT)?;
         loop {
             if let Some(path) = crate::window::views::row_path(&w) {
@@ -5248,11 +5310,13 @@ impl DrakeWindow {
     }
 
     pub fn show_row_context_menu_at(&self, x: f64, y: f64) {
-        let scroll_ref = self.imp().file_scroll.borrow();
+        let tab = self.imp().tab();
+        let scroll_ref = tab.file_scroll.borrow();
         let Some(scroll) = scroll_ref.as_ref().cloned() else {
             return;
         };
-        let sel_ref = self.imp().selection.borrow();
+        let tab = self.imp().tab();
+        let sel_ref = tab.selection.borrow();
         let Some(selection) = sel_ref.as_ref() else {
             return;
         };
@@ -5294,7 +5358,7 @@ impl DrakeWindow {
     }
 
     fn present_context_menu_at_focus(&self) {
-        let Some(scroll) = self.imp().file_scroll.borrow().clone() else {
+        let Some(scroll) = self.imp().tab().file_scroll.borrow().clone() else {
             return;
         };
         let (x, y) = self
@@ -5333,7 +5397,7 @@ impl DrakeWindow {
         };
         let n_selected = targets.len();
         let first = targets.first().and_then(|p| self.entry_of(p));
-        let cwd = self.imp().dir_model.current_path();
+        let cwd = self.imp().tab().dir_model.current_path();
         let (title, detail) = match (n_selected, first.as_ref()) {
             (1, Some(e)) => {
                 let detail = (!e.is_dir() && e.meta_loaded())
@@ -5416,7 +5480,7 @@ impl DrakeWindow {
                         "link.edit",
                     ));
                 }
-                if one && (self.imp().flat_view.get() || self.search_hit_view_shown()) {
+                if one && (self.imp().tab().flat_view.get() || self.search_hit_view_shown()) {
                     open.push(
                         Row::new("show-in-folder", strings::LBL_MENU_SHOW_IN_FOLDER)
                             .icon("folder-open-symbolic"),
@@ -5549,7 +5613,7 @@ impl DrakeWindow {
 
     fn activate_menu_id(&self, id: &str, target_dir: &std::path::Path) {
         tracing::debug!(id, target_dir = %target_dir.display(), "context menu: activate id");
-        let cwd = self.imp().dir_model.current_path();
+        let cwd = self.imp().tab().dir_model.current_path();
         let (id, target_dir) = match id.strip_prefix("cwd-") {
             Some(rest) => (rest, cwd.as_path()),
             None => (id, target_dir),
@@ -5576,7 +5640,7 @@ impl DrakeWindow {
             _ => {}
         }
         if id == "pin-cwd" {
-            let cwd = self.imp().dir_model.current_path();
+            let cwd = self.imp().tab().dir_model.current_path();
             tracing::debug!(window_id = self.window_id(), path = %cwd.display(), "context menu: pin open folder");
             self.request_bookmark_edit(sidebar::BookmarkEdit::Add(cwd));
             return;
@@ -5727,11 +5791,11 @@ impl DrakeWindow {
             new_target,
         }) {
             CommandResult::JobStarted { id } => {
-                if base == self.imp().dir_model.current_path() {
-                    *self.imp().pending_reveal.borrow_mut() = Some((
+                if base == self.imp().tab().dir_model.current_path() {
+                    *self.imp().tab().pending_reveal.borrow_mut() = Some((
                         base.to_path_buf(),
                         new_link_path,
-                        self.imp().marks_gen.get(),
+                        self.imp().tab().marks_gen.get(),
                     ));
                 } else {
                     self.imp()
@@ -5847,9 +5911,9 @@ impl DrakeWindow {
                     kind: create_kind,
                 }) {
                     CommandResult::JobStarted { id } => {
-                        if base == win.imp().dir_model.current_path() {
-                            *win.imp().pending_reveal.borrow_mut() =
-                                Some((base.clone(), link_path, win.imp().marks_gen.get()));
+                        if base == win.imp().tab().dir_model.current_path() {
+                            *win.imp().tab().pending_reveal.borrow_mut() =
+                                Some((base.clone(), link_path, win.imp().tab().marks_gen.get()));
                         } else {
                             win.imp()
                                 .new_item_jobs
@@ -6112,7 +6176,7 @@ impl DrakeWindow {
                 },
             )
         };
-        let prev = self.imp().nav_generation.replace(id);
+        let prev = self.imp().tab().nav_generation.replace(id);
         crate::SCHEDULER.cancel(prev);
 
         tracing::debug!(gen = id.0, ?candidate, ?intent, "nav: probe submitted");
@@ -6127,7 +6191,7 @@ impl DrakeWindow {
                 return;
             }
             let Some(win) = win.upgrade() else { return };
-            let cur = win.imp().nav_generation.get();
+            let cur = win.imp().tab().nav_generation.get();
             if cur != id {
                 tracing::debug!(
                     gen = id.0,
@@ -6147,13 +6211,14 @@ impl DrakeWindow {
                     }
                     match intent {
                         NavIntent::Push | NavIntent::Open { .. } => {
-                            let mut history = imp.nav_history.borrow_mut();
-                            let pos = imp.nav_pos.get();
+                            let tab = imp.tab();
+                            let mut history = tab.nav_history.borrow_mut();
+                            let pos = imp.tab().nav_pos.get();
                             history.truncate(pos + 1);
                             history.push(resolved.clone());
                             let new_pos = history.len() - 1;
                             drop(history);
-                            imp.nav_pos.set(new_pos);
+                            imp.tab().nav_pos.set(new_pos);
                             tracing::debug!(
                                 gen = id.0,
                                 ?resolved,
@@ -6163,7 +6228,7 @@ impl DrakeWindow {
                             crate::perf::mark_once("first-nav-committed");
                         }
                         NavIntent::ReplacePos(target) => {
-                            if target >= imp.nav_history.borrow().len() {
+                            if target >= imp.tab().nav_history.borrow().len() {
                                 tracing::debug!(
                                     gen = id.0,
                                     target,
@@ -6171,7 +6236,7 @@ impl DrakeWindow {
                                 );
                                 return;
                             }
-                            imp.nav_pos.set(target);
+                            imp.tab().nav_pos.set(target);
                             tracing::debug!(
                                 gen = id.0,
                                 ?resolved,
@@ -6182,14 +6247,14 @@ impl DrakeWindow {
                     }
                     if let Some(file) = reveal {
                         tracing::debug!(gen = id.0, ?file, dir = ?resolved, "nav: reveal file");
-                        *imp.pending_reveal.borrow_mut() =
-                            Some((resolved.clone(), file, imp.marks_gen.get()));
+                        *imp.tab().pending_reveal.borrow_mut() =
+                            Some((resolved.clone(), file, imp.tab().marks_gen.get()));
                     }
                     let result = wcore::commit_navigate(&win.core(), resolved.clone());
                     if crate::config::get().zoxide.add
                         && !matches!(result, CommandResult::Error { .. })
                     {
-                        *imp.zoxide_entered.borrow_mut() = Some(resolved);
+                        *imp.tab().zoxide_entered.borrow_mut() = Some(resolved);
                     }
                     if let Some(reply) = reply {
                         let _ = reply.send(result);
@@ -6199,12 +6264,12 @@ impl DrakeWindow {
                     if let Some(reply) = reply {
                         let _ = reply.send(CommandResult::error(msg.clone()));
                     }
-                    win.imp().nav_focus_intent.set(false);
+                    win.imp().tab().nav_focus_intent.set(false);
                     win.line_nav_failed(id);
                     win.show_status_message(&msg, tracing::Level::WARN);
                 }
                 Err(_) => {
-                    win.imp().nav_focus_intent.set(false);
+                    win.imp().tab().nav_focus_intent.set(false);
                     win.line_nav_failed(id);
                     if let Some(reply) = reply {
                         let _ =
@@ -6232,34 +6297,36 @@ impl DrakeWindow {
         let line_nav = self.line_nav_arrived();
         self.search_folder_changed(line_nav.as_ref());
         self.recursive_folder_changed(path, line_nav.as_ref());
-        self.imp().cursor_placed.set(false);
-        let nav_intent = self.imp().nav_focus_intent.replace(false);
+        self.imp().tab().cursor_placed.set(false);
+        let nav_intent = self.imp().tab().nav_focus_intent.replace(false);
         let had_view_focus = self.focus_is_in_file_view() || nav_intent;
         tracing::debug!(nav_intent, had_view_focus, "nav: focus home on load");
         let reveal = self
             .imp()
+            .tab()
             .pending_reveal
             .take()
             .and_then(|(dir, file, marks_gen)| (dir == path).then_some((file, marks_gen)));
         let marks_gen = reveal
             .as_ref()
-            .map_or(self.imp().marks_gen.get(), |(_, gen)| *gen);
+            .map_or(self.imp().tab().marks_gen.get(), |(_, gen)| *gen);
         let reveal = reveal.map(|(file, _)| file);
-        let same_folder = self.imp().dir_model.current_path() == path;
+        let same_folder = self.imp().tab().dir_model.current_path() == path;
         let (selection, marks_exact, marks_gen) = if self.mode_policy().target_marks {
             (reveal.iter().cloned().collect(), false, marks_gen)
         } else if same_folder {
-            (self.marks_by_path(), true, self.imp().marks_gen.get())
+            (self.marks_by_path(), true, self.imp().tab().marks_gen.get())
         } else {
             (Vec::new(), false, marks_gen)
         };
         self.imp()
+            .tab()
             .nav_epoch
-            .set(self.imp().nav_epoch.get().wrapping_add(1));
-        self.imp().dir_model.load(path);
-        *self.imp().pending_select_restore.borrow_mut() = Some(imp::RestoreState {
-            dir: self.imp().dir_model.current_path(),
-            generation: self.imp().dir_model.generation(),
+            .set(self.imp().tab().nav_epoch.get().wrapping_add(1));
+        self.imp().tab().dir_model.load(path);
+        *self.imp().tab().pending_select_restore.borrow_mut() = Some(imp::RestoreState {
+            dir: self.imp().tab().dir_model.current_path(),
+            generation: self.imp().tab().dir_model.generation(),
             selection,
             select_all: false,
             focus_index: 0,
@@ -6269,7 +6336,7 @@ impl DrakeWindow {
             focus_region: self.focus_region_weak(),
             intent: reveal.is_some(),
             focus_path: reveal,
-            cursor_gen: self.imp().cursor_gen.get(),
+            cursor_gen: self.imp().tab().cursor_gen.get(),
             marks_gen,
             marks_exact,
         });
@@ -6307,7 +6374,7 @@ impl DrakeWindow {
                     },
                 )
             };
-            let prev = self.imp().folder_memory_gen.replace(id);
+            let prev = self.imp().tab().folder_memory_gen.replace(id);
             crate::SCHEDULER.cancel(prev);
             tracing::debug!(
                 gen = id.0,
@@ -6320,11 +6387,11 @@ impl DrakeWindow {
                     return;
                 };
                 let Some(win) = win.upgrade() else { return };
-                if win.imp().folder_memory_gen.get() != id {
+                if win.imp().tab().folder_memory_gen.get() != id {
                     tracing::debug!(gen = id.0, "folder-memory: load superseded, dropping");
                     return;
                 }
-                if win.imp().dir_model.current_path() != load_path {
+                if win.imp().tab().dir_model.current_path() != load_path {
                     tracing::debug!(gen = id.0, "folder-memory: load stale path, dropping");
                     return;
                 }
@@ -6333,18 +6400,19 @@ impl DrakeWindow {
                 } else {
                     gtk4::SortType::Ascending
                 };
-                if let Some(dv) = win.imp().detail_view.borrow().as_ref() {
-                    win.imp().applying_sort.set(true);
+                if let Some(dv) = win.imp().tab().detail_view.borrow().as_ref() {
+                    win.imp().tab().applying_sort.set(true);
                     dv.apply_sort(&col, order);
-                    win.imp().applying_sort.set(false);
+                    win.imp().tab().applying_sort.set(false);
                 }
                 tracing::debug!(gen = id.0, %col, %dir, "folder-memory: load folded");
                 crate::perf::mark_once("first-folder-memory");
             });
         }
 
-        let history = self.imp().nav_history.borrow();
-        let pos = self.imp().nav_pos.get();
+        let tab = self.imp().tab();
+        let history = tab.nav_history.borrow();
+        let pos = self.imp().tab().nav_pos.get();
         if let Some(b) = self.imp().back_btn.borrow().as_ref() {
             b.set_sensitive(pos > 0);
         }
@@ -6413,7 +6481,7 @@ impl DrakeWindow {
         glib::spawn_future_local(async move {
             let Ok(value) = rx.recv().await else { return };
             let Some(win) = win.upgrade() else { return };
-            if slot(win.imp()).get() != id || win.imp().dir_model.current_path() != dir {
+            if slot(win.imp()).get() != id || win.imp().tab().dir_model.current_path() != dir {
                 tracing::debug!(what = perf_label, dir = %dir.display(), "git: stale result dropped");
                 return;
             }
@@ -6424,7 +6492,7 @@ impl DrakeWindow {
     #[cfg(feature = "git")]
     pub(crate) fn reload_git_symbols(&self) {
         tracing::debug!("config: git symbols changed, redrawing the git column");
-        self.update_git_symbols(&self.imp().dir_model.current_path());
+        self.update_git_symbols(&self.imp().tab().dir_model.current_path());
     }
 
     #[cfg(feature = "git")]
@@ -6440,17 +6508,17 @@ impl DrakeWindow {
             },
             |win, result| {
                 let Some(map) = result else {
-                    if let Some(dv) = win.imp().detail_view.borrow().as_ref() {
+                    if let Some(dv) = win.imp().tab().detail_view.borrow().as_ref() {
                         dv.set_git_column_visible(false);
                     }
                     return;
                 };
-                if let Some(dv) = win.imp().detail_view.borrow().as_ref() {
+                if let Some(dv) = win.imp().tab().detail_view.borrow().as_ref() {
                     dv.set_git_column_visible(true);
                 }
                 let symbols = crate::git::Symbols::load();
-                let entries = win.imp().dir_model.imp().items.borrow().clone();
-                let generation = win.imp().dir_model.generation();
+                let entries = win.imp().tab().dir_model.imp().items.borrow().clone();
+                let generation = win.imp().tab().dir_model.generation();
                 let effect = win.imp().git_symbols_effect.get();
                 let weak = win.downgrade();
                 glib::spawn_future_local(async move {
@@ -6458,7 +6526,7 @@ impl DrakeWindow {
                     while entries.peek().is_some() {
                         let Some(win) = weak.upgrade() else { return };
                         if win.imp().git_symbols_effect.get() != effect
-                            || win.imp().dir_model.generation() != generation
+                            || win.imp().tab().dir_model.generation() != generation
                         {
                             return;
                         }
@@ -6493,7 +6561,8 @@ impl DrakeWindow {
     }
 
     fn consume_rename_focus_intent(&self, path: &std::path::Path) {
-        let mut pending = self.imp().pending_rename_focus.borrow_mut();
+        let tab = self.imp().tab();
+        let mut pending = tab.pending_rename_focus.borrow_mut();
         if let Some((p, charges, until, _)) = pending.as_mut() {
             if p == path && std::time::Instant::now() <= *until {
                 if *charges > 1 {
@@ -6506,9 +6575,10 @@ impl DrakeWindow {
     }
 
     fn start_pending_rename_after_listing(&self) {
-        let cur = self.imp().dir_model.current_path();
+        let cur = self.imp().tab().dir_model.current_path();
         let pending = {
-            let mut slot = self.imp().pending_rename.borrow_mut();
+            let tab = self.imp().tab();
+            let mut slot = tab.pending_rename.borrow_mut();
             match slot.as_ref() {
                 Some((p, _, _)) if p.parent() == Some(cur.as_path()) => slot.take(),
                 _ => None,
@@ -6521,7 +6591,8 @@ impl DrakeWindow {
 
     fn on_folder_refreshed(&self, path: &Path) {
         let intent = {
-            let mut pending = self.imp().pending_rename_focus.borrow_mut();
+            let tab = self.imp().tab();
+            let mut pending = tab.pending_rename_focus.borrow_mut();
             match pending.as_ref() {
                 Some((p, _, until, gen)) if std::time::Instant::now() <= *until => {
                     Some((p.clone(), *gen))
@@ -6534,7 +6605,8 @@ impl DrakeWindow {
             }
         };
         let reveal = {
-            let mut pending = self.imp().pending_reveal.borrow_mut();
+            let tab = self.imp().tab();
+            let mut pending = tab.pending_reveal.borrow_mut();
             match pending.as_ref() {
                 Some((dir, _, _)) if *dir == path => {
                     pending.take().map(|(_, file, gen)| (file, gen))
@@ -6545,19 +6617,25 @@ impl DrakeWindow {
         let intent = intent.or(reveal);
         let marks_gen = intent
             .as_ref()
-            .map_or(self.imp().marks_gen.get(), |(_, gen)| *gen);
+            .map_or(self.imp().tab().marks_gen.get(), |(_, gen)| *gen);
         let intent = intent.map(|(p, _)| p);
         let focus_path_is_intent = intent.is_some();
         let target_marks = self.mode_policy().target_marks;
         let (marks_gen, marks_exact) = if focus_path_is_intent && !target_marks {
-            (self.imp().marks_gen.get(), true)
+            (self.imp().tab().marks_gen.get(), true)
         } else {
             (marks_gen, false)
         };
         let select_all = !focus_path_is_intent
-            && self.imp().selection.borrow().as_ref().is_some_and(|sel| {
-                sel.n_items() > 0 && sel.selection().size() == u64::from(sel.n_items())
-            });
+            && self
+                .imp()
+                .tab()
+                .selection
+                .borrow()
+                .as_ref()
+                .is_some_and(|sel| {
+                    sel.n_items() > 0 && sel.selection().size() == u64::from(sel.n_items())
+                });
         let (selection, focus_path) = match intent {
             Some(p) if target_marks => (vec![p.clone()], Some(p)),
             Some(p) => (self.marks_by_path(), Some(p)),
@@ -6576,19 +6654,19 @@ impl DrakeWindow {
             .unwrap_or(0);
         let (landing_after, landing_before) =
             self.vanish_landing(focus_path.as_ref().and_then(|p| self.index_of_path(p)));
-        let delete_intent = self.imp().delete_focus_intent.replace(false);
+        let delete_intent = self.imp().tab().delete_focus_intent.replace(false);
         let had_view_focus = focus_path_is_intent
             || delete_intent
             || (self.focus_is_in_file_view() && !self.focus_in_headers());
 
-        if self.imp().flat_view.get() {
+        if self.imp().tab().flat_view.get() {
             self.load_folder(path);
         } else {
-            self.imp().dir_model.refresh(path);
+            self.imp().tab().dir_model.refresh(path);
         }
-        *self.imp().pending_select_restore.borrow_mut() = Some(imp::RestoreState {
-            dir: self.imp().dir_model.current_path(),
-            generation: self.imp().dir_model.generation(),
+        *self.imp().tab().pending_select_restore.borrow_mut() = Some(imp::RestoreState {
+            dir: self.imp().tab().dir_model.current_path(),
+            generation: self.imp().tab().dir_model.generation(),
             selection,
             select_all,
             focus_path,
@@ -6598,7 +6676,7 @@ impl DrakeWindow {
             had_view_focus,
             focus_region: self.focus_region_weak(),
             intent: focus_path_is_intent,
-            cursor_gen: self.imp().cursor_gen.get(),
+            cursor_gen: self.imp().tab().cursor_gen.get(),
             marks_gen,
             marks_exact,
         });
@@ -6608,23 +6686,23 @@ impl DrakeWindow {
     }
 
     fn queue_watch_refresh(&self) {
-        if let Some(id) = self.imp().watch_debounce.borrow_mut().take() {
+        if let Some(id) = self.imp().tab().watch_debounce.borrow_mut().take() {
             id.remove();
         }
         let win_inner = self.downgrade();
         let id =
             glib::timeout_add_local(crate::tuning::listing::FOLDER_WATCH_DEBOUNCE, move || {
                 if let Some(win) = win_inner.upgrade() {
-                    win.imp().watch_debounce.borrow_mut().take();
+                    win.imp().tab().watch_debounce.borrow_mut().take();
                     win.refresh();
                 }
                 glib::ControlFlow::Break
             });
-        *self.imp().watch_debounce.borrow_mut() = Some(id);
+        *self.imp().tab().watch_debounce.borrow_mut() = Some(id);
     }
 
     fn arm_watch(&self, dir: &std::path::Path) {
-        if let Some(id) = self.imp().watch_debounce.borrow_mut().take() {
+        if let Some(id) = self.imp().tab().watch_debounce.borrow_mut().take() {
             id.remove();
         }
 
@@ -6638,7 +6716,7 @@ impl DrakeWindow {
             Ok(m) => m,
             Err(e) => {
                 tracing::warn!("auto-refresh: could not watch {}: {e}", dir.display());
-                *self.imp().file_monitor.borrow_mut() = None;
+                *self.imp().tab().file_monitor.borrow_mut() = None;
                 return;
             }
         };
@@ -6648,7 +6726,7 @@ impl DrakeWindow {
             let Some(win) = win_weak.upgrade() else {
                 return;
             };
-            if win.imp().flat_view.get() || win.imp().dir_model.is_hits() {
+            if win.imp().tab().flat_view.get() || win.imp().tab().dir_model.is_hits() {
                 win.recursive_kept_listing_changed();
                 return;
             }
@@ -6661,7 +6739,7 @@ impl DrakeWindow {
             win.queue_watch_refresh();
         });
 
-        *self.imp().file_monitor.borrow_mut() = Some(monitor);
+        *self.imp().tab().file_monitor.borrow_mut() = Some(monitor);
 
         #[cfg(feature = "git")]
         self.arm_git_watch(dir);
@@ -6674,7 +6752,7 @@ impl DrakeWindow {
         ev: gio::FileMonitorEvent,
     ) -> bool {
         use gio::FileMonitorEvent as Ev;
-        let model = &self.imp().dir_model;
+        let model = &self.imp().tab().dir_model;
         let cwd = model.current_path();
         let child_of_cwd = |f: &gio::File| -> Option<PathBuf> {
             let p = f.path()?;
@@ -6734,7 +6812,7 @@ impl DrakeWindow {
     }
 
     fn repreview_if_gone(&self, gone: &std::path::Path) {
-        if self.imp().pinned_preview.borrow().as_deref() == Some(gone) {
+        if self.imp().tab().pinned_preview.borrow().as_deref() == Some(gone) {
             self.unpin_preview("gone");
             self.show_status_message(strings::MSG_PIN_RELEASED_GONE, tracing::Level::INFO);
             return;
@@ -6743,7 +6821,7 @@ impl DrakeWindow {
             return;
         }
         tracing::debug!(path = %gone.display(), "preview: previewed file removed, re-deriving");
-        let sel = self.imp().selection.borrow().clone();
+        let sel = self.imp().tab().selection.borrow().clone();
         if let Some(sel) = sel {
             self.update_preview(&sel);
         }
@@ -6759,9 +6837,10 @@ impl DrakeWindow {
     }
 
     fn refresh_status(&self) {
-        let total = saturating_u32(self.imp().dir_model.imp().items.borrow().len());
+        let total = saturating_u32(self.imp().tab().dir_model.imp().items.borrow().len());
         let selected = self
             .imp()
+            .tab()
             .selection
             .borrow()
             .as_ref()
@@ -6771,16 +6850,17 @@ impl DrakeWindow {
 
     fn recount_dot_entries(&self) {
         self.imp()
+            .tab()
             .dot_entries
-            .set(self.imp().dir_model.imp().dots.get());
+            .set(self.imp().tab().dir_model.imp().dots.get());
     }
 
     #[cfg(feature = "git")]
     fn arm_git_watch(&self, dir: &std::path::Path) {
-        if let Some(id) = self.imp().git_watch_debounce.borrow_mut().take() {
+        if let Some(id) = self.imp().tab().git_watch_debounce.borrow_mut().take() {
             id.remove();
         }
-        *self.imp().git_monitor.borrow_mut() = None;
+        *self.imp().tab().git_monitor.borrow_mut() = None;
         self.submit_git(
             |imp| &imp.git_dir_effect,
             "git-dir",
@@ -6800,20 +6880,20 @@ impl DrakeWindow {
 
     #[cfg(feature = "git")]
     fn queue_git_refresh(&self) {
-        if let Some(id) = self.imp().git_watch_debounce.borrow_mut().take() {
+        if let Some(id) = self.imp().tab().git_watch_debounce.borrow_mut().take() {
             id.remove();
         }
         let weak = self.downgrade();
         let id =
             glib::timeout_add_local_once(crate::tuning::listing::GIT_WATCH_DEBOUNCE, move || {
                 if let Some(win) = weak.upgrade() {
-                    win.imp().git_watch_debounce.borrow_mut().take();
-                    let dir = win.imp().dir_model.current_path();
+                    win.imp().tab().git_watch_debounce.borrow_mut().take();
+                    let dir = win.imp().tab().dir_model.current_path();
                     win.update_git_symbols(&dir);
                     win.update_git_label(&dir);
                 }
             });
-        *self.imp().git_watch_debounce.borrow_mut() = Some(id);
+        *self.imp().tab().git_watch_debounce.borrow_mut() = Some(id);
     }
 
     #[cfg(feature = "git")]
@@ -6837,31 +6917,31 @@ impl DrakeWindow {
             win.queue_preview_refresh();
         });
 
-        *self.imp().git_monitor.borrow_mut() = Some(monitor);
+        *self.imp().tab().git_monitor.borrow_mut() = Some(monitor);
     }
 
     pub fn go_back(&self) {
-        if self.imp().flat_view.get() {
+        if self.imp().tab().flat_view.get() {
             self.set_flat_view(false, "back");
             return;
         }
-        let pos = self.imp().nav_pos.get();
+        let pos = self.imp().tab().nav_pos.get();
         if pos == 0 {
             return;
         }
         let target = pos - 1;
-        let path = self.imp().nav_history.borrow()[target].clone();
+        let path = self.imp().tab().nav_history.borrow()[target].clone();
         self.navigate_intent(&path, NavIntent::ReplacePos(target));
     }
 
     pub fn go_forward(&self) {
-        let pos = self.imp().nav_pos.get();
-        let len = self.imp().nav_history.borrow().len();
+        let pos = self.imp().tab().nav_pos.get();
+        let len = self.imp().tab().nav_history.borrow().len();
         if pos + 1 >= len {
             return;
         }
         let target = pos + 1;
-        let path = self.imp().nav_history.borrow()[target].clone();
+        let path = self.imp().tab().nav_history.borrow()[target].clone();
         self.navigate_intent(&path, NavIntent::ReplacePos(target));
     }
 
@@ -6872,7 +6952,7 @@ impl DrakeWindow {
                 return;
             }
         }
-        let cwd = self.imp().dir_model.current_path();
+        let cwd = self.imp().tab().dir_model.current_path();
         let Some(parent) = cwd.parent() else { return };
         self.navigate(parent.to_path_buf());
     }
@@ -6886,13 +6966,13 @@ impl DrakeWindow {
         if self.rename_edit_active() {
             return;
         }
-        if self.imp().refresh_pending.replace(true) {
+        if self.imp().tab().refresh_pending.replace(true) {
             return;
         }
         let win = self.downgrade();
         glib::idle_add_local_once(move || {
             let Some(win) = win.upgrade() else { return };
-            win.imp().refresh_pending.set(false);
+            win.imp().tab().refresh_pending.set(false);
             win.dispatch(Command::Refresh {
                 window_id: win.window_id(),
             });
@@ -6901,7 +6981,8 @@ impl DrakeWindow {
 
     fn selected_paths(&self) -> Vec<PathBuf> {
         let shown: Vec<PathBuf> = {
-            let sel = self.imp().selection.borrow();
+            let tab = self.imp().tab();
+            let sel = tab.selection.borrow();
             let Some(sel) = sel.as_ref() else {
                 return vec![];
             };
@@ -6939,6 +7020,7 @@ impl DrakeWindow {
     fn entry_of(&self, path: &std::path::Path) -> Option<FileEntry> {
         let i = self.index_of_path(path)?;
         self.imp()
+            .tab()
             .selection
             .borrow()
             .as_ref()?
@@ -6970,7 +7052,8 @@ impl DrakeWindow {
     }
 
     pub(crate) fn is_path_selected(&self, path: &std::path::Path) -> bool {
-        let sel = self.imp().selection.borrow();
+        let tab = self.imp().tab();
+        let sel = tab.selection.borrow();
         let Some(sel) = sel.as_ref() else {
             return false;
         };
@@ -6992,19 +7075,20 @@ impl DrakeWindow {
 
     pub(super) fn user_placed_cursor(&self) {
         let imp = self.imp();
-        imp.cursor_placed.set(true);
-        imp.cursor_gen.set(imp.cursor_gen.get() + 1);
-        imp.pending_rename_focus.replace(None);
+        imp.tab().cursor_placed.set(true);
+        imp.tab().cursor_gen.set(imp.tab().cursor_gen.get() + 1);
+        imp.tab().pending_rename_focus.replace(None);
     }
 
     pub(super) fn user_changed_marks(&self, why: &str) {
         let imp = self.imp();
-        imp.marks_gen.set(imp.marks_gen.get() + 1);
-        tracing::debug!(target: "drake::selection", why, marks_gen = imp.marks_gen.get(), "sel/user-marks");
+        imp.tab().marks_gen.set(imp.tab().marks_gen.get() + 1);
+        tracing::debug!(target: "drake::selection", why, marks_gen = imp.tab().marks_gen.get(), "sel/user-marks");
     }
 
     fn marks_by_path(&self) -> Vec<PathBuf> {
-        let mut renamed = self.imp().renamed_marks.borrow_mut();
+        let tab = self.imp().tab();
+        let mut renamed = tab.renamed_marks.borrow_mut();
         let now = std::time::Instant::now();
         renamed.retain(|(_, _, deadline)| now <= *deadline);
         let mut marks = self.selected_paths();
@@ -7020,23 +7104,30 @@ impl DrakeWindow {
         let selection = self.marks_by_path();
         tracing::debug!(target: "drake::selection", why, marks = selection.len(),
             "sel/restore-marks-recaptured");
-        if let Some(state) = self.imp().pending_select_restore.borrow_mut().as_mut() {
+        if let Some(state) = self
+            .imp()
+            .tab()
+            .pending_select_restore
+            .borrow_mut()
+            .as_mut()
+        {
             state.selection = selection;
             state.select_all = false;
             state.marks_exact = true;
-            state.marks_gen = self.imp().marks_gen.get();
+            state.marks_gen = self.imp().tab().marks_gen.get();
         }
     }
 
     pub(super) fn keep_bulk_open(&self) {
         let imp = self.imp();
-        if let Some(bulk) = imp.bulk.borrow_mut().as_mut() {
-            bulk.cursor_gen = imp.cursor_gen.get();
+        if let Some(bulk) = imp.tab().bulk.borrow_mut().as_mut() {
+            bulk.cursor_gen = imp.tab().cursor_gen.get();
         }
     }
 
     fn focus_in_headers(&self) -> bool {
         self.imp()
+            .tab()
             .detail_view
             .borrow()
             .as_ref()
@@ -7046,7 +7137,7 @@ impl DrakeWindow {
     fn snapshot_cursor_path(&self) -> Option<PathBuf> {
         self.focused_path().or_else(|| {
             self.focus_in_headers()
-                .then(|| self.imp().header_return.borrow().clone())
+                .then(|| self.imp().tab().header_return.borrow().clone())
                 .flatten()
         })
     }
@@ -7076,15 +7167,16 @@ impl DrakeWindow {
 
     fn step_from_empty_selection(&self, key: gtk4::gdk::Key, select: bool) -> bool {
         use gtk4::gdk::Key;
-        if self.imp().cursor_placed.get() {
+        if self.imp().tab().cursor_placed.get() {
             return false;
         }
-        let thumb = self.imp().current_view.get() == ViewKind::Thumb;
+        let thumb = self.imp().tab().current_view.get() == ViewKind::Thumb;
         if !thumb && matches!(key, Key::Left | Key::Right) {
             return false;
         }
         let n = {
-            let sel_ref = self.imp().selection.borrow();
+            let tab = self.imp().tab();
+            let sel_ref = tab.selection.borrow();
             let Some(sel) = sel_ref.as_ref() else {
                 return false;
             };
@@ -7098,6 +7190,7 @@ impl DrakeWindow {
         }
         let row = if thumb {
             self.imp()
+                .tab()
                 .thumbnail_view
                 .borrow()
                 .as_ref()
@@ -7122,11 +7215,12 @@ impl DrakeWindow {
     }
 
     pub(super) fn row_shown(&self, e: &FileEntry) -> bool {
-        !e.is_dot() || self.imp().show_hidden.get()
+        !e.is_dot() || self.imp().tab().show_hidden.get()
     }
 
     pub(super) fn shown_row_count(&self) -> u32 {
         self.imp()
+            .tab()
             .sort_model
             .borrow()
             .as_ref()
@@ -7135,7 +7229,8 @@ impl DrakeWindow {
 
     fn path_at_index(&self, idx: u32) -> Option<PathBuf> {
         use gtk4::prelude::ListModelExt;
-        let model = self.imp().sort_model.borrow();
+        let tab = self.imp().tab();
+        let model = tab.sort_model.borrow();
         model
             .as_ref()?
             .item(idx)
@@ -7144,11 +7239,16 @@ impl DrakeWindow {
     }
 
     fn index_of_path(&self, path: &std::path::Path) -> Option<u32> {
-        self.imp().sort_model.borrow().as_ref()?.position_of(path)
+        self.imp()
+            .tab()
+            .sort_model
+            .borrow()
+            .as_ref()?
+            .position_of(path)
     }
 
     fn successor_after_vanish(&self, old_idx: u32) -> Option<u32> {
-        let n = self.imp().selection.borrow().as_ref()?.n_items();
+        let n = self.imp().tab().selection.borrow().as_ref()?.n_items();
         if n == 0 {
             return None;
         }
@@ -7158,7 +7258,7 @@ impl DrakeWindow {
     fn vanish_landing(&self, cursor: Option<u32>) -> (Option<PathBuf>, Option<PathBuf>) {
         const VANISH_LANDING_SCAN: u32 = 4096;
         let Some(c) = cursor else { return (None, None) };
-        let Some(sel) = self.imp().selection.borrow().clone() else {
+        let Some(sel) = self.imp().tab().selection.borrow().clone() else {
             return (None, None);
         };
         let n = sel.n_items();
@@ -7175,7 +7275,7 @@ impl DrakeWindow {
     }
 
     fn land_after_vanish(&self, idx: u32) -> Option<u32> {
-        let sel = self.imp().selection.borrow().clone()?;
+        let sel = self.imp().tab().selection.borrow().clone()?;
         if idx >= sel.n_items() {
             return None;
         }
@@ -7183,7 +7283,8 @@ impl DrakeWindow {
     }
 
     fn restore_after_refresh(&self, state: imp::RestoreState) {
-        let sel = self.imp().selection.borrow();
+        let tab = self.imp().tab();
+        let sel = tab.selection.borrow();
         let Some(sel) = sel.as_ref() else { return };
         let n = sel.n_items();
         let focus_position = state
@@ -7215,9 +7316,9 @@ impl DrakeWindow {
             }
             selected
         };
-        match state.marks_plan(self.imp().marks_gen.get()) {
+        match state.marks_plan(self.imp().tab().marks_gen.get()) {
             imp::MarksPlan::Leave => tracing::debug!(target: "drake::selection",
-                snapshot = state.marks_gen, now = self.imp().marks_gen.get(), "sel/restore-marks-skipped"),
+                snapshot = state.marks_gen, now = self.imp().tab().marks_gen.get(), "sel/restore-marks-skipped"),
             imp::MarksPlan::All => {
                 if sel.selection().size() != u64::from(n) {
                     sel.select_all();
@@ -7236,6 +7337,7 @@ impl DrakeWindow {
 
         let anchor_gone = self
             .imp()
+            .tab()
             .sel_anchor
             .borrow()
             .as_deref()
@@ -7266,6 +7368,7 @@ impl DrakeWindow {
             focus_position.is_none()
                 && self
                     .imp()
+                    .tab()
                     .dir_model
                     .imp()
                     .items
@@ -7360,7 +7463,9 @@ impl DrakeWindow {
         let Some(focused) = gtk4::prelude::GtkWindowExt::focus(self) else {
             return true;
         };
-        if self.focus_is_in_file_view() || !focused.is_mapped() || self.imp().focus_by_fallout.get()
+        if self.focus_is_in_file_view()
+            || !focused.is_mapped()
+            || self.imp().tab().focus_by_fallout.get()
         {
             return true;
         }
@@ -7369,15 +7474,17 @@ impl DrakeWindow {
     }
 
     pub(crate) fn grab_active_view_focus(&self) -> bool {
-        match self.imp().current_view.get() {
+        match self.imp().tab().current_view.get() {
             ViewKind::Detail => self
                 .imp()
+                .tab()
                 .detail_view
                 .borrow()
                 .as_ref()
                 .is_some_and(|dv| dv.widget().grab_focus()),
             ViewKind::Thumb => self
                 .imp()
+                .tab()
                 .thumbnail_view
                 .borrow()
                 .as_ref()
@@ -7511,7 +7618,7 @@ impl DrakeWindow {
         if self.focused_is_text_editable() {
             return;
         }
-        self.paste_into(self.imp().dir_model.current_path());
+        self.paste_into(self.imp().tab().dir_model.current_path());
     }
 
     pub fn paste_into(&self, destination: PathBuf) {
@@ -7691,7 +7798,7 @@ impl DrakeWindow {
                 if once.replace(true) {
                     return;
                 }
-                win.imp().delete_focus_intent.set(had_view_focus);
+                win.imp().tab().delete_focus_intent.set(had_view_focus);
                 on_confirm();
             })
             .present(self);
@@ -7762,7 +7869,7 @@ impl DrakeWindow {
     }
 
     pub fn new_folder(&self) {
-        self.new_folder_in(self.imp().dir_model.current_path());
+        self.new_folder_in(self.imp().tab().dir_model.current_path());
     }
 
     pub fn new_folder_in(&self, dir: PathBuf) {
@@ -7780,7 +7887,7 @@ impl DrakeWindow {
     }
 
     pub fn new_file(&self) {
-        self.new_file_in(self.imp().dir_model.current_path());
+        self.new_file_in(self.imp().tab().dir_model.current_path());
     }
 
     pub fn new_file_in(&self, dir: PathBuf) {
@@ -7996,10 +8103,11 @@ impl DrakeWindow {
         &self,
         path: &std::path::Path,
     ) -> Option<gtk4::graphene::Rect> {
-        let scroll = self.imp().file_scroll.borrow().clone()?;
-        let widget: Option<gtk4::Widget> = match self.imp().current_view.get() {
+        let scroll = self.imp().tab().file_scroll.borrow().clone()?;
+        let widget: Option<gtk4::Widget> = match self.imp().tab().current_view.get() {
             ViewKind::Detail => self
                 .imp()
+                .tab()
                 .detail_view
                 .borrow()
                 .as_ref()
@@ -8016,14 +8124,16 @@ impl DrakeWindow {
     }
 
     fn begin_rename_at(&self, path: &std::path::Path, mode: views::SelectMode) -> bool {
-        let started = if self.imp().current_view.get() == ViewKind::Detail {
+        let started = if self.imp().tab().current_view.get() == ViewKind::Detail {
             self.imp()
+                .tab()
                 .detail_view
                 .borrow()
                 .as_ref()
                 .is_some_and(|dv| dv.begin_rename(path, mode))
         } else {
-            let scroll_ref = self.imp().file_scroll.borrow();
+            let tab = self.imp().tab();
+            let scroll_ref = tab.file_scroll.borrow();
             scroll_ref
                 .as_ref()
                 .and_then(gtk4::ScrolledWindow::child)
@@ -8134,7 +8244,7 @@ impl DrakeWindow {
             u32::try_from(n).unwrap_or(u32::MAX).max(selected)
         });
         if let Some(bar) = self.imp().status_bar.borrow().as_ref() {
-            let model = &self.imp().dir_model;
+            let model = &self.imp().tab().dir_model;
             let folder = if let Some(text) = self.recursive_status_text() {
                 text
             } else if selected == 0 && model.is_flat() {
@@ -8151,10 +8261,10 @@ impl DrakeWindow {
                     Some(_) => strings::msg_flat_total_incomplete(files, folders),
                 }
             } else {
-                let hidden = if self.imp().show_hidden.get() {
+                let hidden = if self.imp().tab().show_hidden.get() {
                     0
                 } else {
-                    self.imp().dot_entries.get().min(total)
+                    self.imp().tab().dot_entries.get().min(total)
                 };
                 let visible = total - hidden;
                 if selected == 0 {
@@ -8168,7 +8278,8 @@ impl DrakeWindow {
                     )
                 } else {
                     let outside = self.cursor_file().filter(|c| {
-                        let sel = self.imp().selection.borrow();
+                        let tab = self.imp().tab();
+                        let sel = tab.selection.borrow();
                         !self
                             .index_of_path(c)
                             .zip(sel.as_ref())
@@ -8342,10 +8453,10 @@ impl DrakeWindow {
         if let Some(p) = imp.path_bar.borrow().as_ref() {
             component("path-bar", p);
         }
-        if let Some(d) = imp.detail_view.borrow().as_ref() {
+        if let Some(d) = imp.tab().detail_view.borrow().as_ref() {
             component("detail-view", &d.widget());
         }
-        if let Some(t) = imp.thumbnail_view.borrow().as_ref() {
+        if let Some(t) = imp.tab().thumbnail_view.borrow().as_ref() {
             component("thumbnail-view", t.widget());
         }
     }
@@ -8357,9 +8468,10 @@ impl DrakeWindow {
         }
         tracing::debug!(window_id = self.window_id(), "window: teardown");
         self.key_interrupt(crate::core::binding::Interrupt::WindowDestroyed);
-        let fresh = crate::SCHEDULER.next_id();
-        crate::SCHEDULER.cancel(imp.nav_generation.replace(fresh));
-        imp.dir_model.retire();
+        let tabs = imp.panes.borrow().all_tabs();
+        for tab in &tabs {
+            tab.retire();
+        }
         #[cfg(feature = "git")]
         for effect in [
             &imp.git_dir_effect,
@@ -8371,26 +8483,13 @@ impl DrakeWindow {
         if let Some(panel) = imp.preview_panel.borrow().as_ref() {
             panel.clear_content();
         }
-        for debounce in [
-            &imp.watch_debounce,
-            &imp.preview_refresh_debounce,
-            &imp.shelf_height_debounce,
-        ] {
+        for debounce in [&imp.preview_refresh_debounce, &imp.shelf_height_debounce] {
             if let Some(id) = debounce.borrow_mut().take() {
                 id.remove();
             }
         }
-        for monitor in [&imp.file_monitor, &imp.preview_monitor, &imp.shelf_monitor] {
+        for monitor in [&imp.preview_monitor, &imp.shelf_monitor] {
             if let Some(m) = monitor.borrow_mut().take() {
-                m.cancel();
-            }
-        }
-        #[cfg(feature = "git")]
-        {
-            if let Some(id) = imp.git_watch_debounce.borrow_mut().take() {
-                id.remove();
-            }
-            if let Some(m) = imp.git_monitor.borrow_mut().take() {
                 m.cancel();
             }
         }
@@ -8426,15 +8525,16 @@ impl DrakeWindow {
     }
 
     fn save_sort_memory(&self) {
-        let path = self.imp().dir_model.current_path();
+        let path = self.imp().tab().dir_model.current_path();
         if path == PathBuf::new() {
             return;
         }
-        if self.imp().flat_view.get() {
+        if self.imp().tab().flat_view.get() {
             return;
         }
         let (col, dir) = match self
             .imp()
+            .tab()
             .detail_view
             .borrow()
             .as_ref()
@@ -8759,11 +8859,11 @@ mod page_navigation_tests {
             .property("default-height", 600i32)
             .build();
         win.set_child(Some(&scroll));
-        win.imp().selection.replace(Some(selection.clone()));
-        win.imp().sort_model.replace(Some(model));
-        win.imp().detail_view.replace(Some(detail));
-        win.imp().thumbnail_view.replace(Some(thumb));
-        win.imp().file_scroll.replace(Some(scroll));
+        win.imp().tab().selection.replace(Some(selection.clone()));
+        win.imp().tab().sort_model.replace(Some(model));
+        win.imp().tab().detail_view.replace(Some(detail));
+        win.imp().tab().thumbnail_view.replace(Some(thumb));
+        win.imp().tab().file_scroll.replace(Some(scroll));
         win.present();
         settle();
         for kind in [
@@ -8775,7 +8875,8 @@ mod page_navigation_tests {
             win.apply_view(kind);
             settle();
             if kind == ViewKind::Thumb {
-                let view = win.imp().thumbnail_view.borrow();
+                let tab = win.imp().tab();
+                let view = tab.thumbnail_view.borrow();
                 let view = view.as_ref().unwrap();
                 assert!(
                     view.widget().max_columns() > 1,

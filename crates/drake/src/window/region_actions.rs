@@ -311,7 +311,7 @@ impl DrakeWindow {
                 self.user_changed_marks("select.toggle");
                 // Grid cells are unselectable for GTK (`thumbnail.rs`), so its
                 // own Space does nothing there: Drake toggles in the grid.
-                let grid = self.imp().current_view.get() == ViewKind::Thumb;
+                let grid = self.imp().tab().current_view.get() == ViewKind::Thumb;
                 (!native || grid) && self.toggle_focused_selection()
             }
             // binding: select.all / select.none (file-view)
@@ -324,7 +324,7 @@ impl DrakeWindow {
                 if native {
                     return false;
                 }
-                if let Some(sel) = self.imp().selection.borrow().as_ref() {
+                if let Some(sel) = self.imp().tab().selection.borrow().as_ref() {
                     if dir == "all" {
                         sel.select_all();
                     } else {
@@ -348,9 +348,9 @@ impl DrakeWindow {
             }
             // binding: focus.headers (file-view) — Tab into the column headers
             ("focus", "headers") => {
-                let ops = self.imp().header_ops.borrow().clone();
+                let ops = self.imp().tab().header_ops.borrow().clone();
                 if let Some(ops) = ops.filter(|o| (o.header_count)() > 0) {
-                    self.imp().header_return.replace(self.focused_path());
+                    self.imp().tab().header_return.replace(self.focused_path());
                     (ops.enter_headers)();
                 }
                 // No headers (thumbnails): contained as a no-op.
@@ -371,7 +371,7 @@ impl DrakeWindow {
         if self.search_hit_view_shown() {
             self.clear_type_ahead();
             if self.recursive_clear_marks() {
-                self.imp().bulk.replace(None);
+                self.imp().tab().bulk.replace(None);
                 return true;
             }
             return self.recursive_leave_hit_view();
@@ -389,11 +389,12 @@ impl DrakeWindow {
                 window_id: self.window_id(),
             });
             self.imp()
+                .tab()
                 .dir_model
                 .mark_cut(&std::collections::HashSet::new());
             handled = true;
         }
-        if let Some(sel) = self.imp().selection.borrow().as_ref() {
+        if let Some(sel) = self.imp().tab().selection.borrow().as_ref() {
             if sel.selection().size() > 0 {
                 sel.unselect_all();
                 handled = true;
@@ -404,7 +405,7 @@ impl DrakeWindow {
 
     fn file_view_motion(&self, family: &str, key: gtk4::gdk::Key, native: bool) -> bool {
         use gtk4::gdk::Key;
-        let thumb = self.imp().current_view.get() == ViewKind::Thumb;
+        let thumb = self.imp().tab().current_view.get() == ViewKind::Thumb;
         let arrow = matches!(key, Key::Up | Key::Down | Key::Left | Key::Right);
         if family == "select.grow" || family == "select.shrink" {
             let grow = family == "select.grow";
@@ -415,6 +416,7 @@ impl DrakeWindow {
             let downward = matches!(key, Key::Down | Key::Right);
             let step = if thumb && matches!(key, Key::Up | Key::Down) {
                 self.imp()
+                    .tab()
                     .thumbnail_view
                     .borrow()
                     .as_ref()
@@ -452,7 +454,7 @@ impl DrakeWindow {
         let Some(i) = self.index_of_path(&path) else {
             return true;
         };
-        if let Some(sel) = self.imp().selection.borrow().as_ref() {
+        if let Some(sel) = self.imp().tab().selection.borrow().as_ref() {
             if sel.is_selected(i) {
                 sel.unselect_item(i);
             } else {
@@ -461,6 +463,7 @@ impl DrakeWindow {
         }
         let entry_path = self
             .imp()
+            .tab()
             .selection
             .borrow()
             .as_ref()
@@ -574,7 +577,7 @@ impl DrakeWindow {
     }
 
     fn run_header_action(&self, action: &str) -> bool {
-        let Some(ops) = self.imp().header_ops.borrow().clone() else {
+        let Some(ops) = self.imp().tab().header_ops.borrow().clone() else {
             return false;
         };
         match action {

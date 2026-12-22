@@ -147,7 +147,7 @@ impl DrakeWindow {
                     "counter_ellipsized": row.counter.layout().is_ellipsized(),
                     "view": row.view.get().map(|v| format!("{v:?}")),
                 })}).collect();
-                let model = &self.imp().dir_model;
+                let model = &self.imp().tab().dir_model;
                 let paths: Vec<_> = (0..model.n_items().min(200))
                     .filter_map(|i| model.entry_at(i).map(|e| e.path()))
                     .collect();
@@ -199,7 +199,7 @@ impl DrakeWindow {
                     "paint_count": paints.get(), "width": self.width(), "height": self.height(),
                     "mapped": self.is_mapped(), "title": self.title().map(|s| s.to_string()),
                     "snapshot": c.snapshot(), "model_path": model.current_path(), "paths": paths,
-                    "nav_history": self.imp().nav_history.borrow().clone(),
+                    "nav_history": self.imp().tab().nav_history.borrow().clone(),
                     "history_depth": c.undo.len(), "history": c.undo.display().to_string(),
                     "jobs": jobs, "rows": rows, "gate": crate::ops::wayland_test::status()?,
                     "events": terminal,
@@ -217,7 +217,7 @@ impl DrakeWindow {
                         "scope": self.binding_context()
                             .map(|(s, _)| crate::core::binding::DRAKE.scope_def(s).name),
                         "popup_open": self.popup_open(),
-                        "view": format!("{:?}", self.imp().current_view.get()),
+                        "view": format!("{:?}", self.imp().tab().current_view.get()),
                         "preview_visible": self.imp().preview_panel.borrow().as_ref().is_some_and(|p| p.widget().is_visible()),
                         "preview_position": self.imp().preview_paned.borrow().as_ref().map(gtk4::Paned::position),
                         "focus": gtk4::prelude::GtkWindowExt::focus(self).map(|w| w.type_().name().to_string()),
@@ -237,7 +237,7 @@ impl DrakeWindow {
                         "widget": format!("{:?}", self.focus_widget_class()),
                         "theater": theater,
                         "cursor": self.focus_is_in_file_view().then(|| self.focused_path()).flatten(),
-                        "cursor_placed": self.imp().cursor_placed.get(),
+                        "cursor_placed": self.imp().tab().cursor_placed.get(),
                         "focus_visible": gtk4::prelude::GtkWindowExt::gets_focus_visible(self),
                         "renaming": self.editing_name_cell()
                             .map(|c| if c.editing_inline() { "inline" } else { "popover" }),
@@ -256,11 +256,11 @@ impl DrakeWindow {
                     .map(|e| e.text().to_string()));
                 state["model_loaded"] = json!(model.is_loaded());
                 state["listings_held"] = json!(crate::ops::wayland_test::held_listings());
-                state["marks_gen"] = json!(self.imp().marks_gen.get());
+                state["marks_gen"] = json!(self.imp().tab().marks_gen.get());
                 state["keys"]["preview_handle"] = json!(preview_handle);
                 state["keys"]["file_list_mapped"] = json!(file_list_mapped);
                 state["keys"]["headers_focusable"] =
-                    json!(self.imp().detail_view.borrow().as_ref().map(|dv| dv
+                    json!(self.imp().tab().detail_view.borrow().as_ref().map(|dv| dv
                         .header_titles()
                         .iter()
                         .any(gtk4::prelude::WidgetExt::is_focusable)));
@@ -325,6 +325,7 @@ impl DrakeWindow {
                 state["link_cells"] = serde_json::Value::Object(link_cells);
                 state["sorted_paths"] = json!(self
                     .imp()
+                    .tab()
                     .selection
                     .borrow()
                     .as_ref()
@@ -340,6 +341,7 @@ impl DrakeWindow {
                         .collect::<Vec<_>>()));
                 state["meta_loaded"] = json!(self
                     .imp()
+                    .tab()
                     .dir_model
                     .imp()
                     .items
@@ -353,9 +355,9 @@ impl DrakeWindow {
                 state["identity"] = json!({
                     "window": self.window_id(),
                     "core": self.core().borrow().window_id,
-                    "dir_model": self.imp().dir_model.window_id(),
-                    "sort_model": self.imp().sort_model.borrow().as_ref().and_then(crate::model::sorted::SortedModel::window),
-                    "thumbnail_view": self.imp().thumbnail_view.borrow().as_ref().map(super::views::thumbnail::ThumbnailView::window_id),
+                    "dir_model": self.imp().tab().dir_model.window_id(),
+                    "sort_model": self.imp().tab().sort_model.borrow().as_ref().and_then(crate::model::sorted::SortedModel::window),
+                    "thumbnail_view": self.imp().tab().thumbnail_view.borrow().as_ref().map(super::views::thumbnail::ThumbnailView::window_id),
                 });
                 state["config"]["zoxide_add"] = json!(crate::config::get().zoxide.add);
                 state["config"]["zoxide_query"] = json!(crate::config::get().zoxide.query);
@@ -373,9 +375,9 @@ impl DrakeWindow {
                     "hovered": self.imp().status_hovered.get(),
                 });
                 state["flat"] = json!({
-                    "on": self.imp().dir_model.is_flat(),
-                    "dirs": self.imp().dir_model.flat_dirs(),
-                    "end": self.imp().dir_model.flat_end().map(|end| {
+                    "on": self.imp().tab().dir_model.is_flat(),
+                    "dirs": self.imp().tab().dir_model.flat_dirs(),
+                    "end": self.imp().tab().dir_model.flat_end().map(|end| {
                         use crate::model::dir_model::FlatEnd;
                         match end {
                             FlatEnd::Complete => json!({"kind": "complete"}),

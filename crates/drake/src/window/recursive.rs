@@ -90,6 +90,7 @@ pub(crate) struct KeptListing {
 impl DrakeWindow {
     pub(super) fn search_hit_view_id(&self) -> Option<u64> {
         self.imp()
+            .tab()
             .recursive
             .borrow()
             .frozen
@@ -102,18 +103,20 @@ impl DrakeWindow {
     }
 
     pub(super) fn search_hit_view_shown(&self) -> bool {
-        self.imp().recursive.borrow().frozen.is_some()
+        self.imp().tab().recursive.borrow().frozen.is_some()
     }
 
     pub(super) fn search_hit_view_active(&self) -> bool {
-        let st = self.imp().recursive.borrow();
+        let tab = self.imp().tab();
+        let st = tab.recursive.borrow();
         st.frozen.is_some()
             || (self.in_recursive_mode()
                 && (st.over.is_some() || st.run.as_ref().is_some_and(|r| r.view.is_some())))
     }
 
     pub(super) fn recursive_hidden_marks(&self, shown: &[PathBuf]) -> Vec<PathBuf> {
-        let st = self.imp().recursive.borrow();
+        let tab = self.imp().tab();
+        let st = tab.recursive.borrow();
         let Some(marks) = st.marks.as_ref() else {
             return Vec::new();
         };
@@ -127,6 +130,7 @@ impl DrakeWindow {
 
     pub(super) fn recursive_marks_len(&self) -> Option<usize> {
         self.imp()
+            .tab()
             .recursive
             .borrow()
             .marks
@@ -135,12 +139,15 @@ impl DrakeWindow {
     }
 
     pub(super) fn recursive_sync_marks(&self, sel: &gtk4::MultiSelection, position: u32, n: u32) {
-        if self.imp().recursive_marks_quiet.get() || self.imp().recursive.borrow().marks.is_none() {
+        if self.imp().tab().recursive_marks_quiet.get()
+            || self.imp().tab().recursive.borrow().marks.is_none()
+        {
             return;
         }
         let bits = sel.selection();
         let end = position.saturating_add(n).min(sel.n_items());
-        let mut st = self.imp().recursive.borrow_mut();
+        let tab = self.imp().tab();
+        let mut st = tab.recursive.borrow_mut();
         let Some(marks) = st.marks.as_mut() else {
             return;
         };
@@ -166,14 +173,16 @@ impl DrakeWindow {
 
     pub(super) fn recursive_marks_replaced(&self, why: &str) {
         let hidden = {
-            let st = self.imp().recursive.borrow();
+            let tab = self.imp().tab();
+            let st = tab.recursive.borrow();
             match st.marks.as_ref() {
                 Some(m) if !m.is_empty() => m.len(),
                 _ => return,
             }
         };
         let shown: Vec<PathBuf> = {
-            let sel = self.imp().selection.borrow();
+            let tab = self.imp().tab();
+            let sel = tab.selection.borrow();
             let Some(sel) = sel.as_ref() else { return };
             let bits = sel.selection();
             (0..super::saturating_u32(bits.size()))
@@ -188,7 +197,7 @@ impl DrakeWindow {
         if hidden == 0 {
             return;
         }
-        self.imp().recursive.borrow_mut().marks = Some(MarkSet::from_paths(shown));
+        self.imp().tab().recursive.borrow_mut().marks = Some(MarkSet::from_paths(shown));
         tracing::debug!(target: "drake::recursive", why, hidden, "recursive: hidden marks replaced");
         self.dispatch(Command::SetSelection {
             window_id: self.window_id(),
@@ -199,7 +208,8 @@ impl DrakeWindow {
 
     pub(super) fn recursive_clear_marks(&self) -> bool {
         let had = {
-            let mut st = self.imp().recursive.borrow_mut();
+            let tab = self.imp().tab();
+            let mut st = tab.recursive.borrow_mut();
             match st.marks.as_mut() {
                 Some(m) if !m.is_empty() => {
                     let n = m.len();
@@ -211,7 +221,7 @@ impl DrakeWindow {
         };
         let Some(n) = had else { return false };
         tracing::debug!(target: "drake::recursive", cleared = n, "recursive: marks cleared");
-        if let Some(sel) = self.imp().selection.borrow().clone() {
+        if let Some(sel) = self.imp().tab().selection.borrow().clone() {
             sel.unselect_all();
         }
         // Hidden marks have no row, so clearing them emits no selection signal.
@@ -224,20 +234,21 @@ impl DrakeWindow {
     }
 
     fn recursive_project_marks(&self) {
-        let Some(sel) = self.imp().selection.borrow().clone() else {
+        let Some(sel) = self.imp().tab().selection.borrow().clone() else {
             return;
         };
         let n = sel.n_items();
-        let from = self.imp().recursive.borrow().projected.min(n);
+        let from = self.imp().tab().recursive.borrow().projected.min(n);
         if from == n {
             return;
         }
         let bits = gtk4::Bitset::new_empty();
         {
-            let st = self.imp().recursive.borrow();
+            let tab = self.imp().tab();
+            let st = tab.recursive.borrow();
             let Some(marks) = st.marks.as_ref().filter(|m| !m.is_empty()) else {
                 drop(st);
-                self.imp().recursive.borrow_mut().projected = n;
+                self.imp().tab().recursive.borrow_mut().projected = n;
                 return;
             };
             for i in from..n {
@@ -250,12 +261,12 @@ impl DrakeWindow {
                 }
             }
         }
-        self.imp().recursive.borrow_mut().projected = n;
+        self.imp().tab().recursive.borrow_mut().projected = n;
         let shown = bits.size();
         if shown > 0 {
-            self.imp().recursive_marks_quiet.set(true);
+            self.imp().tab().recursive_marks_quiet.set(true);
             sel.set_selection(&bits, &gtk4::Bitset::new_range(from, n - from));
-            self.imp().recursive_marks_quiet.set(false);
+            self.imp().tab().recursive_marks_quiet.set(false);
             tracing::debug!(target: "drake::recursive", from, to = n, shown, "recursive: marks projected");
         }
     }
@@ -289,7 +300,7 @@ impl DrakeWindow {
     }
 
     fn recursive_current_kind(&self) -> Option<MatchKind> {
-        let current = self.imp().recursive.borrow().current.clone();
+        let current = self.imp().tab().recursive.borrow().current.clone();
         self.match_kind(current)
     }
 
@@ -302,7 +313,7 @@ impl DrakeWindow {
     }
 
     pub(super) fn recursive_open_file(&self) {
-        let current = self.imp().recursive.borrow().current.clone();
+        let current = self.imp().tab().recursive.borrow().current.clone();
         tracing::debug!(target: "drake::recursive", ?current, "recursive: open file");
         self.recursive_confirm();
         if let Some(path) = current {
@@ -311,7 +322,7 @@ impl DrakeWindow {
     }
 
     pub(super) fn recursive_open_file_in_place(&self) -> bool {
-        let Some(path) = self.imp().recursive.borrow().current.clone() else {
+        let Some(path) = self.imp().tab().recursive.borrow().current.clone() else {
             return false;
         };
         tracing::debug!(target: "drake::recursive", ?path, "recursive: open file, line stays");
@@ -320,11 +331,12 @@ impl DrakeWindow {
     }
 
     pub(super) fn recursive_enter_folder(&self) -> bool {
-        let Some(dir) = self.imp().recursive.borrow().current.clone() else {
+        let Some(dir) = self.imp().tab().recursive.borrow().current.clone() else {
             return false;
         };
         let Some(from) = self
             .imp()
+            .tab()
             .recursive
             .borrow()
             .origin
@@ -340,9 +352,9 @@ impl DrakeWindow {
 
     pub(super) fn recursive_begin(&self) {
         self.line_push_recursive();
-        let root = self.imp().dir_model.current_path();
+        let root = self.imp().tab().dir_model.current_path();
         let cursor = self.take_search_start();
-        let prev = std::mem::take(&mut *self.imp().recursive.borrow_mut());
+        let prev = std::mem::take(&mut *self.imp().tab().recursive.borrow_mut());
         let state = match prev.frozen {
             Some(frozen) => RecursiveState {
                 origin: Some(frozen.origin.clone()),
@@ -362,7 +374,7 @@ impl DrakeWindow {
         };
         let marks = state.marks.as_ref().map_or(0, MarkSet::len);
         tracing::debug!(target: "drake::recursive", ?root, ?cursor, over = state.over.is_some(), marks, "recursive: begin");
-        *self.imp().recursive.borrow_mut() = state;
+        *self.imp().tab().recursive.borrow_mut() = state;
         if let Some(line) = self.imp().command_line.borrow().as_ref() {
             line.clear();
             line.open(crate::strings::RECURSIVE_PROMPT);
@@ -406,7 +418,8 @@ impl DrakeWindow {
         let term_error = query.as_ref().and_then(|q| q.as_ref().err().cloned());
         let valid = !empty && term_error.is_none();
         let (id, actions, had_view) = {
-            let mut st = self.imp().recursive.borrow_mut();
+            let tab = self.imp().tab();
+            let mut st = tab.recursive.borrow_mut();
             let held = if valid {
                 st.current.take().or_else(|| st.held.take())
             } else {
@@ -436,6 +449,7 @@ impl DrakeWindow {
             if had_view {
                 let cursor = self
                     .imp()
+                    .tab()
                     .recursive
                     .borrow()
                     .origin
@@ -444,10 +458,11 @@ impl DrakeWindow {
                 self.recursive_restore_listing(cursor);
             }
         } else {
-            let root = self.imp().dir_model.current_path();
-            let (view, rows) = self.imp().dir_model.begin_hits(&root);
+            let root = self.imp().tab().dir_model.current_path();
+            let (view, rows) = self.imp().tab().dir_model.begin_hits(&root);
             self.recursive_view_layout(true);
-            let mut st = self.imp().recursive.borrow_mut();
+            let tab = self.imp().tab();
+            let mut st = tab.recursive.borrow_mut();
             if let Some(rows) = rows {
                 tracing::debug!(target: "drake::recursive", rows = rows.len(), "recursive: listing kept for the way back");
                 st.kept = Some(KeptListing {
@@ -468,11 +483,12 @@ impl DrakeWindow {
     }
 
     fn recursive_ensure_run(&self) {
-        if self.imp().recursive.borrow().run.is_some() {
+        if self.imp().tab().recursive.borrow().run.is_some() {
             return;
         }
         let Some(root) = self
             .imp()
+            .tab()
             .recursive
             .borrow()
             .origin
@@ -481,7 +497,7 @@ impl DrakeWindow {
         else {
             return;
         };
-        let hidden = self.imp().show_hidden.get();
+        let hidden = self.imp().tab().show_hidden.get();
         let limits = SessionLimits {
             max_entries: crate::config::get().recursive.max_entries,
             max_bytes: crate::tuning::recursive::CANDIDATE_BYTES,
@@ -507,7 +523,7 @@ impl DrakeWindow {
             (handle, deadline)
         });
         tracing::info!(target: "drake::recursive", session = id.0, ?root, hidden, zoxide = zoxide.is_some(), "recursive: walk start");
-        self.imp().recursive.borrow_mut().run = Some(RecursiveRun {
+        self.imp().tab().recursive.borrow_mut().run = Some(RecursiveRun {
             session,
             hits_tx,
             view: None,
@@ -519,7 +535,8 @@ impl DrakeWindow {
                 let Ok(msg) = handle.end.await else { return };
                 let Some(win) = weak.upgrade() else { return };
                 let actions = {
-                    let mut st = win.imp().recursive.borrow_mut();
+                    let tab = win.imp().tab();
+                    let mut st = tab.recursive.borrow_mut();
                     match st.run.as_mut().filter(|r| r.session.id() == id) {
                         Some(run) => run.session.on_zoxide(msg),
                         None => return,
@@ -532,7 +549,8 @@ impl DrakeWindow {
             glib::timeout_add_local_once(deadline, move || {
                 let Some(win) = weak.upgrade() else { return };
                 let actions = {
-                    let mut st = win.imp().recursive.borrow_mut();
+                    let tab = win.imp().tab();
+                    let mut st = tab.recursive.borrow_mut();
                     match st.run.as_mut().filter(|r| r.session.id() == id) {
                         Some(run) => run.session.zoxide_deadline(id),
                         None => return,
@@ -548,7 +566,8 @@ impl DrakeWindow {
             while let Ok(batch) = cand_rx.recv().await {
                 let Some(win) = weak.upgrade() else { return };
                 let actions = {
-                    let mut st = win.imp().recursive.borrow_mut();
+                    let tab = win.imp().tab();
+                    let mut st = tab.recursive.borrow_mut();
                     match st.run.as_mut().filter(|r| r.session.id() == id) {
                         Some(run) => run.session.on_candidates(batch),
                         None => return,
@@ -565,6 +584,7 @@ impl DrakeWindow {
             let Some(win) = weak.upgrade() else { return };
             if let Some(run) = win
                 .imp()
+                .tab()
                 .recursive
                 .borrow_mut()
                 .run
@@ -588,7 +608,8 @@ impl DrakeWindow {
                 }
                 let Some(win) = weak.upgrade() else { return };
                 let (hits, actions, view, root) = {
-                    let mut st = win.imp().recursive.borrow_mut();
+                    let tab = win.imp().tab();
+                    let mut st = tab.recursive.borrow_mut();
                     let Some(run) = st.run.as_mut().filter(|r| r.session.id() == id) else {
                         return;
                     };
@@ -601,7 +622,7 @@ impl DrakeWindow {
                     continue;
                 };
                 let records = hits.into_iter().map(|h| h.cand).collect();
-                let model = win.imp().dir_model.clone();
+                let model = win.imp().tab().dir_model.clone();
                 drop(win);
                 #[cfg(feature = "test-hooks")]
                 if let Err(e) = crate::ops::wayland_test::hits().await {
@@ -628,7 +649,8 @@ impl DrakeWindow {
 
     fn recursive_apply_verdict(&self, id: SessionId) {
         let verdict = {
-            let mut st = self.imp().recursive.borrow_mut();
+            let tab = self.imp().tab();
+            let mut st = tab.recursive.borrow_mut();
             let Some(run) = st.run.as_mut().filter(|r| r.session.id() == id) else {
                 return;
             };
@@ -654,6 +676,7 @@ impl DrakeWindow {
 
     fn recursive_run_is(&self, id: SessionId) -> bool {
         self.imp()
+            .tab()
             .recursive
             .borrow()
             .run
@@ -663,6 +686,7 @@ impl DrakeWindow {
 
     fn recursive_session_status(&self) -> Option<crate::core::recursive_search::session::Status> {
         self.imp()
+            .tab()
             .recursive
             .borrow()
             .run
@@ -677,6 +701,7 @@ impl DrakeWindow {
                 Action::StartPass(spec) => {
                     let Some(tx) = self
                         .imp()
+                        .tab()
                         .recursive
                         .borrow()
                         .run
@@ -689,6 +714,7 @@ impl DrakeWindow {
                     let handle = submit_pass(spec, tx, PassConfig::tuned());
                     if let Some(run) = self
                         .imp()
+                        .tab()
                         .recursive
                         .borrow_mut()
                         .run
@@ -702,7 +728,8 @@ impl DrakeWindow {
                         let Ok(end) = handle.end.await else { return };
                         let Some(win) = weak.upgrade() else { return };
                         let actions = {
-                            let mut st = win.imp().recursive.borrow_mut();
+                            let tab = win.imp().tab();
+                            let mut st = tab.recursive.borrow_mut();
                             match st.run.as_mut().filter(|r| r.session.id() == id) {
                                 Some(run) => run.session.on_pass_end(end),
                                 None => return,
@@ -720,7 +747,8 @@ impl DrakeWindow {
     fn recursive_rows_added(&self) {
         self.recursive_project_marks();
         let free = {
-            let st = self.imp().recursive.borrow();
+            let tab = self.imp().tab();
+            let st = tab.recursive.borrow();
             st.current.is_none()
                 && st.held.is_none()
                 && st.run.as_ref().is_some_and(|r| r.view.is_some())
@@ -728,7 +756,7 @@ impl DrakeWindow {
         if free {
             let first = self.path_at(0);
             if first.is_some() {
-                self.imp().recursive.borrow_mut().current = first;
+                self.imp().tab().recursive.borrow_mut().current = first;
                 self.reveal_row(0);
                 self.recursive_show_marks();
             }
@@ -738,10 +766,11 @@ impl DrakeWindow {
 
     fn recursive_progress(&self) {
         let done = {
-            let st = self.imp().recursive.borrow();
+            let tab = self.imp().tab();
+            let st = tab.recursive.borrow();
             match (st.run.as_ref(), st.query_started) {
                 (Some(run), Some(started)) if run.view.is_some() && run.session.settled() => {
-                    let shown = self.imp().dir_model.imp().items.borrow().len();
+                    let shown = self.imp().tab().dir_model.imp().items.borrow().len();
                     let status = run.session.status();
                     (status.hits == shown).then(|| (started.elapsed(), shown, status.candidates))
                 }
@@ -749,14 +778,14 @@ impl DrakeWindow {
             }
         };
         if let Some((elapsed, shown, candidates)) = done {
-            self.imp().recursive.borrow_mut().query_started = None;
+            self.imp().tab().recursive.borrow_mut().query_started = None;
             tracing::info!(target: "drake::recursive", hits = shown, candidates, ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX), "recursive: all hits shown");
         }
         self.refresh_status();
     }
 
     fn recursive_stop_run(&self) {
-        let run = self.imp().recursive.borrow_mut().run.take();
+        let run = self.imp().tab().recursive.borrow_mut().run.take();
         if let Some(run) = run {
             for effect in run.session.live_effects() {
                 crate::SCHEDULER.cancel(effect);
@@ -766,18 +795,19 @@ impl DrakeWindow {
     }
 
     fn recursive_view_layout(&self, hits: bool) {
-        if let Some(dv) = self.imp().detail_view.borrow().as_ref() {
-            self.imp().applying_sort.set(true);
-            dv.set_flat(hits || self.imp().flat_view.get());
+        if let Some(dv) = self.imp().tab().detail_view.borrow().as_ref() {
+            self.imp().tab().applying_sort.set(true);
+            dv.set_flat(hits || self.imp().tab().flat_view.get());
             dv.set_discovery_order(hits);
-            self.imp().applying_sort.set(false);
+            self.imp().tab().applying_sort.set(false);
         }
     }
 
     fn recursive_restore_listing(&self, cursor: Option<PathBuf>) {
         self.recursive_view_layout(false);
         let (root, selection, kept) = {
-            let mut st = self.imp().recursive.borrow_mut();
+            let tab = self.imp().tab();
+            let mut st = tab.recursive.borrow_mut();
             let Some(root) = st.origin.as_ref().map(|o| o.root.clone()) else {
                 return;
             };
@@ -799,32 +829,33 @@ impl DrakeWindow {
         tracing::debug!(target: "drake::recursive", ?cursor, marks = selection.len(), kept = kept.is_some(),
             "recursive: listing restored");
         let refresh_after = if let Some((rows, changed)) = kept {
-            self.imp().dir_model.load_kept(&root, rows);
+            self.imp().tab().dir_model.load_kept(&root, rows);
             changed
         } else {
-            self.imp().dir_model.load(&root);
+            self.imp().tab().dir_model.load(&root);
             false
         };
-        let generation = self.imp().dir_model.generation();
+        let generation = self.imp().tab().dir_model.generation();
         self.imp()
+            .tab()
             .refresh_after_load
             .set(refresh_after.then_some(generation));
-        *self.imp().pending_select_restore.borrow_mut() = Some(super::imp::RestoreState {
-            dir: self.imp().dir_model.current_path(),
+        *self.imp().tab().pending_select_restore.borrow_mut() = Some(super::imp::RestoreState {
+            dir: self.imp().tab().dir_model.current_path(),
             generation,
             focus_path: cursor,
             selection,
             had_view_focus: self.focus_is_in_file_view(),
             focus_region: self.focus_region_weak(),
             intent: true,
-            cursor_gen: self.imp().cursor_gen.get(),
-            marks_gen: self.imp().marks_gen.get(),
+            cursor_gen: self.imp().tab().cursor_gen.get(),
+            marks_gen: self.imp().tab().marks_gen.get(),
             ..Default::default()
         });
     }
 
     pub(super) fn recursive_kept_listing_changed(&self) {
-        if let Some(kept) = self.imp().recursive.borrow_mut().kept.as_mut() {
+        if let Some(kept) = self.imp().tab().recursive.borrow_mut().kept.as_mut() {
             if !kept.changed {
                 tracing::debug!(target: "drake::recursive", root = %kept.root.display(), "recursive: kept listing changed on disk");
             }
@@ -833,7 +864,8 @@ impl DrakeWindow {
     }
 
     fn recursive_resume_over(&self) -> bool {
-        let mut st = self.imp().recursive.borrow_mut();
+        let tab = self.imp().tab();
+        let mut st = tab.recursive.borrow_mut();
         let Some(over) = st.over.take() else {
             return false;
         };
@@ -848,18 +880,18 @@ impl DrakeWindow {
     }
 
     fn recursive_show_marks(&self) {
-        let current = self.imp().recursive.borrow().current.clone();
-        if let Some(dv) = self.imp().detail_view.borrow().as_ref() {
+        let current = self.imp().tab().recursive.borrow().current.clone();
+        if let Some(dv) = self.imp().tab().detail_view.borrow().as_ref() {
             dv.set_search(None, current.as_deref());
         }
-        if let Some(tv) = self.imp().thumbnail_view.borrow().as_ref() {
+        if let Some(tv) = self.imp().tab().thumbnail_view.borrow().as_ref() {
             tv.set_search(None, current.as_deref());
         }
     }
 
     pub(super) fn recursive_confirm(&self) {
-        let keep_cursor = self.imp().recursive_keep_cursor.replace(false);
-        let shown = self.imp().dir_model.imp().items.borrow().len();
+        let keep_cursor = self.imp().tab().recursive_keep_cursor.replace(false);
+        let shown = self.imp().tab().dir_model.imp().items.borrow().len();
         let text = self
             .imp()
             .command_line
@@ -867,7 +899,8 @@ impl DrakeWindow {
             .as_ref()
             .map_or_default(super::command_line::CommandLine::text);
         let (complete, hits) = {
-            let st = self.imp().recursive.borrow();
+            let tab = self.imp().tab();
+            let st = tab.recursive.borrow();
             match st.run.as_ref() {
                 Some(run) if run.view.is_some() => {
                     let status = run.session.status();
@@ -878,16 +911,17 @@ impl DrakeWindow {
         };
         self.recursive_stop_run();
         let (origin, current) = {
-            let mut st = self.imp().recursive.borrow_mut();
+            let tab = self.imp().tab();
+            let mut st = tab.recursive.borrow_mut();
             st.held = None;
             (st.origin.clone(), st.current.take())
         };
-        self.imp().recursive.borrow_mut().kept = None;
+        self.imp().tab().recursive.borrow_mut().kept = None;
         tracing::info!(target: "drake::recursive", shown, hits, complete, ?current, "recursive: confirm");
         self.close_search_line();
         if let Some(origin) = origin {
             let view_id = NEXT_SEARCH_HIT_VIEW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.imp().recursive.borrow_mut().frozen = Some(Frozen {
+            self.imp().tab().recursive.borrow_mut().frozen = Some(Frozen {
                 origin,
                 term: text,
                 hits: shown,
@@ -912,20 +946,21 @@ impl DrakeWindow {
     }
 
     pub(super) fn recursive_cancel(&self) {
-        let keep_cursor = self.imp().recursive_keep_cursor.replace(false);
+        let keep_cursor = self.imp().tab().recursive_keep_cursor.replace(false);
         let (had_view, typed) = {
-            let st = self.imp().recursive.borrow();
+            let tab = self.imp().tab();
+            let st = tab.recursive.borrow();
             (
                 st.run.as_ref().is_some_and(|r| r.view.is_some()),
                 st.run.is_some(),
             )
         };
         self.recursive_stop_run();
-        let origin = self.imp().recursive.borrow().origin.clone();
+        let origin = self.imp().tab().recursive.borrow().origin.clone();
         tracing::debug!(target: "drake::recursive", keep_cursor, had_view, typed, "recursive: cancel");
         let line_had_focus = self.search_line_has_focus();
         self.close_search_line();
-        let current = self.imp().recursive.borrow().current.clone();
+        let current = self.imp().tab().recursive.borrow().current.clone();
         if self.recursive_resume_over() {
             self.recursive_show_marks();
             if line_had_focus {
@@ -934,8 +969,8 @@ impl DrakeWindow {
             self.refresh_status();
             return;
         }
-        let kept = self.imp().recursive.borrow_mut().kept.take();
-        *self.imp().recursive.borrow_mut() = RecursiveState {
+        let kept = self.imp().tab().recursive.borrow_mut().kept.take();
+        *self.imp().tab().recursive.borrow_mut() = RecursiveState {
             origin: origin.clone(),
             kept: kept.filter(|_| !keep_cursor),
             ..RecursiveState::default()
@@ -959,7 +994,8 @@ impl DrakeWindow {
         } else {
             self.focus_start_or_first(cursor);
         }
-        let mut st = self.imp().recursive.borrow_mut();
+        let tab = self.imp().tab();
+        let mut st = tab.recursive.borrow_mut();
         st.origin = None;
         st.kept = None;
     }
@@ -976,7 +1012,7 @@ impl DrakeWindow {
     pub(super) fn recursive_flat(&self) {
         self.recursive_stop_run();
         self.close_search_line();
-        *self.imp().recursive.borrow_mut() = RecursiveState::default();
+        *self.imp().tab().recursive.borrow_mut() = RecursiveState::default();
         self.recursive_show_marks();
         self.recursive_view_layout(false);
         tracing::debug!(target: "drake::recursive", "recursive: flat view");
@@ -988,30 +1024,31 @@ impl DrakeWindow {
         self.line_pop_recursive();
         let had_view = self
             .imp()
+            .tab()
             .recursive
             .borrow()
             .run
             .as_ref()
             .is_some_and(|r| r.view.is_some());
         self.recursive_stop_run();
-        let current = self.imp().recursive.borrow().current.clone();
+        let current = self.imp().tab().recursive.borrow().current.clone();
         if self.recursive_resume_over() {
             self.recursive_show_marks();
             tracing::debug!(target: "drake::recursive", ?current, "recursive: back to search over the search hit view");
             self.search_resume(current);
             return;
         }
-        let prev = std::mem::take(&mut *self.imp().recursive.borrow_mut());
+        let prev = std::mem::take(&mut *self.imp().tab().recursive.borrow_mut());
         let (origin, kept) = (prev.origin, prev.kept);
         let cursor = origin.as_ref().and_then(|o| o.cursor.clone());
         if had_view {
-            *self.imp().recursive.borrow_mut() = RecursiveState {
+            *self.imp().tab().recursive.borrow_mut() = RecursiveState {
                 origin: origin.clone(),
                 kept,
                 ..RecursiveState::default()
             };
             self.recursive_restore_listing(cursor.clone());
-            *self.imp().recursive.borrow_mut() = RecursiveState::default();
+            *self.imp().tab().recursive.borrow_mut() = RecursiveState::default();
         } else {
             self.dispatch(Command::SetSelection {
                 window_id: self.window_id(),
@@ -1033,6 +1070,7 @@ impl DrakeWindow {
         }
         let edge = if self
             .imp()
+            .tab()
             .recursive
             .borrow()
             .run
@@ -1048,13 +1086,13 @@ impl DrakeWindow {
 
     fn end_recursive_keeping_cursor(&self, edge: &str, why: &str) {
         tracing::debug!(target: "drake::recursive", why, edge, "recursive: end");
-        self.imp().recursive_keep_cursor.set(true);
+        self.imp().tab().recursive_keep_cursor.set(true);
         let result = self.dispatch(Command::ModeTransition {
             window_id: self.window_id(),
             action: edge.into(),
         });
         if !matches!(result, crate::core::CommandResult::Ok) {
-            self.imp().recursive_keep_cursor.set(false);
+            self.imp().tab().recursive_keep_cursor.set(false);
             tracing::debug!(target: "drake::recursive", ?result, "recursive: end refused");
         }
     }
@@ -1067,13 +1105,14 @@ impl DrakeWindow {
         if let Some(nav) = nav.filter(|_| self.in_recursive_mode()) {
             let old = self
                 .imp()
+                .tab()
                 .recursive
                 .borrow()
                 .origin
                 .as_ref()
                 .map(|o| o.root.clone());
             self.recursive_stop_run();
-            *self.imp().recursive.borrow_mut() = RecursiveState {
+            *self.imp().tab().recursive.borrow_mut() = RecursiveState {
                 origin: Some(Origin {
                     root: path.to_path_buf(),
                     cursor: None,
@@ -1093,19 +1132,28 @@ impl DrakeWindow {
         if self.in_recursive_mode() {
             self.end_recursive_keeping_cursor("mode.recursive-cancel", "folder changed");
         }
-        if self.imp().recursive.borrow_mut().frozen.take().is_some() {
+        if self
+            .imp()
+            .tab()
+            .recursive
+            .borrow_mut()
+            .frozen
+            .take()
+            .is_some()
+        {
             tracing::debug!(target: "drake::recursive", "recursive: search hit view left by navigation");
         }
-        *self.imp().recursive.borrow_mut() = RecursiveState::default();
+        *self.imp().tab().recursive.borrow_mut() = RecursiveState::default();
         self.recursive_view_layout(false);
     }
 
     pub(super) fn recursive_leave_hit_view(&self) -> bool {
-        let Some(frozen) = self.imp().recursive.borrow_mut().frozen.take() else {
+        let Some(frozen) = self.imp().tab().recursive.borrow_mut().frozen.take() else {
             return false;
         };
         let marks = self
             .imp()
+            .tab()
             .recursive
             .borrow_mut()
             .marks
@@ -1113,33 +1161,39 @@ impl DrakeWindow {
             .map_or(0, |m| m.len());
         tracing::debug!(target: "drake::recursive", term = frozen.term, marks, "recursive: search hit view left, marks dropped");
         let cursor = frozen.origin.cursor.clone();
-        self.imp().recursive.borrow_mut().origin = Some(frozen.origin);
+        self.imp().tab().recursive.borrow_mut().origin = Some(frozen.origin);
         self.recursive_restore_listing(cursor);
-        self.imp().recursive.borrow_mut().origin = None;
+        self.imp().tab().recursive.borrow_mut().origin = None;
         self.refresh_status();
         true
     }
 
     pub(super) fn recursive_reveal_in_root(&self, path: PathBuf) -> bool {
-        let Some(frozen) = self.imp().recursive.borrow_mut().frozen.take() else {
+        let Some(frozen) = self.imp().tab().recursive.borrow_mut().frozen.take() else {
             return false;
         };
-        self.imp().recursive.borrow_mut().marks = None;
+        self.imp().tab().recursive.borrow_mut().marks = None;
         tracing::debug!(target: "drake::recursive", term = frozen.term, ?path, "recursive: search hit view left to reveal a hit");
-        self.imp().recursive.borrow_mut().origin = Some(frozen.origin);
+        self.imp().tab().recursive.borrow_mut().origin = Some(frozen.origin);
         self.recursive_restore_listing(Some(path.clone()));
         if self.mode_policy().target_marks {
-            if let Some(state) = self.imp().pending_select_restore.borrow_mut().as_mut() {
+            if let Some(state) = self
+                .imp()
+                .tab()
+                .pending_select_restore
+                .borrow_mut()
+                .as_mut()
+            {
                 state.selection = vec![path];
             }
         }
-        self.imp().recursive.borrow_mut().origin = None;
+        self.imp().tab().recursive.borrow_mut().origin = None;
         self.refresh_status();
         true
     }
 
     pub(super) fn recursive_hidden_changed(&self) {
-        if !self.in_recursive_mode() || self.imp().recursive.borrow().run.is_none() {
+        if !self.in_recursive_mode() || self.imp().tab().recursive.borrow().run.is_none() {
             return;
         }
         tracing::debug!(target: "drake::recursive", "recursive: hidden toggled, new session");
@@ -1148,7 +1202,7 @@ impl DrakeWindow {
     }
 
     pub(super) fn recursive_step(&self, forward: bool) -> bool {
-        let Some(sel) = self.imp().selection.borrow().clone() else {
+        let Some(sel) = self.imp().tab().selection.borrow().clone() else {
             return false;
         };
         let n = sel.n_items();
@@ -1157,6 +1211,7 @@ impl DrakeWindow {
         }
         let from = self
             .imp()
+            .tab()
             .recursive
             .borrow()
             .current
@@ -1169,7 +1224,8 @@ impl DrakeWindow {
             None => n - 1,
         };
         {
-            let mut st = self.imp().recursive.borrow_mut();
+            let tab = self.imp().tab();
+            let mut st = tab.recursive.borrow_mut();
             st.current = self.path_at(i);
             if let Some(held) = st.held.take() {
                 tracing::debug!(target: "drake::recursive", ?held, "recursive: held hit dropped by a step");
@@ -1184,6 +1240,7 @@ impl DrakeWindow {
         let mut base = self.recursive_status_base()?;
         let note = self
             .imp()
+            .tab()
             .recursive
             .borrow()
             .run
@@ -1206,6 +1263,7 @@ impl DrakeWindow {
         };
         let shown = self
             .imp()
+            .tab()
             .selection
             .borrow()
             .as_ref()
@@ -1222,7 +1280,8 @@ impl DrakeWindow {
 
     fn recursive_status_base(&self) -> Option<String> {
         use crate::strings as s;
-        let st = self.imp().recursive.borrow();
+        let tab = self.imp().tab();
+        let st = tab.recursive.borrow();
         if let Some(frozen) = st.frozen.as_ref() {
             return Some(if frozen.complete {
                 s::msg_recursive_hits(frozen.hits, frozen.hits)
@@ -1240,7 +1299,7 @@ impl DrakeWindow {
             return Some(s::MSG_RECURSIVE_TYPE_A_TERM.to_string());
         }
         let status = run.session.status();
-        let shown = self.imp().dir_model.imp().items.borrow().len();
+        let shown = self.imp().tab().dir_model.imp().items.borrow().len();
         Some(match (&status.walk, &status.match_stopped, &status.fault) {
             (_, _, Some(why))
             | (_, Some(why), _)
@@ -1264,7 +1323,8 @@ impl DrakeWindow {
 
     #[cfg(feature = "test-hooks")]
     pub(super) fn recursive_validation_state(&self) -> serde_json::Value {
-        let st = self.imp().recursive.borrow();
+        let tab = self.imp().tab();
+        let st = tab.recursive.borrow();
         let status = st.run.as_ref().map(|r| r.session.status());
         serde_json::json!({
             "mode": self.in_recursive_mode(),
@@ -1277,15 +1337,15 @@ impl DrakeWindow {
             "settled": st.run.as_ref().map(|r| r.session.settled()),
             "walk": status.as_ref().and_then(|s| s.walk.as_ref()).map(|w| format!("{w:?}")),
             "frozen": st.frozen.as_ref().map(|f| serde_json::json!({"hits": f.hits, "complete": f.complete, "term": f.term})),
-            "discovery_order": self.imp().dir_model.is_hits(),
+            "discovery_order": self.imp().tab().dir_model.is_hits(),
             "held": st.held,
             "over": st.over.is_some(),
             "root": st.origin.as_ref().map(|o| o.root.clone()),
-            "line_steps": self.imp().line_steps.borrow().iter().map(|s| match s {
+            "line_steps": self.imp().tab().line_steps.borrow().iter().map(|s| match s {
                 super::search::LineStep::Entered { from } => from.display().to_string(),
                 super::search::LineStep::Recursive => "//".to_string(),
             }).collect::<Vec<_>>(),
-            "line_nav": self.imp().line_nav.borrow().is_some(),
+            "line_nav": self.imp().tab().line_nav.borrow().is_some(),
             "zoxide_pending": st.run.as_ref().map(|r| r.session.zoxide_pending()),
             "view_id": st.frozen.as_ref().map(|f| f.view_id),
             "gone": st.frozen.as_ref().map(|f| f.gone.len()),
@@ -1306,7 +1366,8 @@ const FOLD_INSERT: usize = 128;
 impl DrakeWindow {
     pub(super) fn recursive_fold_enqueue(&self, edit: Option<EditRef>, changes: Vec<PathChange>) {
         let start = {
-            let mut st = self.imp().recursive.borrow_mut();
+            let tab = self.imp().tab();
+            let mut st = tab.recursive.borrow_mut();
             st.fold_queue.extend(changes.into_iter().map(|c| (edit, c)));
             !st.fold_queue.is_empty() && !std::mem::replace(&mut st.folding, true)
         };
@@ -1315,13 +1376,14 @@ impl DrakeWindow {
         }
         let Some(view) = self
             .imp()
+            .tab()
             .recursive
             .borrow()
             .frozen
             .as_ref()
             .map(|f| f.view_id)
         else {
-            self.imp().recursive.borrow_mut().folding = false;
+            self.imp().tab().recursive.borrow_mut().folding = false;
             return;
         };
         let weak = self.downgrade();
@@ -1329,7 +1391,7 @@ impl DrakeWindow {
             loop {
                 let Some(win) = weak.upgrade() else { return };
                 let Some(group) = win.recursive_fold_next_group() else {
-                    win.imp().recursive.borrow_mut().folding = false;
+                    win.imp().tab().recursive.borrow_mut().folding = false;
                     return;
                 };
                 drop(win);
@@ -1339,7 +1401,8 @@ impl DrakeWindow {
                 }
                 if !Self::recursive_fold_group(&weak, view, group).await {
                     if let Some(win) = weak.upgrade() {
-                        let mut st = win.imp().recursive.borrow_mut();
+                        let tab = win.imp().tab();
+                        let mut st = tab.recursive.borrow_mut();
                         st.fold_queue.clear();
                         st.folding = false;
                     }
@@ -1351,7 +1414,8 @@ impl DrakeWindow {
     }
 
     fn recursive_fold_next_group(&self) -> Option<FoldGroup> {
-        let mut st = self.imp().recursive.borrow_mut();
+        let tab = self.imp().tab();
+        let mut st = tab.recursive.borrow_mut();
         loop {
             let (edit, change) = st.fold_queue.pop_front()?;
             match change {
@@ -1398,6 +1462,7 @@ impl DrakeWindow {
 
     fn recursive_view_is(&self, view: u64) -> bool {
         self.imp()
+            .tab()
             .recursive
             .borrow()
             .frozen
@@ -1423,7 +1488,7 @@ impl DrakeWindow {
         loop {
             {
                 let win = weak.upgrade()?;
-                let model = &win.imp().dir_model;
+                let model = &win.imp().tab().dir_model;
                 let n = model.row_count();
                 if i >= n {
                     return Some((runs, cursor_at));
@@ -1457,7 +1522,7 @@ impl DrakeWindow {
         };
         let cursor = win.focused_path().filter(|_| win.focus_is_in_file_view());
         let cursor_index = cursor.as_ref().and_then(|p| win.index_of_path(p));
-        let gen = win.imp().cursor_gen.get();
+        let gen = win.imp().tab().cursor_gen.get();
         drop(win);
         let (kind, touched) = match group {
             FoldGroup::Left { edit, paths } => {
@@ -1479,9 +1544,10 @@ impl DrakeWindow {
                         let Some(win) = weak.upgrade() else {
                             return false;
                         };
-                        let taken = win.imp().dir_model.take_run(at, take);
+                        let taken = win.imp().tab().dir_model.take_run(at, take);
                         {
-                            let mut st = win.imp().recursive.borrow_mut();
+                            let tab = win.imp().tab();
+                            let mut st = tab.recursive.borrow_mut();
                             for e in &taken {
                                 if let Some(m) = st.marks.as_mut() {
                                     m.remove(&e.path());
@@ -1540,13 +1606,14 @@ impl DrakeWindow {
                         };
                         let root = win
                             .imp()
+                            .tab()
                             .recursive
                             .borrow()
                             .frozen
                             .as_ref()
                             .map(|f| f.origin.root.clone());
                         for i in start + done..start + done + step {
-                            let Some(e) = win.imp().dir_model.entry_at(i) else {
+                            let Some(e) = win.imp().tab().dir_model.entry_at(i) else {
                                 continue;
                             };
                             let old = e.path();
@@ -1560,14 +1627,15 @@ impl DrakeWindow {
                             {
                                 e.set_flat_folder(rel.to_string_lossy().into_owned());
                             }
-                            let mut st = win.imp().recursive.borrow_mut();
+                            let tab = win.imp().tab();
+                            let mut st = tab.recursive.borrow_mut();
                             if let Some(m) = st.marks.as_mut() {
                                 if m.remove(&old) {
                                     m.insert(new);
                                 }
                             }
                         }
-                        win.imp().dir_model.changed_run(start + done, step);
+                        win.imp().tab().dir_model.changed_run(start + done, step);
                         touched += step as usize;
                         done += step;
                         drop(win);
@@ -1579,7 +1647,7 @@ impl DrakeWindow {
                 let Some(win) = weak.upgrade() else {
                     return false;
                 };
-                if let Some(f) = win.imp().recursive.borrow_mut().frozen.as_mut() {
+                if let Some(f) = win.imp().tab().recursive.borrow_mut().frozen.as_mut() {
                     f.gone.remap(&from, &to);
                 }
                 let cursor = cursor.map(|c| remap(&c, &from, &to).unwrap_or(c));
@@ -1595,6 +1663,7 @@ impl DrakeWindow {
                     };
                     let raised = win
                         .imp()
+                        .tab()
                         .recursive
                         .borrow_mut()
                         .frozen
@@ -1613,7 +1682,7 @@ impl DrakeWindow {
                     let Some(win) = weak.upgrade() else {
                         return false;
                     };
-                    let model = &win.imp().dir_model;
+                    let model = &win.imp().tab().dir_model;
                     let rank_at = |i: usize| {
                         model
                             .entry_at(super::saturating_u32(i))
@@ -1654,8 +1723,8 @@ impl DrakeWindow {
         let Some(win) = weak.upgrade() else {
             return false;
         };
-        let rows = win.imp().dir_model.row_count();
-        if let Some(f) = win.imp().recursive.borrow_mut().frozen.as_mut() {
+        let rows = win.imp().tab().dir_model.row_count();
+        if let Some(f) = win.imp().tab().recursive.borrow_mut().frozen.as_mut() {
             f.hits = rows;
         }
         win.dispatch(crate::core::Command::SetSelection {
@@ -1673,7 +1742,7 @@ impl DrakeWindow {
         index_after_removal: Option<u32>,
         gen: u64,
     ) {
-        if self.imp().cursor_gen.get() != gen {
+        if self.imp().tab().cursor_gen.get() != gen {
             return;
         }
         let Some(path) = cursor else { return };

@@ -4,9 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use super::views::{DetailView, ThumbnailView, ViewKind};
 use crate::core::window_core::WindowCore;
-use crate::model::DirModel;
 
 #[derive(Clone, Default)]
 #[allow(clippy::struct_excessive_bools)] // independent facts captured at one moment, read once by the restore
@@ -119,21 +117,9 @@ mod marks_plan_tests {
 
 pub struct DrakeWindow {
     pub window_id: Cell<u32>,
-
-    pub nav_history: RefCell<Vec<PathBuf>>,
-    pub nav_pos: Cell<usize>,
-    pub nav_generation: Cell<crate::core::effect::EffectId>,
-
-    pub hover_probe_gen: Cell<crate::core::effect::EffectId>,
-
-    pub folder_memory_gen: Cell<crate::core::effect::EffectId>,
+    pub panes: RefCell<super::pane::Panes>,
 
     pub core: RefCell<Option<Rc<RefCell<WindowCore>>>>,
-
-    pub dir_model: DirModel,
-
-    pub show_hidden: Cell<bool>,
-    pub dir_filter: RefCell<Option<gtk4::CustomFilter>>,
 
     pub back_btn: RefCell<Option<gtk4::Button>>,
     pub forward_btn: RefCell<Option<gtk4::Button>>,
@@ -141,8 +127,6 @@ pub struct DrakeWindow {
     pub view_btn: RefCell<Option<gtk4::Button>>,
     pub flat_btn: RefCell<Option<gtk4::Button>>,
     pub preview_btn: RefCell<Option<gtk4::Button>>,
-    pub flat_view: Cell<bool>,
-    pub dot_entries: Cell<u32>,
     pub preview_paned: RefCell<Option<gtk4::Paned>>,
     pub preview_panel: RefCell<Option<super::preview::PreviewPanel>>,
     pub sidebar: RefCell<Option<super::sidebar::Sidebar>>,
@@ -155,26 +139,9 @@ pub struct DrakeWindow {
     pub open_with_menu: RefCell<Option<gtk4::gio::Menu>>,
     pub path_bar: RefCell<Option<super::path_bar::PathBar>>,
 
-    pub file_scroll: RefCell<Option<gtk4::ScrolledWindow>>,
-    pub current_view: Cell<ViewKind>,
-    pub detail_view: RefCell<Option<DetailView>>,
-    pub thumbnail_view: RefCell<Option<ThumbnailView>>,
-    pub thumb_cell_size: Cell<u32>,
-
-    pub selection: RefCell<Option<gtk4::MultiSelection>>,
-    pub sort_model: RefCell<Option<crate::model::sorted::SortedModel>>,
-
     pub status_bar: RefCell<Option<gtk4::Label>>,
     pub mode_indicator: RefCell<Option<gtk4::Label>>,
     pub command_line: RefCell<Option<super::command_line::CommandLine>>,
-    pub search: RefCell<super::search::SearchState>,
-    pub recursive: RefCell<super::recursive::RecursiveState>,
-    pub recursive_keep_cursor: Cell<bool>,
-    pub recursive_marks_quiet: Cell<bool>,
-    pub search_keep_cursor: Cell<bool>,
-    pub line_steps: RefCell<Vec<super::search::LineStep>>,
-    pub line_nav: RefCell<Option<super::search::LineNav>>,
-    pub zoxide_entered: RefCell<Option<PathBuf>>,
     #[cfg(feature = "git")]
     pub git_label: RefCell<Option<gtk4::Label>>,
     pub bottom_bar: RefCell<Option<gtk4::Box>>,
@@ -196,13 +163,6 @@ pub struct DrakeWindow {
     pub force_close: Cell<bool>,
     pub close_prompt_open: Cell<bool>,
     pub outside_commit_watcher: RefCell<Option<gtk4::GestureClick>>,
-    pub pending_rename: RefCell<
-        Option<(
-            PathBuf,
-            super::views::SelectMode,
-            glib::WeakRef<gtk4::Widget>,
-        )>,
-    >,
     pub last_was_perm_delete: Cell<bool>,
     pub cut_paste_jobs: RefCell<std::collections::HashSet<uuid::Uuid>>,
     pub shelf: RefCell<Option<crate::window::shelf::Shelf>>,
@@ -212,32 +172,13 @@ pub struct DrakeWindow {
     pub shelf_height_debounce: RefCell<Option<glib::SourceId>>,
     pub shelf_monitor: RefCell<Option<gio::FileMonitor>>,
     pub trash_jobs: RefCell<std::collections::HashMap<uuid::Uuid, super::trash_end::TrashStart>>,
-    pub nav_epoch: Cell<u64>,
     pub trash_remark: RefCell<Option<super::trash_end::Remark>>,
     pub new_item_jobs: RefCell<
         std::collections::HashMap<uuid::Uuid, (std::path::PathBuf, super::NewItemFollowUp)>,
     >,
-    pub delete_focus_intent: Cell<bool>,
-    pub nav_focus_intent: Cell<bool>,
     pub last_preview_path: RefCell<Option<PathBuf>>,
-    pub pinned_preview: RefCell<Option<PathBuf>>,
-    pub applying_sort: Cell<bool>,
-    pub refresh_pending: Cell<bool>,
-    pub pending_select_restore: RefCell<Option<RestoreState>>,
-    pub refresh_after_load: Cell<Option<u64>>,
-    pub focus_by_fallout: Cell<bool>,
-    pub fold_had_view_focus: Cell<bool>,
-    pub pending_reveal: RefCell<Option<(PathBuf, PathBuf, u64)>>,
-    pub pending_rename_focus: RefCell<Option<(PathBuf, u8, std::time::Instant, u64)>>,
-    pub renamed_marks: RefCell<Vec<(PathBuf, PathBuf, std::time::Instant)>>,
-    pub file_monitor: RefCell<Option<gtk4::gio::FileMonitor>>,
-    pub watch_debounce: RefCell<Option<glib::SourceId>>,
     pub preview_monitor: RefCell<Option<gtk4::gio::FileMonitor>>,
     pub preview_refresh_debounce: RefCell<Option<glib::SourceId>>,
-    #[cfg(feature = "git")]
-    pub git_monitor: RefCell<Option<gtk4::gio::FileMonitor>>,
-    #[cfg(feature = "git")]
-    pub git_watch_debounce: RefCell<Option<glib::SourceId>>,
     #[cfg(feature = "git")]
     pub git_dir_effect: Cell<crate::core::effect::EffectId>,
     #[cfg(feature = "git")]
@@ -247,7 +188,6 @@ pub struct DrakeWindow {
     pub key_state: RefCell<crate::core::binding::KeyState>,
     pub(super) named_action_reply: RefCell<Option<super::key_router::NamedActionReply>>,
     pub bubble_stash: Cell<Option<(u32, crate::core::binding::Hit)>>,
-    pub header_ops: RefCell<Option<std::rc::Rc<crate::window::focus::BodyHeaderOps>>>,
     pub binding_scopes: RefCell<Vec<(glib::WeakRef<gtk4::Widget>, crate::core::binding::ScopeId)>>,
     #[cfg(feature = "test-hooks")]
     pub key_presses_seen: RefCell<std::collections::BTreeMap<String, u64>>,
@@ -275,17 +215,6 @@ pub struct DrakeWindow {
     pub sidebar_settle: RefCell<Option<gtk4::TickCallbackId>>,
     pub sidebar_fitted: Cell<bool>,
     pub file_view_probe: RefCell<Option<super::width_probe::WidthProbe>>,
-    pub type_ahead_buf: RefCell<String>,
-    pub type_ahead_reset: RefCell<Option<glib::SourceId>>,
-    pub resort_timer: RefCell<Option<glib::SourceId>>,
-    pub resort_pending: Cell<bool>,
-    pub tier_resort_armed: Cell<bool>,
-    pub sel_anchor: RefCell<Option<std::path::PathBuf>>,
-    pub cursor_placed: Cell<bool>,
-    pub cursor_gen: Cell<u64>,
-    pub marks_gen: Cell<u64>,
-    pub bulk: RefCell<Option<super::bulk::Bulk>>,
-    pub header_return: RefCell<Option<std::path::PathBuf>>,
     pub menu_targets: RefCell<Option<Vec<std::path::PathBuf>>>,
     pub menu_row: RefCell<Option<std::path::PathBuf>>,
     /// The latest "Edit link…" request: a target read for an older one is stale.
@@ -302,15 +231,8 @@ impl Default for DrakeWindow {
     fn default() -> Self {
         Self {
             window_id: Cell::new(0),
-            nav_history: RefCell::new(vec![]),
-            nav_pos: Cell::new(0),
-            nav_generation: Cell::new(crate::core::effect::EffectId(0)),
-            hover_probe_gen: Cell::new(crate::core::effect::EffectId(0)),
-            folder_memory_gen: Cell::new(crate::core::effect::EffectId(0)),
+            panes: RefCell::default(),
             core: RefCell::new(None),
-            dir_model: DirModel::default(),
-            show_hidden: Cell::new(false),
-            dir_filter: RefCell::new(None),
 
             back_btn: RefCell::new(None),
             forward_btn: RefCell::new(None),
@@ -318,8 +240,6 @@ impl Default for DrakeWindow {
             view_btn: RefCell::new(None),
             flat_btn: RefCell::new(None),
             preview_btn: RefCell::new(None),
-            flat_view: Cell::new(false),
-            dot_entries: Cell::new(0),
             preview_paned: RefCell::new(None),
             preview_panel: RefCell::new(None),
             sidebar: RefCell::new(None),
@@ -332,26 +252,9 @@ impl Default for DrakeWindow {
             open_with_menu: RefCell::new(None),
             path_bar: RefCell::new(None),
 
-            file_scroll: RefCell::new(None),
-            current_view: Cell::new(ViewKind::Detail),
-            detail_view: RefCell::new(None),
-            thumbnail_view: RefCell::new(None),
-            thumb_cell_size: Cell::new(crate::config::get().thumbnails.cell_px),
-
-            selection: RefCell::new(None),
-            sort_model: RefCell::new(None),
-
             status_bar: RefCell::new(None),
             mode_indicator: RefCell::new(None),
             command_line: RefCell::new(None),
-            search: RefCell::default(),
-            recursive: RefCell::default(),
-            recursive_keep_cursor: Cell::new(false),
-            recursive_marks_quiet: Cell::new(false),
-            search_keep_cursor: Cell::new(false),
-            line_steps: RefCell::new(Vec::new()),
-            line_nav: RefCell::new(None),
-            zoxide_entered: RefCell::new(None),
             #[cfg(feature = "git")]
             git_label: RefCell::new(None),
             bottom_bar: RefCell::new(None),
@@ -365,7 +268,6 @@ impl Default for DrakeWindow {
             force_close: Cell::new(false),
             close_prompt_open: Cell::new(false),
             outside_commit_watcher: RefCell::new(None),
-            pending_rename: RefCell::new(None),
             last_was_perm_delete: Cell::new(false),
             cut_paste_jobs: RefCell::new(std::collections::HashSet::new()),
             shelf: RefCell::new(None),
@@ -375,30 +277,11 @@ impl Default for DrakeWindow {
             shelf_height_debounce: RefCell::new(None),
             shelf_monitor: RefCell::new(None),
             trash_jobs: RefCell::new(std::collections::HashMap::new()),
-            nav_epoch: Cell::new(0),
             trash_remark: RefCell::new(None),
             new_item_jobs: RefCell::new(std::collections::HashMap::new()),
-            delete_focus_intent: Cell::new(false),
-            nav_focus_intent: Cell::new(false),
             last_preview_path: RefCell::new(None),
-            pinned_preview: RefCell::new(None),
-            applying_sort: Cell::new(false),
-            refresh_pending: Cell::new(false),
-            pending_select_restore: RefCell::new(None),
-            refresh_after_load: Cell::new(None),
-            focus_by_fallout: Cell::new(false),
-            fold_had_view_focus: Cell::new(false),
-            pending_reveal: RefCell::new(None),
-            pending_rename_focus: RefCell::new(None),
-            renamed_marks: RefCell::new(Vec::new()),
-            file_monitor: RefCell::new(None),
-            watch_debounce: RefCell::new(None),
             preview_monitor: RefCell::new(None),
             preview_refresh_debounce: RefCell::new(None),
-            #[cfg(feature = "git")]
-            git_monitor: RefCell::new(None),
-            #[cfg(feature = "git")]
-            git_watch_debounce: RefCell::new(None),
             #[cfg(feature = "git")]
             git_dir_effect: Cell::new(crate::core::effect::EffectId(0)),
             #[cfg(feature = "git")]
@@ -408,7 +291,6 @@ impl Default for DrakeWindow {
             key_state: RefCell::new(crate::core::binding::KeyState::default()),
             named_action_reply: RefCell::new(None),
             bubble_stash: Cell::new(None),
-            header_ops: RefCell::new(None),
             binding_scopes: RefCell::new(Vec::new()),
             #[cfg(feature = "test-hooks")]
             key_presses_seen: RefCell::new(std::collections::BTreeMap::new()),
@@ -436,17 +318,6 @@ impl Default for DrakeWindow {
             sidebar_settle: RefCell::new(None),
             sidebar_fitted: Cell::new(false),
             file_view_probe: RefCell::new(None),
-            type_ahead_buf: RefCell::new(String::new()),
-            type_ahead_reset: RefCell::new(None),
-            resort_timer: RefCell::new(None),
-            resort_pending: Cell::new(false),
-            tier_resort_armed: Cell::new(false),
-            sel_anchor: RefCell::new(None),
-            cursor_placed: Cell::new(false),
-            cursor_gen: Cell::new(0),
-            marks_gen: Cell::new(0),
-            bulk: RefCell::new(None),
-            header_return: RefCell::new(None),
             menu_targets: RefCell::new(None),
             menu_row: RefCell::new(None),
             link_edit_gen: Cell::new(0),
@@ -457,6 +328,18 @@ impl Default for DrakeWindow {
             status_action: RefCell::new(None),
             status_action_handler: RefCell::new(None),
         }
+    }
+}
+
+impl DrakeWindow {
+    /// The focused pane: the one the window's shared parts work for.
+    pub fn pane(&self) -> Rc<super::pane::Pane> {
+        self.panes.borrow().focused()
+    }
+
+    /// The focused pane's active tab.
+    pub fn tab(&self) -> Rc<super::pane::Tab> {
+        self.pane().active()
     }
 }
 

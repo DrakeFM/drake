@@ -116,7 +116,7 @@ mod imp {
                     .root()
                     .and_then(|r| r.downcast::<crate::window::DrakeWindow>().ok())
                 {
-                    let scroll_opt = win.imp().file_scroll.borrow().clone();
+                    let scroll_opt = win.imp().tab().file_scroll.borrow().clone();
                     if let Some(scroll) = scroll_opt {
                         // Pointer coordinates inside the cell; graphene takes `f32`.
                         #[allow(clippy::cast_possible_truncation)]

@@ -201,7 +201,7 @@ impl DrakeWindow {
             Some(p) => vec![p],
             None => self.core().borrow().shelf.clone(),
         };
-        let dest = self.imp().dir_model.current_path();
+        let dest = self.imp().tab().dir_model.current_path();
         let sources = super::filter_transfer_sources(paths, &dest, is_move);
         tracing::debug!(is_move, n = sources.len(), ?dest, "shelf: transfer here");
         if sources.is_empty() {

@@ -467,6 +467,7 @@ impl DetailRow {
                 && path.as_ref().is_some_and(|p| win.is_path_selected(p))
                 && win
                     .imp()
+                    .tab()
                     .selection
                     .borrow()
                     .as_ref()

@@ -79,7 +79,7 @@ fn run(win: &DrakeWindow, step: &str) {
             let _ = WidgetExt::activate_action(win, "win.toggle-flat", None);
         }
         "cancel-load" => {
-            if let Some(id) = win.imp().dir_model.imp().listing.get() {
+            if let Some(id) = win.imp().tab().dir_model.imp().listing.get() {
                 crate::SCHEDULER.cancel(id);
             }
         }
@@ -94,12 +94,14 @@ fn run(win: &DrakeWindow, step: &str) {
             let n = LAST_TOUCH.load(std::sync::atomic::Ordering::Relaxed);
             let path = win
                 .imp()
+                .tab()
                 .dir_model
                 .current_path()
                 .join(format!("perf-touch-{n}"));
             if let Some(i) = win.index_of_path(&path) {
                 if let Some(entry) = win
                     .imp()
+                    .tab()
                     .selection
                     .borrow()
                     .as_ref()
@@ -118,7 +120,7 @@ fn run(win: &DrakeWindow, step: &str) {
             };
             let leave = step == "fold-leave-all";
             if leave {
-                let model = &win.imp().dir_model;
+                let model = &win.imp().tab().dir_model;
                 let paths: Vec<std::path::PathBuf> = (0..super::saturating_u32(model.row_count()))
                     .filter_map(|i| model.entry_at(i))
                     .map(|e| e.path())
@@ -155,12 +157,12 @@ fn run(win: &DrakeWindow, step: &str) {
             });
         }
         "select-all" => {
-            if let Some(sel) = win.imp().selection.borrow().as_ref() {
+            if let Some(sel) = win.imp().tab().selection.borrow().as_ref() {
                 sel.select_all();
             }
         }
         "log-selection-count" => {
-            if let Some(sel) = win.imp().selection.borrow().as_ref() {
+            if let Some(sel) = win.imp().tab().selection.borrow().as_ref() {
                 tracing::debug!(target: "drake::perf", selected = sel.selection().size(),
                     total = sel.n_items(), "perf: script selection count");
             }
@@ -169,12 +171,13 @@ fn run(win: &DrakeWindow, step: &str) {
             let n = LAST_TOUCH.load(std::sync::atomic::Ordering::Relaxed);
             let path = win
                 .imp()
+                .tab()
                 .dir_model
                 .current_path()
                 .join(format!("perf-touch-{n}"));
             if let Some(idx) = win.index_of_path(&path) {
                 if step == "select-touched" {
-                    if let Some(sel) = win.imp().selection.borrow().as_ref() {
+                    if let Some(sel) = win.imp().tab().selection.borrow().as_ref() {
                         sel.select_item(idx, true);
                     }
                 }
@@ -202,6 +205,7 @@ fn run(win: &DrakeWindow, step: &str) {
             if let Some(key) = step.strip_prefix("sort-") {
                 let clicked = win
                     .imp()
+                    .tab()
                     .detail_view
                     .borrow()
                     .as_ref()
@@ -218,7 +222,7 @@ fn run(win: &DrakeWindow, step: &str) {
 
 fn file_step(win: &DrakeWindow, step: &str) {
     use std::sync::atomic::Ordering;
-    let dir = win.imp().dir_model.current_path();
+    let dir = win.imp().tab().dir_model.current_path();
     let n = match step {
         "touch" => LAST_TOUCH.fetch_add(1, Ordering::Relaxed) + 1,
         _ => LAST_TOUCH.load(Ordering::Relaxed),

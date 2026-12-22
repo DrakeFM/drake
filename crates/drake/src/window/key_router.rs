@@ -314,7 +314,7 @@ impl DrakeWindow {
             | "select.shrink.right"
             | "select.extend.left"
             | "select.extend.right" => {
-                yes(self.imp().current_view.get() == super::views::ViewKind::Thumb)
+                yes(self.imp().tab().current_view.get() == super::views::ViewKind::Thumb)
             }
             #[cfg(feature = "preview-rich")]
             "cancel.selection" => {

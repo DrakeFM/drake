@@ -374,6 +374,7 @@ pub(crate) fn attach_detail_row_drag_source(row: &detail_row::DetailRow) {
                 row.hits_name(x)
                     && win
                         .imp()
+                        .tab()
                         .selection
                         .borrow()
                         .as_ref()

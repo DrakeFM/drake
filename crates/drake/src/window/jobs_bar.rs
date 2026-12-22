@@ -258,11 +258,11 @@ impl DrakeWindow {
             let parent = path.parent().map(std::path::Path::to_path_buf);
             let elsewhere = parent
                 .as_ref()
-                .filter(|p| **p != self.imp().dir_model.current_path())
+                .filter(|p| **p != self.imp().tab().dir_model.current_path())
                 .cloned();
             match follow_up {
                 crate::window::NewItemFollowUp::Rename(mode) => {
-                    *self.imp().pending_rename.borrow_mut() =
+                    *self.imp().tab().pending_rename.borrow_mut() =
                         Some((path.clone(), mode, self.focus_region_weak()));
                     if let Some(dir) = elsewhere {
                         tracing::debug!(path = %path.display(), "new item: created outside the open folder → navigate + rename");
