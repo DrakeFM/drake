@@ -1026,6 +1026,10 @@ impl DrakeWindow {
                     "path": t.dir_model.current_path(),
                     "title": t.strip_label.borrow().as_ref().map(|l| l.text().to_string()),
                     "nav_history": t.nav_history.borrow().clone(),
+                    "nav_pos": t.nav_pos.get(),
+                    "view": format!("{:?}", t.current_view.get()),
+                    "hidden": t.show_hidden.get(),
+                    "scroll": t.file_scroll.borrow().as_ref().map(|s| s.vadjustment().value()),
                     "width": t.strip_entry.borrow().as_ref()
                         .and_then(gtk4::prelude::WidgetExt::parent)
                         .and_then(|tab| tab.compute_bounds(&tab))

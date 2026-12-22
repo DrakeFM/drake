@@ -376,3 +376,59 @@ fn tabs_region_clipboard_keys() {
             .record("tabs-region-clipboard", json!({"clipboard": clip}))
     });
 }
+
+/// Duplicate copies the whole tab: history and position in it, view
+/// settings, cursor, marks and scroll position; the copy opens right of the
+/// original and becomes active.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn tabs_duplicate_copies_the_whole_tab() {
+    session("tabs_duplicate", "shallow", |b| {
+        let long = b.run.root.join("long");
+        std::fs::create_dir_all(&long)?;
+        for i in 0..300 {
+            std::fs::write(long.join(format!("f{i:03}.txt")), "x\n")?;
+        }
+        let a = b.run.a.clone();
+        b.run.goto(&a)?;
+        b.run.goto(&long)?;
+        chord(&["ctrl"], "h")?;
+        tap("End")?;
+        b.settle("cursor on the last file", |b| b.cursor_on("f299.txt"))?;
+        chord(&["shift"], "Up")?;
+        pause(0.5);
+        let source = tabs(b)?["tabs"][0].clone();
+        let marks = bindings_support::selected(&mut b.run)?;
+        let cursor = b.cursor()?.unwrap_or_default();
+        require(
+            source["scroll"].as_f64().is_some_and(|s| s > 100.0),
+            format!("the list scrolled: {source}"),
+        )?;
+        let wid = b.window_id()?;
+        b.act(&wid, "tab.duplicate", Value::Null)?;
+        b.settle("the copy opens right of the original, active", |b| {
+            Ok(count(b)? == 2 && active(b)? == 1)
+        })?;
+        b.settle("the copy lists the folder", |b| {
+            Ok(tab_path(b, 1)? == text(&long).as_str())
+        })?;
+        b.settle("the copy has the cursor and the marks", |b| {
+            Ok(b.cursor_on(&cursor)? && bindings_support::selected(&mut b.run)? == marks)
+        })?;
+        b.settle("the copy is scrolled like the original", |b| {
+            let copy = tabs(b)?["tabs"][1]["scroll"].as_f64().unwrap_or(0.0);
+            let from = source["scroll"].as_f64().unwrap_or(0.0);
+            Ok((copy - from).abs() < 40.0)
+        })?;
+        let copy = tabs(b)?["tabs"][1].clone();
+        b.run
+            .record("tabs-duplicate", json!({"source": source, "copy": copy}))?;
+        require(
+            copy["nav_history"] == source["nav_history"]
+                && copy["nav_pos"] == source["nav_pos"]
+                && copy["hidden"] == source["hidden"]
+                && copy["view"] == source["view"],
+            "the copy kept history, position and view settings",
+        )
+    });
+}
