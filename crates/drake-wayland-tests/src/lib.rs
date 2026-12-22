@@ -233,6 +233,8 @@ pub struct Binaries {
     pub drake: PathBuf,
     /// `draked` (`DRAKE_WAYLAND_DRAKED`).
     pub draked: PathBuf,
+    /// `drake-fsio`, the helper host (`DRAKE_WAYLAND_FSIO`).
+    pub fsio: PathBuf,
     /// This crate's `hangfs`.
     pub hangfs: PathBuf,
     /// This crate's `fake-zoxide`.
@@ -256,6 +258,7 @@ impl Binaries {
         Ok(Binaries {
             drake: std::path::absolute(var("DRAKE_WAYLAND_DRAKE")?)?,
             draked: std::path::absolute(var("DRAKE_WAYLAND_DRAKED")?)?,
+            fsio: std::path::absolute(var("DRAKE_WAYLAND_FSIO")?)?,
             hangfs: hangfs.into(),
             zoxide: zoxide.into(),
         })

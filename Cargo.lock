@@ -511,9 +511,13 @@ dependencies = [
 name = "drake-wayland-tests"
 version = "0.1.0"
 dependencies = [
+ "drake-core",
+ "drake-fsio",
  "fuser",
  "rustix",
  "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

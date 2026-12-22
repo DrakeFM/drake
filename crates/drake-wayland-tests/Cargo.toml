@@ -25,3 +25,9 @@ serde_json.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+drake-core.workspace = true
+drake-fsio.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+uuid.workspace = true

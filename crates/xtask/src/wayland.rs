@@ -187,6 +187,15 @@ pub(crate) fn test_wayland(filter: &[String]) -> bool {
             "drake",
         ]),
         run(&["build", "--locked", "--release", "-p", "drake-daemon"]),
+        run(&[
+            "build",
+            "--locked",
+            "--release",
+            "-p",
+            "drake-fsio",
+            "--bin",
+            "drake-fsio",
+        ]),
         run(&["test", "--locked", "-p", "drake-wayland-tests", "--no-run"]),
     ]) {
         return false;
@@ -239,6 +248,7 @@ pub(crate) fn test_wayland(filter: &[String]) -> bool {
             .env("SWAYSOCK", &swaysock)
             .env("DRAKE_WAYLAND_DRAKE", absolute("target/release/drake"))
             .env("DRAKE_WAYLAND_DRAKED", absolute("target/release/draked"))
+            .env("DRAKE_WAYLAND_FSIO", absolute("target/release/drake-fsio"))
             .status();
         drop(compositor);
         match status {
