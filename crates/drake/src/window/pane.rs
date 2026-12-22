@@ -222,6 +222,7 @@ impl Tab {
         let fresh = crate::SCHEDULER.next_id();
         crate::SCHEDULER.cancel(self.nav_generation.replace(fresh));
         self.dir_model.retire();
+        crate::model::stat_entry::forget_list(self.dir_model.owner());
         if let Some(id) = self.watch_debounce.borrow_mut().take() {
             id.remove();
         }

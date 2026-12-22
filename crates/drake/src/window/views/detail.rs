@@ -57,7 +57,7 @@ struct RowsHeader {
 }
 
 struct RowsView {
-    window_id: u32,
+    owner: crate::model::ListOwner,
     width_listener: RefCell<Option<Rc<dyn Fn()>>>,
     body: super::detail_body::DetailBody,
     list: gtk4::ListView,
@@ -88,7 +88,7 @@ impl RowsView {
     // The sort state is shared: the view keeps one handle and its header closures clone it.
     #[allow(clippy::needless_pass_by_value)]
     fn new(
-        window_id: u32,
+        owner: crate::model::ListOwner,
         selection: &gtk4::MultiSelection,
         sort_state: Rc<SortState>,
         on_rename: RenameCommit,
@@ -135,10 +135,10 @@ impl RowsView {
             entry.bind_info();
             {
                 let _a = crate::perf::accumulate("detail-bind-stat-request");
-                crate::model::stat_entry::request(&entry, window_id);
+                crate::model::stat_entry::request(&entry, owner);
             }
             let _a = crate::perf::accumulate("detail-bind-info-request");
-            crate::model::file_info::request(&entry, window_id);
+            crate::model::file_info::request(&entry, owner);
         });
         factory.connect_unbind(move |_, item| {
             let _a = crate::perf::accumulate("detail-unbind");
@@ -147,7 +147,7 @@ impl RowsView {
                 if let Some(entry) = row.entry() {
                     entry.unbind_info();
                     if !entry.info_bound() {
-                        crate::model::file_info::release(&entry.path(), window_id);
+                        crate::model::file_info::release(&entry.path(), owner);
                     }
                 }
                 row.unbind();
@@ -160,7 +160,7 @@ impl RowsView {
         let body = super::detail_body::DetailBody::new(&header.borrow().bx, &list, layout.clone());
         tracing::debug!("detail: drawn-rows body");
         let view = Rc::new(RowsView {
-            window_id,
+            owner,
             body,
             list,
             layout,
@@ -280,7 +280,7 @@ impl RowsView {
                 view.log_drag("end", &drag, started.take());
                 if drag.moved() {
                     view.commit_drag(&drag);
-                    crate::window::col_widths::persist(view.window_id);
+                    crate::window::col_widths::persist(view.owner.window);
                 }
             });
         }
@@ -322,7 +322,7 @@ impl RowsView {
             view.set_widths(&view.drag_layout(&fitted).0);
             view.commit_drag(&fitted);
             view.log_layout("fit column");
-            crate::window::col_widths::persist(view.window_id);
+            crate::window::col_widths::persist(view.owner.window);
         });
         handle.add_controller(drag.clone());
         handle.add_controller(click.clone());
@@ -958,15 +958,15 @@ impl DetailView {
     // Called from window/mod.rs with an owned selection; the signature is shared outside the views.
     #[allow(clippy::needless_pass_by_value)]
     pub fn new(
-        window_id: u32,
+        owner: crate::model::ListOwner,
         sort_model: &crate::model::sorted::SortedModel,
         selection: gtk4::MultiSelection,
         on_rename: RenameCommit,
     ) -> Self {
         let sel_for_sort = selection.clone();
         let sort_state = SortState::new(sort_model.clone(), crate::config::load_folders_first());
-        let rows = RowsView::new(window_id, &selection, sort_state.clone(), on_rename);
-        sort_model.set_window(window_id);
+        let rows = RowsView::new(owner, &selection, sort_state.clone(), on_rename);
+        sort_model.set_window(owner.window);
         let view = Self {
             flat: std::cell::Cell::new(false),
             header_yield: RefCell::new(None),
@@ -1062,7 +1062,7 @@ impl DetailView {
             .filter_map(glib::WeakRef::upgrade)
         {
             if let Some(entry) = row.entry() {
-                crate::model::stat_entry::request(&entry, self.rows.window_id);
+                crate::model::stat_entry::request(&entry, self.rows.owner);
             }
         }
     }
@@ -1162,7 +1162,7 @@ impl DetailView {
                 .filter_map(glib::WeakRef::upgrade)
             {
                 if let Some(entry) = row.entry() {
-                    crate::model::stat_entry::request(&entry, self.rows.window_id);
+                    crate::model::stat_entry::request(&entry, self.rows.owner);
                 }
             }
         }
@@ -2395,7 +2395,12 @@ mod perf {
         let filtered = gtk4::FilterListModel::new(Some(source.clone()), Some(filter.clone()));
         let model = crate::model::sorted::SortedModel::new(&filtered);
         let selection = gtk4::MultiSelection::new(Some(model.clone()));
-        let dv = DetailView::new(0, &model, selection.clone(), Rc::new(|_, _| {}));
+        let dv = DetailView::new(
+            crate::model::ListOwner { window: 0, list: 0 },
+            &model,
+            selection.clone(),
+            Rc::new(|_, _| {}),
+        );
         let tv = super::super::ThumbnailView::new(selection.clone(), Rc::new(|_, _| {}));
         tv.set_selection_model(None);
         let scroll = gtk4::ScrolledWindow::new();

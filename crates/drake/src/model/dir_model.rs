@@ -25,6 +25,8 @@ mod imp {
         pub delta_generation: Cell<u64>,
         pub listing: Cell<Option<crate::core::effect::EffectId>>,
         pub window_id: Cell<u32>,
+        /// The list this model fills, for its rows' metadata requests.
+        pub list: Cell<u64>,
         pub flat: Cell<bool>,
         pub flat_dirs: Cell<u32>,
         pub hits: Cell<bool>,
@@ -170,7 +172,7 @@ impl DirModel {
         if let Some(walk) = imp.walk.take() {
             crate::SCHEDULER.cancel(walk);
         }
-        crate::model::file_info::cancel_window(imp.window_id.get());
+        crate::model::file_info::cancel_list(self.owner());
         imp.pending_creates.borrow_mut().clear();
         imp.creates_in_flight.borrow_mut().clear();
         if let Some(id) = imp.create_flush.borrow_mut().take() {
@@ -1323,7 +1325,7 @@ impl DirModel {
             .set(imp.delta_generation.get().wrapping_add(1));
         if self.index_of(new).is_some() {
             self.apply_deleted(old);
-            return self.apply_changed(new, imp.window_id.get());
+            return self.apply_changed(new);
         }
         let Some(pos) = self.index_of(old) else {
             self.apply_deleted(old);
@@ -1345,13 +1347,13 @@ impl DirModel {
         true
     }
 
-    pub fn apply_changed(&self, path: &Path, window_id: u32) -> bool {
+    pub fn apply_changed(&self, path: &Path) -> bool {
         let Some(pos) = self.index_of(path) else {
             return false;
         };
         if let Some(entry) = self.imp().items.borrow().get(pos as usize).cloned() {
             entry.invalidate_meta();
-            crate::model::stat_entry::request(&entry, window_id);
+            crate::model::stat_entry::request(&entry, self.owner());
         }
         true
     }
@@ -1370,6 +1372,20 @@ impl DirModel {
 
     pub fn window_id(&self) -> u32 {
         self.imp().window_id.get()
+    }
+
+    /// Names the list this model fills: its rows' stat and info requests
+    /// are that list's own.
+    pub fn set_list(&self, list: u64) {
+        self.imp().list.set(list);
+    }
+
+    /// The owner of this model's rows' metadata requests.
+    pub fn owner(&self) -> crate::model::ListOwner {
+        crate::model::ListOwner {
+            window: self.imp().window_id.get(),
+            list: self.imp().list.get(),
+        }
     }
 
     pub fn mark_cut(&self, cut: &std::collections::HashSet<PathBuf>) {

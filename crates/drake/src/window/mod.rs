@@ -4071,17 +4071,17 @@ impl DrakeWindow {
             return;
         };
         let win = self.downgrade();
+        let tab_ref = self.tab_ref();
         let hook: MetadataHook = Rc::new(move |filled| {
             if let Some(win) = win.upgrade() {
+                let Some(_acting) = win.enter(&tab_ref) else {
+                    return;
+                };
                 win.metadata_landed(filled);
             }
         });
-        crate::model::stat_entry::request_all(
-            &self.imp().tab().dir_model,
-            self.window_id(),
-            key == "acl",
-            hook,
-        );
+        let model = self.imp().tab().dir_model.clone();
+        crate::model::stat_entry::request_all(&model, model.owner(), key == "acl", hook);
     }
 
     fn metadata_landed(&self, filled: &[FileEntry]) {
@@ -6334,7 +6334,7 @@ impl DrakeWindow {
                 let Some(p) = child_of_cwd(file) else {
                     return false;
                 };
-                model.apply_changed(&p, self.window_id());
+                model.apply_changed(&p);
                 true
             }
             _ => false,
@@ -8428,8 +8428,12 @@ mod page_navigation_tests {
         }
         let model = crate::model::sorted::SortedModel::new(&source);
         let selection = gtk4::MultiSelection::new(Some(model.clone()));
-        let detail =
-            views::DetailView::new(0, &model, selection.clone(), std::rc::Rc::new(|_, _| {}));
+        let detail = views::DetailView::new(
+            crate::model::ListOwner { window: 0, list: 0 },
+            &model,
+            selection.clone(),
+            std::rc::Rc::new(|_, _| {}),
+        );
         let thumb = views::ThumbnailView::new(selection.clone(), std::rc::Rc::new(|_, _| {}));
         thumb.set_selection_model(None);
         let scroll = gtk4::ScrolledWindow::new();

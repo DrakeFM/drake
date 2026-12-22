@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use std::sync::LazyLock;
 
-use super::FileEntry;
+use super::{FileEntry, ListOwner};
 
 const MAX_DIR_ITEMS: usize = crate::tuning::info::MAX_DIR_ITEMS;
 const MAX_TEXT_BYTES: u64 = crate::tuning::info::MAX_TEXT_MIB as u64 * 1024 * 1024;
@@ -24,14 +24,14 @@ fn tool_deadline() -> Duration {
 static CACHE: LazyLock<Mutex<Option<rusqlite::Connection>>> =
     LazyLock::new(|| Mutex::new(crate::db::open_info_cache().ok()));
 
-/// Extractions in flight, one per window and path: windows showing the same path each
-/// get their own, so one window's unbind never cancels another's.
+/// Extractions in flight, one per list and path: lists showing the same path each
+/// get their own, so one list's unbind or navigation never cancels another's.
 #[derive(Default)]
-struct Pending(HashMap<(u32, PathBuf), EffectId>);
+struct Pending(HashMap<(ListOwner, PathBuf), EffectId>);
 
 impl Pending {
-    /// Records a new extraction; false when this window already has one for `path`.
-    fn claim(&mut self, window_id: u32, path: &Path, id: EffectId) -> bool {
+    /// Records a new extraction; false when this list already has one for `path`.
+    fn claim(&mut self, window_id: ListOwner, path: &Path, id: EffectId) -> bool {
         match self.0.entry((window_id, path.to_path_buf())) {
             std::collections::hash_map::Entry::Occupied(_) => false,
             std::collections::hash_map::Entry::Vacant(slot) => {
@@ -41,13 +41,13 @@ impl Pending {
         }
     }
 
-    /// Forgets this window's extraction for `path`, returning it for cancellation.
-    fn release(&mut self, window_id: u32, path: &Path) -> Option<EffectId> {
+    /// Forgets this list's extraction for `path`, returning it for cancellation.
+    fn release(&mut self, window_id: ListOwner, path: &Path) -> Option<EffectId> {
         self.0.remove(&(window_id, path.to_path_buf()))
     }
 
-    /// True, and forgotten, when `id` is still this window's extraction for `path`.
-    fn finish(&mut self, window_id: u32, path: &Path, id: EffectId) -> bool {
+    /// True, and forgotten, when `id` is still this list's extraction for `path`.
+    fn finish(&mut self, window_id: ListOwner, path: &Path, id: EffectId) -> bool {
         let key = (window_id, path.to_path_buf());
         if self.0.get(&key) == Some(&id) {
             self.0.remove(&key);
@@ -57,8 +57,8 @@ impl Pending {
         }
     }
 
-    /// Forgets every extraction of the window, returning them for cancellation.
-    fn cancel_window(&mut self, window_id: u32) -> Vec<EffectId> {
+    /// Forgets every extraction of the list, returning them for cancellation.
+    fn cancel_list(&mut self, window_id: ListOwner) -> Vec<EffectId> {
         let ids = self
             .0
             .iter()
@@ -74,11 +74,12 @@ thread_local! {
     static PENDING: RefCell<Pending> = RefCell::new(Pending::default());
 }
 
-pub fn cancel_window(window_id: u32) {
-    let ids = PENDING.with(|p| p.borrow_mut().cancel_window(window_id));
+pub fn cancel_list(window_id: ListOwner) {
+    let ids = PENDING.with(|p| p.borrow_mut().cancel_list(window_id));
     if !ids.is_empty() {
         tracing::debug!(
-            window_id,
+            window_id = window_id.window,
+            list = window_id.list,
             n = ids.len(),
             "file_info: cancelled pending extractions"
         );
@@ -88,7 +89,7 @@ pub fn cancel_window(window_id: u32) {
     }
 }
 
-pub fn release(path: &std::path::Path, window_id: u32) {
+pub fn release(path: &std::path::Path, window_id: ListOwner) {
     let id = PENDING.with(|p| p.borrow_mut().release(window_id, path));
     if let Some(id) = id {
         tracing::debug!(path = %path.display(), "info: released on unbind");
@@ -96,7 +97,7 @@ pub fn release(path: &std::path::Path, window_id: u32) {
     }
 }
 
-pub fn request(entry: &FileEntry, window_id: u32) {
+pub fn request(entry: &FileEntry, window_id: ListOwner) {
     if !entry.info().is_empty() {
         return;
     }
@@ -111,14 +112,18 @@ pub fn request(entry: &FileEntry, window_id: u32) {
 
     let (tx, rx) = async_channel::bounded::<String>(1);
     use crate::core::effect::{EffectClass, EffectMeta, EffectOutcome, EffectState, Priority};
-    crate::window::arm_effect_row(window_id, eid, crate::core::effect::EffectKind::Details);
+    crate::window::arm_effect_row(
+        window_id.window,
+        eid,
+        crate::core::effect::EffectKind::Details,
+    );
     let meta = EffectMeta {
         id: eid,
         class: EffectClass::Read,
         priority: Priority::Background,
         deadline: None,
         label: crate::strings::msg_reading_info(&path),
-        window: Some(window_id),
+        window: Some(window_id.window),
     };
     crate::SCHEDULER.submit(meta, {
         let path = path.clone();
@@ -370,23 +375,46 @@ fn group_thousands(n: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    fn list(window: u32, list: u64) -> ListOwner {
+        ListOwner { window, list }
+    }
+
     #[test]
     fn two_windows_keep_their_own_extraction_for_one_path() {
         let path = Path::new("/r/shared.txt");
         let mut p = Pending::default();
-        assert!(p.claim(1, path, EffectId(10)));
+        assert!(p.claim(list(1, 1), path, EffectId(10)));
         assert!(
-            p.claim(2, path, EffectId(20)),
+            p.claim(list(2, 2), path, EffectId(20)),
             "the second window gets its own"
         );
-        assert_eq!(p.release(1, path), Some(EffectId(10)));
+        assert_eq!(p.release(list(1, 1), path), Some(EffectId(10)));
         assert!(
-            p.finish(2, path, EffectId(20)),
+            p.finish(list(2, 2), path, EffectId(20)),
             "window 1's unbind left window 2's alone"
         );
-        assert!(p.claim(3, path, EffectId(30)));
-        assert_eq!(p.cancel_window(4), Vec::<EffectId>::new());
-        assert_eq!(p.cancel_window(3), vec![EffectId(30)]);
+        assert!(p.claim(list(3, 3), path, EffectId(30)));
+        assert_eq!(p.cancel_list(list(4, 4)), Vec::<EffectId>::new());
+        assert_eq!(p.cancel_list(list(3, 3)), vec![EffectId(30)]);
+    }
+
+    #[test]
+    fn one_list_moving_on_keeps_the_other_lists_extractions() {
+        let path = Path::new("/r/shared.txt");
+        let other = Path::new("/r/other.txt");
+        let mut p = Pending::default();
+        assert!(p.claim(list(1, 1), path, EffectId(10)));
+        assert!(
+            p.claim(list(1, 2), path, EffectId(20)),
+            "the second list of the window gets its own"
+        );
+        assert!(p.claim(list(1, 2), other, EffectId(21)));
+        assert_eq!(p.cancel_list(list(1, 1)), vec![EffectId(10)]);
+        assert!(
+            p.finish(list(1, 2), path, EffectId(20)),
+            "the first list's navigation left the second list's alone"
+        );
+        assert!(p.finish(list(1, 2), other, EffectId(21)));
     }
 
     use super::*;

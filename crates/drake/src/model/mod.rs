@@ -9,6 +9,15 @@ pub use crate::headless::{access, stat_helper, walk_helper};
 pub use dir_model::DirModel;
 pub use file_entry::FileEntry;
 
+/// Whose metadata request a row's stat or info extraction is: one list of
+/// one window. Two lists showing the same folder each get their rows filled,
+/// and one list moving on cancels only its own requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ListOwner {
+    pub window: u32,
+    pub list: u64,
+}
+
 pub mod sorted;
 
 /// GIO list positions and counts are `u32`; a longer list saturates instead of wrapping.

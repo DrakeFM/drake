@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use super::FileEntry;
+use super::{FileEntry, ListOwner};
 use gio::prelude::*;
 use glib::subclass::types::ObjectSubclassIsExt;
 
@@ -24,15 +24,17 @@ struct WindowQueue<T> {
     access: bool,
 }
 
-/// One window's batch of queued paths and whether it asks for access text.
-type Batch<T> = (u32, Vec<(PathBuf, T)>, bool);
+/// One list's batch of queued paths and whether it asks for access text.
+type Batch<K, T> = (K, Vec<(PathBuf, T)>, bool);
 
-struct StatQueues<T> {
-    windows: HashMap<u32, WindowQueue<T>>,
-    rotation: VecDeque<u32>,
+/// The queued paths of every list, each list a queue of its own; the lists
+/// take turns.
+struct StatQueues<K, T> {
+    windows: HashMap<K, WindowQueue<T>>,
+    rotation: VecDeque<K>,
 }
 
-impl<T> Default for StatQueues<T> {
+impl<K, T> Default for StatQueues<K, T> {
     fn default() -> Self {
         Self {
             windows: HashMap::new(),
@@ -41,8 +43,8 @@ impl<T> Default for StatQueues<T> {
     }
 }
 
-impl<T> StatQueues<T> {
-    fn enqueue(&mut self, window: u32, path: PathBuf, entry: T, access: bool) -> bool {
+impl<K: Copy + Eq + std::hash::Hash, T> StatQueues<K, T> {
+    fn enqueue(&mut self, window: K, path: PathBuf, entry: T, access: bool) -> bool {
         let queue = self.windows.entry(window).or_insert_with(|| WindowQueue {
             pending: HashMap::new(),
             order: VecDeque::new(),
@@ -59,7 +61,7 @@ impl<T> StatQueues<T> {
         true
     }
 
-    fn take_batch(&mut self, max: usize) -> Option<Batch<T>> {
+    fn take_batch(&mut self, max: usize) -> Option<Batch<K, T>> {
         while let Some(window) = self.rotation.pop_front() {
             let Some(queue) = self.windows.get_mut(&window) else {
                 continue;
@@ -87,9 +89,9 @@ impl<T> StatQueues<T> {
         None
     }
 
-    fn forget(&mut self, window: u32) {
-        self.windows.remove(&window);
-        self.rotation.retain(|w| *w != window);
+    fn forget(&mut self, gone: impl Fn(&K) -> bool) {
+        self.windows.retain(|k, _| !gone(k));
+        self.rotation.retain(|k| !gone(k));
     }
 
     fn is_empty(&self) -> bool {
@@ -97,18 +99,18 @@ impl<T> StatQueues<T> {
     }
 }
 
-type Key = (u32, PathBuf);
+type Key = (ListOwner, PathBuf);
 
 pub(crate) type LandedHook = Rc<dyn Fn(&[FileEntry])>;
 
 thread_local! {
-    static QUEUES: RefCell<StatQueues<FileEntry>> = RefCell::new(StatQueues::default());
+    static QUEUES: RefCell<StatQueues<ListOwner, FileEntry>> = RefCell::new(StatQueues::default());
     static ACCESS_RETRIES: RefCell<HashMap<Key, FileEntry>> = RefCell::new(HashMap::new());
     static IN_FLIGHT: RefCell<HashMap<Key, FileEntry>> = RefCell::new(HashMap::new());
-    static BATCHES: RefCell<HashMap<u32, Vec<crate::core::effect::EffectId>>> = RefCell::new(HashMap::new());
+    static BATCHES: RefCell<HashMap<ListOwner, Vec<crate::core::effect::EffectId>>> = RefCell::new(HashMap::new());
     static FLUSH_TIMER: RefCell<Option<glib::SourceId>> = const { RefCell::new(None) };
-    static SCANS: RefCell<HashMap<u32, u64>> = RefCell::new(HashMap::new());
-    static LANDED_HOOKS: RefCell<HashMap<u32, LandedHook>> = RefCell::new(HashMap::new());
+    static SCANS: RefCell<HashMap<ListOwner, u64>> = RefCell::new(HashMap::new());
+    static LANDED_HOOKS: RefCell<HashMap<ListOwner, LandedHook>> = RefCell::new(HashMap::new());
     static FOLD_QUEUE: RefCell<VecDeque<FoldBatch>> = const { RefCell::new(VecDeque::new()) };
     static FOLD_TIMER: RefCell<Option<glib::SourceId>> = const { RefCell::new(None) };
 }
@@ -116,7 +118,7 @@ thread_local! {
 struct FoldBatch {
     results: Vec<super::stat_helper::Stat>,
     cleanup_paths: Vec<PathBuf>,
-    window_id: u32,
+    owner: ListOwner,
     effect: crate::core::effect::EffectId,
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
@@ -152,22 +154,23 @@ fn fold_batch(batch: FoldBatch) {
     let FoldBatch {
         results,
         cleanup_paths,
-        window_id,
+        owner,
         effect,
         _permit,
     } = batch;
     tracing::debug!(
         requested = cleanup_paths.len(),
         filled = results.len(),
-        window_id,
+        window_id = owner.window,
+        list = owner.list,
         "stat_entry: batch returned"
     );
     BATCHES.with(|b| {
         let mut b = b.borrow_mut();
-        if let Some(ids) = b.get_mut(&window_id) {
+        if let Some(ids) = b.get_mut(&owner) {
             ids.retain(|id| *id != effect);
             if ids.is_empty() {
-                b.remove(&window_id);
+                b.remove(&owner);
             }
         }
     });
@@ -175,16 +178,16 @@ fn fold_batch(batch: FoldBatch) {
     span.count(results.len());
     let mut filled: Vec<FileEntry> = Vec::with_capacity(results.len());
     for stat in &results {
-        let key = (window_id, stat.path.clone());
+        let key = (owner, stat.path.clone());
         if let Some(entry) = IN_FLIGHT.with(|f| f.borrow().get(&key).cloned()) {
             let info_stale = (entry.size() != stat.size || entry.mtime() != stat.mtime)
                 && !entry.info().is_empty();
             entry.set_meta(stat.size, stat.mtime);
             if info_stale {
-                super::file_info::release(&stat.path, window_id);
+                super::file_info::release(&stat.path, owner);
                 entry.set_info(String::new());
                 if entry.info_bound() {
-                    super::file_info::request(&entry, window_id);
+                    super::file_info::request(&entry, owner);
                 }
             }
             if let Some(access) = &stat.access {
@@ -196,51 +199,65 @@ fn fold_batch(batch: FoldBatch) {
     IN_FLIGHT.with(|f| {
         let mut f = f.borrow_mut();
         for path in &cleanup_paths {
-            f.remove(&(window_id, path.clone()));
+            f.remove(&(owner, path.clone()));
         }
     });
     let retries: Vec<_> = ACCESS_RETRIES.with(|r| {
         let mut r = r.borrow_mut();
         cleanup_paths
             .iter()
-            .filter_map(|path| {
-                r.remove(&(window_id, path.clone()))
-                    .map(|entry| (path, entry))
-            })
+            .filter_map(|path| r.remove(&(owner, path.clone())).map(|entry| (path, entry)))
             .collect()
     });
     for (path, entry) in retries {
         if results.iter().any(|s| &s.path == path) {
-            request_inner(&entry, window_id, true);
+            request_inner(&entry, owner, true);
         }
     }
     if !results.is_empty() {
         // Clone before invoking: the hook can call back into `request_all`.
-        if let Some(hook) = LANDED_HOOKS.with(|h| h.borrow().get(&window_id).cloned()) {
+        if let Some(hook) = LANDED_HOOKS.with(|h| h.borrow().get(&owner).cloned()) {
             hook(&filled);
         }
     }
 }
 
 pub fn forget_window(window_id: u32) {
-    QUEUES.with(|q| q.borrow_mut().forget(window_id));
-    SCANS.with(|s| s.borrow_mut().remove(&window_id));
-    LANDED_HOOKS.with(|h| h.borrow_mut().remove(&window_id));
-    ACCESS_RETRIES.with(|r| r.borrow_mut().retain(|(w, _), _| *w != window_id));
-    let batches = BATCHES
-        .with(|b| b.borrow_mut().remove(&window_id))
-        .unwrap_or_default();
+    forget(|o| o.window == window_id);
+}
+
+/// Drops one list's queued and running stat work: it lists something else
+/// now, or it is gone.
+pub fn forget_list(owner: ListOwner) {
+    forget(|o| *o == owner);
+}
+
+fn forget(gone: impl Fn(&ListOwner) -> bool) {
+    QUEUES.with(|q| q.borrow_mut().forget(&gone));
+    SCANS.with(|s| s.borrow_mut().retain(|o, _| !gone(o)));
+    LANDED_HOOKS.with(|h| h.borrow_mut().retain(|o, _| !gone(o)));
+    ACCESS_RETRIES.with(|r| r.borrow_mut().retain(|(o, _), _| !gone(o)));
+    let batches: Vec<_> = BATCHES.with(|b| {
+        let mut b = b.borrow_mut();
+        let ids = b
+            .iter()
+            .filter(|(o, _)| gone(o))
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .collect();
+        b.retain(|o, _| !gone(o));
+        ids
+    });
     for id in batches {
         crate::SCHEDULER.cancel(id);
     }
 }
 
-pub fn request_all(model: &super::DirModel, window_id: u32, access: bool, on_landed: LandedHook) {
-    LANDED_HOOKS.with(|h| h.borrow_mut().insert(window_id, on_landed));
+pub fn request_all(model: &super::DirModel, owner: ListOwner, access: bool, on_landed: LandedHook) {
+    LANDED_HOOKS.with(|h| h.borrow_mut().insert(owner, on_landed));
     let scan = SCANS.with(|s| {
         let mut s = s.borrow_mut();
-        let next = s.get(&window_id).copied().unwrap_or(0).wrapping_add(1);
-        s.insert(window_id, next);
+        let next = s.get(&owner).copied().unwrap_or(0).wrapping_add(1);
+        s.insert(owner, next);
         next
     });
     let generation = model.generation();
@@ -252,13 +269,13 @@ pub fn request_all(model: &super::DirModel, window_id: u32, access: bool, on_lan
         loop {
             let Some(model) = model.upgrade() else { return };
             if model.generation() != generation
-                || SCANS.with(|s| s.borrow().get(&window_id).copied()) != Some(scan)
+                || SCANS.with(|s| s.borrow().get(&owner).copied()) != Some(scan)
             {
                 return;
             }
             let started = std::time::Instant::now();
             while i < entries.len() {
-                request_inner(&entries[i], window_id, access);
+                request_inner(&entries[i], owner, access);
                 i += 1;
                 if started.elapsed() >= Duration::from_millis(2) {
                     break;
@@ -273,15 +290,15 @@ pub fn request_all(model: &super::DirModel, window_id: u32, access: bool, on_lan
     });
 }
 
-pub fn request(entry: &FileEntry, window_id: u32) {
-    request_inner(entry, window_id, access_wanted());
+pub fn request(entry: &FileEntry, owner: ListOwner) {
+    request_inner(entry, owner, access_wanted());
 }
 
-fn request_inner(entry: &FileEntry, window_id: u32, access: bool) {
+fn request_inner(entry: &FileEntry, owner: ListOwner, access: bool) {
     if entry.meta_loaded() && (!access || !entry.access_text().is_empty()) {
         return;
     }
-    let key = (window_id, entry.path());
+    let key = (owner, entry.path());
 
     // Repoint in-flight work after reload so results update the live row.
     if IN_FLIGHT.with(|f| f.borrow().contains_key(&key)) {
@@ -315,8 +332,8 @@ fn flush_batch() {
     });
 
     let next = QUEUES.with(|q| q.borrow_mut().take_batch(MAX_BATCH));
-    if let Some((window_id, batch, access)) = next {
-        submit_batch(&batch, window_id, access);
+    if let Some((owner, batch, access)) = next {
+        submit_batch(&batch, owner, access);
     }
     if !QUEUES.with(|q| q.borrow().is_empty()) {
         FLUSH_TIMER.with(|timer| {
@@ -328,17 +345,18 @@ fn flush_batch() {
     }
 }
 
-fn submit_batch(batch: &[(PathBuf, FileEntry)], window_id: u32, access: bool) {
+fn submit_batch(batch: &[(PathBuf, FileEntry)], owner: ListOwner, access: bool) {
     tracing::debug!(
         batch = batch.len(),
-        window_id,
+        window_id = owner.window,
+        list = owner.list,
         "stat_entry: flushing batch to --stat-batch helper"
     );
 
     IN_FLIGHT.with(|f| {
         let mut f = f.borrow_mut();
         for (path, entry) in batch {
-            f.insert((window_id, path.clone()), entry.clone());
+            f.insert((owner, path.clone()), entry.clone());
         }
     });
 
@@ -351,15 +369,15 @@ fn submit_batch(batch: &[(PathBuf, FileEntry)], window_id: u32, access: bool) {
 
     use crate::core::effect::{EffectClass, EffectMeta, EffectOutcome, EffectState, Priority};
     let id = crate::SCHEDULER.next_id();
-    crate::window::arm_effect_row(window_id, id, crate::core::effect::EffectKind::Listing);
-    BATCHES.with(|b| b.borrow_mut().entry(window_id).or_default().push(id));
+    crate::window::arm_effect_row(owner.window, id, crate::core::effect::EffectKind::Listing);
+    BATCHES.with(|b| b.borrow_mut().entry(owner).or_default().push(id));
     let meta = EffectMeta {
         id,
         class: EffectClass::Read,
         priority: Priority::Visible,
         deadline: None, // The helper enforces its own deadline and kill.
         label: crate::strings::msg_statting_files(batch.len()),
-        window: Some(window_id),
+        window: Some(owner.window),
     };
     let access =
         access || access_wanted() || batch.iter().any(|(_, e)| !e.access_text().is_empty());
@@ -381,7 +399,7 @@ fn submit_batch(batch: &[(PathBuf, FileEntry)], window_id: u32, access: bool) {
         enqueue_fold(FoldBatch {
             results,
             cleanup_paths,
-            window_id,
+            owner,
             effect: id,
             _permit: permit,
         });
@@ -496,7 +514,7 @@ mod tests {
         let mut q = StatQueues::default();
         q.enqueue(1, path(0), 1, false);
         q.enqueue(2, path(0), 2, false);
-        q.forget(1);
+        q.forget(|w| *w == 1);
         assert_eq!(
             q.take_batch(MAX_BATCH).map(|(w, b, _)| (w, b)),
             Some((2, vec![(path(0), 2)]))

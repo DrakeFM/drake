@@ -65,7 +65,10 @@ impl DrakeWindow {
         let detail_view = {
             let _s = crate::perf::span("setup-detail-view");
             views::DetailView::new(
-                self.window_id(),
+                crate::model::ListOwner {
+                    window: self.window_id(),
+                    list: self.imp().tab().id.raw(),
+                },
                 &sort_model,
                 selection.clone(),
                 on_rename.clone(),
@@ -199,6 +202,10 @@ impl DrakeWindow {
         *self.imp().tab().selection.borrow_mut() = Some(selection.clone());
         *self.imp().tab().sort_model.borrow_mut() = Some(sort_model);
         self.imp().tab().dir_model.set_window_id(self.window_id());
+        self.imp()
+            .tab()
+            .dir_model
+            .set_list(self.imp().tab().id.raw());
 
         let win_weak = self.downgrade();
         let tab_ref = self.tab_ref();
