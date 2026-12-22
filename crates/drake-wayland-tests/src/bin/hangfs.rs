@@ -8,9 +8,19 @@
 //! interrupts on purpose: the writer must be killed. The hung write waits on a
 //! thread of its own, so every other request is still answered meanwhile.
 //!
-//! Run: `HANGFS_AFTER_MB=64 hangfs <backing-dir> <mountpoint> [-f]`. It always
-//! stays in the foreground (`-f` is accepted and ignored) and ends when the
-//! mount is unmounted (`fusermount3 -u <mountpoint>`).
+//! With `--casefold` it also names entries the way a case-insensitive
+//! filesystem (vfat, exFAT, ext4 casefold) does: a name finds the entry of
+//! its directory whose stored name folds equal to it ([`fold`]), a listing
+//! shows every entry under its stored name, and creating a name that folds
+//! equal to an existing entry fails with `EEXIST`. A rename between two names
+//! of one entry is decided by the kernel before it reaches a FUSE filesystem,
+//! as it is for vfat: without flags it succeeds and changes nothing, with
+//! `RENAME_NOREPLACE` it fails with `EEXIST`. Entries and attributes are then
+//! never cached ([`HangFs::ttl`]).
+//!
+//! Run: `HANGFS_AFTER_MB=64 hangfs [--casefold] <backing-dir> <mountpoint> [-f]`.
+//! It always stays in the foreground (`-f` is accepted and ignored) and ends
+//! when the mount is unmounted (`fusermount3 -u <mountpoint>`).
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -87,9 +97,35 @@ impl Inodes {
 struct HangFs {
     backing: PathBuf,
     hang_after: u64,
+    casefold: bool,
     inodes: Mutex<Inodes>,
     files: Mutex<HashMap<u64, Arc<File>>>,
     next_handle: AtomicU64,
+}
+
+/// A name as `--casefold` compares it: every character mapped to uppercase
+/// and then to lowercase, each step only where it yields a single character.
+/// That is Unicode simple case folding for all but a few characters (`ß` stays
+/// `ß`, so `Straße` and `STRASSE` differ, as they do under simple folding). A
+/// name that is not UTF-8 folds its ASCII letters only.
+fn fold(name: &OsStr) -> Vec<u8> {
+    fn single(mut chars: impl Iterator<Item = char>, fallback: char) -> char {
+        match (chars.next(), chars.next()) {
+            (Some(one), None) => one,
+            _ => fallback,
+        }
+    }
+    match name.to_str() {
+        Some(text) => text
+            .chars()
+            .map(|c| {
+                let upper = single(c.to_uppercase(), c);
+                single(upper.to_lowercase(), upper)
+            })
+            .collect::<String>()
+            .into_bytes(),
+        None => name.as_bytes().to_ascii_lowercase(),
+    }
 }
 
 fn errno(error: &io::Error) -> Errno {
@@ -151,8 +187,50 @@ impl HangFs {
             .ok_or(Errno::ENOENT)
     }
 
+    /// How long the kernel may cache an entry or its attributes. Under
+    /// `--casefold` nothing: the kernel compares FUSE names case-sensitively,
+    /// so it keeps a second cached name for an entry found under another case,
+    /// and that name would outlive a rename or removal of the entry.
+    fn ttl(&self) -> Duration {
+        if self.casefold {
+            Duration::ZERO
+        } else {
+            TTL
+        }
+    }
+
+    /// The backing path `name` in `parent` stands for: under `--casefold` the
+    /// entry whose stored name is `name` or else folds equal to it; otherwise,
+    /// or when there is none, `name` itself.
     fn child(&self, parent: INodeNo, name: &OsStr) -> Result<PathBuf, Errno> {
-        Ok(self.relative(parent)?.join(name))
+        let dir = self.relative(parent)?;
+        let exact = dir.join(name);
+        if !self.casefold || fs::symlink_metadata(self.absolute(&exact)).is_ok() {
+            return Ok(exact);
+        }
+        let wanted = fold(name);
+        let listing = match fs::read_dir(self.absolute(&dir)) {
+            Ok(listing) => listing,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(exact),
+            Err(e) => return Err(errno(&e)),
+        };
+        for entry in listing {
+            let stored = entry.map_err(|e| errno(&e))?.file_name();
+            if stored != RELEASE && fold(&stored) == wanted {
+                return Ok(dir.join(stored));
+            }
+        }
+        Ok(exact)
+    }
+
+    /// The backing path a new entry `name` in `parent` gets; `EEXIST` when a
+    /// name of `parent` already stands for an entry.
+    fn new_child(&self, parent: INodeNo, name: &OsStr) -> Result<PathBuf, Errno> {
+        let relative = self.child(parent, name)?;
+        if self.casefold && fs::symlink_metadata(self.absolute(&relative)).is_ok() {
+            return Err(Errno::EEXIST);
+        }
+        Ok(relative)
     }
 
     fn absolute(&self, relative: &Path) -> PathBuf {
@@ -255,6 +333,22 @@ impl HangFs {
         }
     }
 
+    /// Renames a backing entry and moves its inode numbers along.
+    fn move_entry(
+        &self,
+        from: &Path,
+        to: &Path,
+        flags: rustix::fs::RenameFlags,
+    ) -> Result<(), Errno> {
+        rustix::fs::renameat_with(CWD, self.absolute(from), CWD, self.absolute(to), flags)
+            .map_err(rustix_errno)?;
+        self.inodes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .rename(from, to);
+        Ok(())
+    }
+
     /// Blocks until `<backing>/.release` exists, polling once a second.
     fn hang(&self, relative: &Path, offset: u64) {
         let release = self.backing.join(RELEASE);
@@ -277,7 +371,7 @@ struct Shared(Arc<HangFs>);
 impl Filesystem for Shared {
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         match self.0.child(parent, name).and_then(|p| self.0.attr(&p)) {
-            Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
+            Ok(attr) => reply.entry(&self.0.ttl(), &attr, Generation(0)),
             Err(e) => reply.error(e),
         }
     }
@@ -291,7 +385,7 @@ impl Filesystem for Shared {
             None => self.0.relative(ino).and_then(|p| self.0.attr(&p)),
         };
         match attr {
-            Ok(attr) => reply.attr(&TTL, &attr),
+            Ok(attr) => reply.attr(&self.0.ttl(), &attr),
             Err(e) => reply.error(e),
         }
     }
@@ -306,7 +400,7 @@ impl Filesystem for Shared {
         reply: ReplyAttr,
     ) {
         match self.0.setattr_inner(ino, &changes, fh) {
-            Ok(attr) => reply.attr(&TTL, &attr),
+            Ok(attr) => reply.attr(&self.0.ttl(), &attr),
             Err(e) => reply.error(e),
         }
     }
@@ -333,7 +427,7 @@ impl Filesystem for Shared {
         _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
-        let made = self.0.child(parent, name).and_then(|relative| {
+        let made = self.0.new_child(parent, name).and_then(|relative| {
             fs::DirBuilder::new()
                 .mode(u32::from((mode - umask).bits()))
                 .create(self.0.absolute(&relative))
@@ -341,7 +435,7 @@ impl Filesystem for Shared {
             self.0.attr(&relative)
         });
         match made {
-            Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
+            Ok(attr) => reply.entry(&self.0.ttl(), &attr, Generation(0)),
             Err(e) => reply.error(e),
         }
     }
@@ -388,13 +482,13 @@ impl Filesystem for Shared {
         _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
-        let made = self.0.child(parent, link_name).and_then(|relative| {
+        let made = self.0.new_child(parent, link_name).and_then(|relative| {
             std::os::unix::fs::symlink(target, self.0.absolute(&relative))
                 .map_err(|e| errno(&e))?;
             self.0.attr(&relative)
         });
         match made {
-            Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
+            Ok(attr) => reply.entry(&self.0.ttl(), &attr, Generation(0)),
             Err(e) => reply.error(e),
         }
     }
@@ -412,19 +506,24 @@ impl Filesystem for Shared {
     ) {
         let renamed = self.0.child(parent, name).and_then(|from| {
             let to = self.0.child(newparent, newname)?;
-            rustix::fs::renameat_with(
-                CWD,
-                self.0.absolute(&from),
-                CWD,
-                self.0.absolute(&to),
-                rustix::fs::RenameFlags::from_bits_retain(flags.bits()),
-            )
-            .map_err(rustix_errno)?;
-            self.0
-                .inodes
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .rename(&from, &to);
+            let flags = rustix::fs::RenameFlags::from_bits_retain(flags.bits());
+            if self.0.casefold && to == from {
+                // Two names of one entry: what the kernel answers before a
+                // FUSE filesystem or vfat sees the call, for a caller that
+                // reaches it anyway.
+                return if flags.contains(rustix::fs::RenameFlags::NOREPLACE) {
+                    Err(Errno::EEXIST)
+                } else {
+                    Ok(())
+                };
+            }
+            self.0.move_entry(&from, &to, flags)?;
+            // A replaced entry takes the name the caller gave, as on vfat.
+            let named = self.0.relative(newparent)?.join(newname);
+            if named != to && flags.is_empty() {
+                self.0
+                    .move_entry(&to, &named, rustix::fs::RenameFlags::NOREPLACE)?;
+            }
             Ok(())
         });
         match renamed {
@@ -476,7 +575,7 @@ impl Filesystem for Shared {
         _security_contexts: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
-        let created = self.0.child(parent, name).and_then(|relative| {
+        let created = self.0.new_child(parent, name).and_then(|relative| {
             let flags = OFlags::from_bits_retain(flags.0.cast_unsigned()) | OFlags::CREATE;
             let file = self
                 .0
@@ -486,7 +585,7 @@ impl Filesystem for Shared {
         });
         match created {
             Ok((attr, file)) => reply.created(
-                &TTL,
+                &self.0.ttl(),
                 &attr,
                 Generation(0),
                 self.0.keep(file),
@@ -668,12 +767,13 @@ impl Filesystem for Shared {
 }
 
 fn main() -> ExitCode {
+    let casefold = std::env::args_os().skip(1).any(|a| a == "--casefold");
     let args: Vec<OsString> = std::env::args_os()
         .skip(1)
         .filter(|a| !a.as_bytes().starts_with(b"-"))
         .collect();
     let [backing, mountpoint] = args.as_slice() else {
-        eprintln!("usage: hangfs <backing-dir> <mountpoint> [-f]");
+        eprintln!("usage: hangfs [--casefold] <backing-dir> <mountpoint> [-f]");
         return ExitCode::from(2);
     };
     let backing = match fs::canonicalize(backing) {
@@ -692,8 +792,9 @@ fn main() -> ExitCode {
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(64);
     eprintln!(
-        "hangfs: {}, writes hang past {after_mb} MiB",
-        backing.display()
+        "hangfs: {}, writes hang past {after_mb} MiB{}",
+        backing.display(),
+        if casefold { ", names fold case" } else { "" }
     );
     let mut paths = HashMap::new();
     let mut numbers = HashMap::new();
@@ -702,6 +803,7 @@ fn main() -> ExitCode {
     let fs = HangFs {
         backing,
         hang_after: after_mb * 1024 * 1024,
+        casefold,
         inodes: Mutex::new(Inodes {
             paths,
             numbers,
@@ -719,5 +821,46 @@ fn main() -> ExitCode {
             eprintln!("hangfs: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fold;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    fn same(a: &str, b: &str) -> bool {
+        fold(OsStr::new(a)) == fold(OsStr::new(b))
+    }
+
+    #[test]
+    fn ascii_names_fold_equal_whatever_their_case() {
+        assert!(same("photo.jpg", "Photo.JPG"));
+        assert!(same("FOO", "foo"));
+        assert!(!same("foo", "fo0"));
+        assert!(!same("foo", "foo "));
+    }
+
+    #[test]
+    fn unicode_names_fold_by_simple_case_folding() {
+        assert!(same("ÄRGER", "ärger"));
+        assert!(same("ΣΟΦΙΑ", "σοφια"));
+        assert!(same("ς", "σ"), "final sigma folds to sigma");
+        assert!(same("\u{212A}", "k"), "Kelvin sign folds to k");
+        assert!(
+            !same("Straße", "STRASSE"),
+            "ß expands only under full folding"
+        );
+        assert!(!same("e\u{301}", "\u{e9}"), "no normalisation");
+    }
+
+    #[test]
+    fn non_utf8_names_fold_ascii_only() {
+        let upper = OsStr::from_bytes(b"A\xff");
+        let lower = OsStr::from_bytes(b"a\xff");
+        let other = OsStr::from_bytes(b"a\xfe");
+        assert_eq!(fold(upper), fold(lower));
+        assert_ne!(fold(lower), fold(other));
     }
 }

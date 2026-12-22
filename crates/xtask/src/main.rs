@@ -187,6 +187,15 @@ fn main() -> ExitCode {
                 "--test",
                 "production_build",
             ]),
+            // The suites' own unit tests need neither a compositor nor FUSE.
+            contained(&[
+                "test",
+                "--locked",
+                "-p",
+                "drake-wayland-tests",
+                "--lib",
+                "--bins",
+            ]),
         ]),
         Some("test-crash") => {
             let mut drake = vec![

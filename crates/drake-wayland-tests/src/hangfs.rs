@@ -71,6 +71,17 @@ impl Hangfs {
         binaries: &Binaries,
         after_mb: Option<&str>,
     ) -> Result<Self> {
+        Self::with_options(root, binaries, after_mb, false)
+    }
+
+    /// As `with_threshold`; with `casefold`, names in the mount are
+    /// case-insensitive the way vfat's are (hangfs's `--casefold`).
+    pub fn with_options(
+        root: &Path,
+        binaries: &Binaries,
+        after_mb: Option<&str>,
+        casefold: bool,
+    ) -> Result<Self> {
         let backing = root.join("backing");
         let mount = root.join("mount");
         fs::create_dir(&backing)?;
@@ -79,6 +90,9 @@ impl Hangfs {
         let mut command = Command::new(&binaries.hangfs);
         if let Some(after_mb) = after_mb {
             command.env("HANGFS_AFTER_MB", after_mb);
+        }
+        if casefold {
+            command.arg("--casefold");
         }
         let process = command
             .arg(&backing)
