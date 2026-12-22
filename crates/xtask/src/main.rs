@@ -179,6 +179,9 @@ fn main() -> ExitCode {
                 "--test",
                 "review_followup",
             ]),
+            // The GUI's own unit tests link GTK but need no display; the few
+            // that do are ignored and belong to the Wayland suites.
+            contained(&["test", "--locked", "-p", "drake", "--lib"]),
             contained(&[
                 "test",
                 "--locked",
