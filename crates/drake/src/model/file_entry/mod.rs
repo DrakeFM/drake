@@ -307,12 +307,45 @@ pub fn format_size(s: u64) -> String {
     }
 }
 
+/// `mtime` (seconds since the epoch) as local wall-clock time in the system
+/// time zone, with the offset that zone had at that instant (DST included).
 pub fn format_mtime(mtime: i64) -> String {
+    format_mtime_at(mtime, local_offset_at(mtime))
+}
+
+/// The system time zone's UTC offset in seconds at `t`.
+fn local_offset_at(t: i64) -> i64 {
+    let zone = local_time_zone();
+    let interval = zone.find_interval(glib::TimeType::Universal, t);
+    if interval < 0 {
+        return 0;
+    }
+    i64::from(zone.offset(interval))
+}
+
+static LOCAL_TIME_ZONE: std::sync::OnceLock<glib::TimeZone> = std::sync::OnceLock::new();
+
+/// The system time zone, loaded once. Each `glib::TimeZone::local` call
+/// resolves `/etc/localtime` again when `TZ` is unset, which would put a
+/// `stat` per formatted row on the main loop; a held zone object answers from
+/// memory.
+fn local_time_zone() -> &'static glib::TimeZone {
+    LOCAL_TIME_ZONE.get_or_init(glib::TimeZone::local)
+}
+
+/// Loads the system time zone, so formatting a time on the main loop never
+/// touches the zone file. Call once at startup, before the main loop runs.
+pub fn load_local_time_zone() {
+    let _ = local_time_zone();
+}
+
+fn format_mtime_at(mtime: i64, offset_secs: i64) -> String {
     if mtime == 0 {
         return "—".to_string();
     }
-    let days = mtime.div_euclid(86_400);
-    let of_day = mtime.rem_euclid(86_400);
+    let wall = mtime.saturating_add(offset_secs);
+    let days = wall.div_euclid(86_400);
+    let of_day = wall.rem_euclid(86_400);
     let (y, mo, d) = civil_from_days(days);
     let (h, mi) = (of_day / 3600, of_day % 3600 / 60);
     format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}")
@@ -338,13 +371,47 @@ mod tests {
 
     #[test]
     fn times_before_1970_show_their_real_date() {
-        assert_eq!(format_mtime(-1), "1969-12-31 23:59");
-        assert_eq!(format_mtime(-31_536_000), "1969-01-01 00:00");
-        assert_eq!(format_mtime(951_782_400), "2000-02-29 00:00");
+        assert_eq!(format_mtime_at(-1, 0), "1969-12-31 23:59");
+        assert_eq!(format_mtime_at(-31_536_000, 0), "1969-01-01 00:00");
+        assert_eq!(format_mtime_at(951_782_400, 0), "2000-02-29 00:00");
         assert_eq!(
             format_mtime(0),
             "\u{2014}",
             "0 is the unknown time of a failed stat"
         );
+    }
+
+    #[test]
+    fn times_show_in_the_given_utc_offset() {
+        assert_eq!(format_mtime_at(0, 3600), "\u{2014}", "0 stays unknown");
+        assert_eq!(format_mtime_at(1, 3600), "1970-01-01 01:00");
+        assert_eq!(
+            format_mtime_at(951_782_400, -18_000),
+            "2000-02-28 19:00",
+            "a negative offset steps back over a leap day"
+        );
+        assert_eq!(
+            format_mtime_at(-1, 19_800),
+            "1970-01-01 05:29",
+            "a pre-1970 time in a half-hour zone"
+        );
+        assert_eq!(
+            format_mtime_at(-31_536_000, -3600),
+            "1968-12-31 23:00",
+            "a pre-1970 time across a year boundary"
+        );
+    }
+
+    #[test]
+    fn format_mtime_uses_the_system_time_zone() {
+        for t in [-31_536_000, 951_782_400, 1_719_792_000] {
+            let Ok(local) = glib::DateTime::from_unix_local(t) else {
+                panic!("GLib represents {t}");
+            };
+            let Ok(expected) = local.format("%Y-%m-%d %H:%M") else {
+                panic!("GLib formats {t}");
+            };
+            assert_eq!(format_mtime(t), expected.as_str(), "at {t}");
+        }
     }
 }

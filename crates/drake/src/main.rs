@@ -181,6 +181,7 @@ fn run_gui() {
     };
     drake::theme::log_warnings(&warnings);
     drake::config::set(config);
+    drake::model::file_entry::load_local_time_zone();
     drake::headless::exe::start_pin();
     let app = app::DrakeApp::new();
     let weak = app.downgrade();
