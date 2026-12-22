@@ -28,11 +28,11 @@ const TASKS: &[(&str, &str)] = &[
     ("fmt", "format every crate"),
     (
         "build",
-        "release binaries; fails if drake-fsio, draked or drake-mcp links a GUI library",
+        "release binaries (--lean: drake without WebKitGTK and poppler); fails if drake-fsio, draked or drake-mcp links a GUI library",
     ),
     (
         "install",
-        "build, then install drake, drake-fsio, desktop files and themes into ~/.local",
+        "build (--lean as there), then install drake, drake-fsio, desktop files and themes into ~/.local",
     ),
     (
         "uninstall",
@@ -97,6 +97,7 @@ fn contained(args: &[&str]) -> Step {
 
 fn main() -> ExitCode {
     let task = std::env::args().nth(1);
+    let options: Vec<String> = std::env::args().skip(2).collect();
     let ok = match task.as_deref() {
         Some("check") => cargo_all(&[
             run(&["check", "--locked", "--workspace", "--all-targets"]),
@@ -278,11 +279,11 @@ fn main() -> ExitCode {
             ]),
         ]),
         Some("fmt") => cargo_all(&[run(&["fmt", "--all"])]),
-        Some("build") => build(),
-        Some("install") => build() && report(install::install()),
+        Some("build") => build(&options),
+        Some("install") => build(&options) && report(install::install()),
         Some("uninstall") => report(install::uninstall()),
         Some("install-daemon") => {
-            build() && report(install::install()) && report(install::install_daemon())
+            build(&options) && report(install::install()) && report(install::install_daemon())
         }
         Some("uninstall-daemon") => report(install::uninstall_daemon()),
         Some("config") => report(install::config()),
@@ -312,22 +313,82 @@ fn main() -> ExitCode {
     }
 }
 
-fn build() -> bool {
-    cargo_all(&[run(&[
-        "build",
-        "--locked",
-        "--release",
-        "-p",
-        "drake",
-        "-p",
-        "drake-fsio",
-        "-p",
-        "drake-daemon",
-        "-p",
-        "drake-mcp",
-    ])]) && ["drake-fsio", "draked", "drake-mcp"]
-        .iter()
-        .all(|name| gui_free(&Path::new("target/release").join(name)))
+/// Which `drake` binary `build` and the install tasks produce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flavour {
+    /// The default features: rich previews through `webkitgtk-6.0` and `poppler-glib`.
+    Full,
+    /// `gui,git` only, for systems without `webkitgtk-6.0` and `poppler-glib`.
+    Lean,
+}
+
+/// The options after `build`, `install` or `install-daemon`: none, or `--lean`.
+fn flavour(options: &[String]) -> Result<Flavour, String> {
+    let mut flavour = Flavour::Full;
+    for option in options {
+        match option.as_str() {
+            "--lean" => flavour = Flavour::Lean,
+            other => return Err(format!("unknown option {other:?}; the only one is --lean")),
+        }
+    }
+    Ok(flavour)
+}
+
+/// The release builds of one flavour. The lean `drake` builds on its own, so the
+/// other crates keep their own features.
+fn build_steps(flavour: Flavour) -> Vec<Step> {
+    match flavour {
+        Flavour::Full => vec![run(&[
+            "build",
+            "--locked",
+            "--release",
+            "-p",
+            "drake",
+            "-p",
+            "drake-fsio",
+            "-p",
+            "drake-daemon",
+            "-p",
+            "drake-mcp",
+        ])],
+        Flavour::Lean => vec![
+            run(&[
+                "build",
+                "--locked",
+                "--release",
+                "-p",
+                "drake",
+                "--no-default-features",
+                "--features",
+                "gui,git",
+            ]),
+            run(&[
+                "build",
+                "--locked",
+                "--release",
+                "-p",
+                "drake-fsio",
+                "-p",
+                "drake-daemon",
+                "-p",
+                "drake-mcp",
+            ]),
+        ],
+    }
+}
+
+fn build(options: &[String]) -> bool {
+    let flavour = match flavour(options) {
+        Ok(flavour) => flavour,
+        Err(e) => {
+            eprintln!("xtask: {e}");
+            return false;
+        }
+    };
+    cargo_all(&build_steps(flavour))
+        && ["drake-fsio", "draked", "drake-mcp"]
+            .iter()
+            .all(|name| gui_free(&Path::new("target/release").join(name)))
 }
 
 fn report(result: std::io::Result<()>) -> bool {
@@ -403,5 +464,56 @@ fn gui_free(binary: &Path) -> bool {
             eprintln!("  {}", line.trim());
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    fn drake_build(steps: &[Step]) -> Option<&Vec<String>> {
+        steps
+            .iter()
+            .find(|s| s.args.windows(2).any(|w| w == ["-p", "drake"]))
+            .map(|s| &s.args)
+    }
+
+    #[test]
+    fn lean_builds_drake_without_the_rich_previews() {
+        assert_eq!(flavour(&options(&["--lean"])), Ok(Flavour::Lean));
+        let steps = build_steps(Flavour::Lean);
+        let Some(drake) = drake_build(&steps) else {
+            panic!("a step builds drake");
+        };
+        assert!(drake.iter().any(|a| a == "--no-default-features"));
+        assert!(drake.windows(2).any(|w| w == ["--features", "gui,git"]));
+        for crate_name in ["drake-fsio", "drake-daemon", "drake-mcp"] {
+            assert!(
+                steps
+                    .iter()
+                    .any(|s| s.args.windows(2).any(|w| w == ["-p", crate_name])),
+                "{crate_name} is built"
+            );
+        }
+    }
+
+    #[test]
+    fn without_options_drake_builds_with_its_default_features() {
+        assert_eq!(flavour(&[]), Ok(Flavour::Full));
+        let steps = build_steps(Flavour::Full);
+        let Some(drake) = drake_build(&steps) else {
+            panic!("a step builds drake");
+        };
+        assert!(!drake.iter().any(|a| a == "--no-default-features"));
+    }
+
+    #[test]
+    fn an_unknown_option_is_refused() {
+        assert!(flavour(&options(&["--leen"])).is_err());
+        assert!(flavour(&options(&["--lean", "extra"])).is_err());
     }
 }
