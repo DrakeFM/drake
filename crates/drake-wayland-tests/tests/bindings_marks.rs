@@ -3576,3 +3576,51 @@ fn explicit_marks_normal() {
 fn explicit_marks_shallow() {
     explicit_marks(SHALLOW);
 }
+
+/// F2 on `photo.jpg` in a case-insensitive folder (a hangfs `--casefold`
+/// mount), type `Photo`, Return: the field passes the other case of the name
+/// on, although that name already finds the entry, and the entry is renamed
+/// `Photo.jpg`. Ctrl+Z gives it back its old name.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn case_only_rename_in_a_case_insensitive_folder() {
+    session("case_only_rename", NORMAL, |b| {
+        let binaries = harness::binaries!()?;
+        let fsroot = b.run.root.join("casefold");
+        fs::create_dir(&fsroot)?;
+        let mut mount = harness::Hangfs::with_options(&fsroot, &binaries, None, true)?;
+        let folder = mount.mount.clone();
+        let outcome = (|| {
+            fs::write(folder.join("photo.jpg"), b"photo")?;
+            require(
+                fs::symlink_metadata(folder.join("PHOTO.JPG")).is_ok(),
+                "the mount folds case",
+            )?;
+            b.run.goto(&folder)?;
+            detail_view(b)?;
+            b.focus_file_view()?;
+            b.settle("cursor on photo.jpg", |b| b.cursor_on("photo.jpg"))?;
+            tap("F2")?;
+            b.settle("rename open on photo.jpg", |b| {
+                Ok(!b.key("renaming")?.is_null())
+            })?;
+            pause(0.3); // the stem selection lands on idle
+            keys(&["Photo"])?;
+            tap("Return")?;
+            b.settle("the entry is Photo.jpg on disk", |_| {
+                Ok(dir_names(&folder)? == ["Photo.jpg"])
+            })?;
+            b.settle("the view lists Photo.jpg", |b| {
+                Ok(names(&mut b.run)? == ["Photo.jpg"])
+            })?;
+            chord(&["ctrl"], "z")?;
+            b.settle("undo gives back photo.jpg", |_| {
+                Ok(dir_names(&folder)? == ["photo.jpg"])
+            })?;
+            let a = b.run.a.clone();
+            b.run.goto(&a)
+        })();
+        let stopped = mount.stop();
+        outcome.and(stopped)
+    });
+}
