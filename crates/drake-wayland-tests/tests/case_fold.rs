@@ -8,7 +8,8 @@
 //!
 //! The window's own rename, through the mutate helper, must give the entry
 //! the new case and only then reply with the edit undo history records. A
-//! helper killed between its two hops leaves the entry under its hidden name.
+//! helper killed between its two hops leaves a journal that recovery offers
+//! to keep or revert.
 //!
 //! The suite needs FUSE but no compositor; it is an ignored suite so that
 //! `cargo xtask test-wayland case_fold` runs it with the FUSE prerequisites
@@ -280,29 +281,45 @@ fn kill_at(
     result.and(removed.map_err(Error::from))
 }
 
-/// The window's rename killed between its hops: no journal records them and
-/// no reply reached undo history, so the entry stays, durable, under the
-/// hidden name `.Photo.JPG.drake-<job>.case` with its contents, and neither
-/// `photo.jpg` nor `Photo.JPG` names it any more.
+/// The window's rename killed between its hops: the entry waits under a
+/// hidden name, and the rename's journal is an interrupted reversal that the
+/// recovery scan finds. Keep finishes the rename (`Photo.JPG`); Revert
+/// restores `photo.jpg`. Either retires the journal.
 fn forward_rename_killed_between_hops(binaries: &Binaries, data: &Path, dir: &Path) -> Result<()> {
-    fs::write(dir.join(OLD), CONTENT)?;
-    let id = uuid::Uuid::new_v4();
-    kill_at(
-        binaries,
-        data,
-        dir,
-        "case-rename-forward",
-        id,
-        "case-rename-hidden",
-    )?;
-    let hidden = format!(".{NEW}.drake-{id}.case");
-    println!("killed between the hops: listing {:?}", listing(dir)?);
-    only(dir, &hidden)?;
-    require(
-        fs::symlink_metadata(dir.join(OLD)).is_err(),
-        "no name but the hidden one finds the entry",
-    )
+    let mut failed = Vec::new();
+    for (index, (action, left)) in [("keep", NEW), ("revert", OLD)].into_iter().enumerate() {
+        let case = dir.join(format!("case-{index}"));
+        let run = || -> Result<()> {
+            fs::create_dir(&case)?;
+            fs::write(case.join(OLD), CONTENT)?;
+            let id = uuid::Uuid::new_v4();
+            kill_at(
+                binaries,
+                data,
+                &case,
+                "case-rename-forward",
+                id,
+                FORWARD_HIDDEN,
+            )?;
+            let names = listing(&case)?;
+            println!("killed between the hops: listing {names:?}");
+            require(
+                names.len() == 1 && names.iter().all(|n| n.starts_with('.')),
+                format!("the entry waits under one hidden name, found {names:?}"),
+            )?;
+            recover(binaries, data, &case, id, action)?;
+            println!("then {action}: listing {:?}", listing(&case)?);
+            only(&case, left)
+        };
+        if let Err(e) = run() {
+            failed.push(format!("{action}: {e}"));
+        }
+    }
+    require(failed.is_empty(), failed.join("; "))
 }
+
+/// Where the window's case-only rename waits under its hidden name.
+const FORWARD_HIDDEN: &str = "reversal-case-hidden";
 
 /// `drake --test-recovery <action> <dir> <id>`: Keep or Revert of the
 /// abandoned reversal journal `id` under `data`, which must retire it.

@@ -227,8 +227,7 @@ fn run_driver(argv: &[std::ffi::OsString]) -> io::Result<()> {
     // A case-only rename in the fixture root: `photo.jpg` becomes `Photo.JPG`.
     if action == "case-rename-forward" {
         enable_job(id);
-        let outcome =
-            super::transfer::rename_tagged(&root.join("photo.jpg"), "Photo.JPG", &id.to_string());
+        let outcome = super::transfer::rename_tagged(&root.join("photo.jpg"), "Photo.JPG", id);
         return outcome.error.map_or(Ok(()), |e| Err(io::Error::other(e)));
     }
     let source = root.join("src/file");

@@ -796,6 +796,27 @@ impl Journal {
         self.records.push(record);
         Ok(())
     }
+    /// How the recovery prompt names this interrupted reversal: a rename
+    /// names the entry's starting and target paths in the direction it runs.
+    pub(crate) fn describe(&self) -> String {
+        let direction = self.direction.to_lowercase();
+        if let Some(FileEdit::Rename { dir, old, new }) = &self.origin {
+            let (from, to) = if self.direction == "Undo" {
+                (new, old)
+            } else {
+                (old, new)
+            };
+            return format!(
+                "interrupted {direction} of the rename {} to {} (Keep finishes it, Revert \
+                 restores {})",
+                dir.join(from).display(),
+                to.to_string_lossy(),
+                dir.join(from).display()
+            );
+        }
+        format!("interrupted {direction} (Revert restores its starting state)")
+    }
+
     pub(crate) fn settled(&self) -> bool {
         self.settled.is_some()
     }
@@ -2688,6 +2709,19 @@ fn finish_case_hops(log: &mut Log) -> io::Result<()> {
     Ok(())
 }
 
+/// Reverts the retained journal `id` of a reversal that failed after a
+/// mutation, as Revert in the recovery prompt does.
+pub(crate) fn revert_retained(id: Uuid) -> io::Result<()> {
+    let path = super::recovery::jobs_dir().join(format!("{id}.journal"));
+    match journal_claim::claim_journal(&path) {
+        Claim::Claimed(claim) => recover(&claim, false),
+        Claim::Absent => Err(error(format!("{} is gone", path.display()))),
+        Claim::Held => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+        Claim::Changed => Err(error(format!("{} was replaced", path.display()))),
+        Claim::Error(e) => Err(e),
+    }
+}
+
 pub(crate) fn recover(claim: &JournalClaim, keep: bool) -> io::Result<()> {
     let journal = claim.path();
     let j = match claim.current()? {
@@ -4276,6 +4310,30 @@ mod tests {
             assert_eq!(entries(&f), [left], "{hops} hops, keep {keep}");
             assert_eq!(fs::read(f.p(left)).unwrap(), b"entry");
             assert!(!j.exists(), "the settled journal is retired");
+        }
+    }
+
+    /// The recovery prompt names an interrupted rename by its starting path
+    /// and target name in the direction the journal runs, so the entry a
+    /// killed case-only rename hid can be found.
+    #[test]
+    fn a_rename_journal_names_its_paths_for_the_recovery_prompt() {
+        let f = Fixture::new();
+        for (direction, from, to) in [(Direction::Redo, "a", "B"), (Direction::Undo, "B", "a")] {
+            let edit = FileEdit::Rename {
+                dir: f.0.clone(),
+                old: "a".into(),
+                new: "B".into(),
+            };
+            let log = Log::begin(Uuid::new_v4(), direction, &edit, None).unwrap();
+            let line = Journal::parse(&fs::read(&log.path).unwrap())
+                .unwrap()
+                .describe();
+            assert!(
+                line.contains(&format!("{} to {to}", f.p(from).display())),
+                "{line}"
+            );
+            log.retire().unwrap();
         }
     }
 

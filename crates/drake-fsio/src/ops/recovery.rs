@@ -389,6 +389,8 @@ pub struct IncompleteJob {
     pub completed: bool,
     claim: Option<JournalClaim>,
     settled: Option<Settled>,
+    /// The recovery prompt's line for an interrupted reversal; none for a
+    /// transfer journal.
     reversal: Option<String>,
 }
 
@@ -595,11 +597,8 @@ impl IncompleteJob {
     }
 
     pub fn describe(&self) -> String {
-        if let Some(direction) = &self.reversal {
-            return format!(
-                "interrupted {} (Revert restores its starting state)",
-                direction.to_lowercase()
-            );
+        if let Some(description) = &self.reversal {
+            return description.clone();
         }
         let verb = match self.kind {
             JobKind::Copy => "copy",
@@ -730,7 +729,7 @@ fn parse_journal(path: &Path, bytes: &[u8]) -> Option<(IncompleteJob, bool)> {
                 completed: false,
                 claim: None,
                 settled: None,
-                reversal: Some(reversal.direction),
+                reversal: Some(reversal.describe()),
             },
             settled,
         ));
