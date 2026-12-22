@@ -3,7 +3,8 @@
 //! whose names resolve the way vfat's do. The reversal runs in a real
 //! `--reversal-job` child through the same client the window's undo history
 //! uses. Each direction must succeed and leave exactly one entry, under the
-//! case that direction restores, with its contents.
+//! case that direction restores, with its contents; a redo whose entry
+//! already has the new name succeeds without a change.
 //!
 //! The suite needs FUSE but no compositor; it is an ignored suite so that
 //! `cargo xtask test-wayland case_fold` runs it with the FUSE prerequisites
@@ -115,6 +116,18 @@ fn case_only_rename(binaries: &Binaries, data: &Path, dir: &Path) -> Result<()> 
     let redo = reverse(binaries, data, Direction::Redo, edit())?;
     println!("redo: {redo:?}; listing {:?}", listing(dir)?);
     succeeded("redo of the case-only rename", &redo)?;
+    only(dir, NEW)?;
+    // A rename without flags between two names of one entry succeeds and
+    // changes nothing, so the window's own rename can record an edit the
+    // filesystem never made; its undo finds the entry already named.
+    rustix::fs::rename(dir.join(NEW), dir.join(OLD)).map_err(std::io::Error::from)?;
+    only(dir, NEW)?;
+    let redo = reverse(binaries, data, Direction::Redo, edit())?;
+    println!(
+        "redo of a done rename: {redo:?}; listing {:?}",
+        listing(dir)?
+    );
+    succeeded("redo of a rename the entry already has", &redo)?;
     only(dir, NEW)
 }
 

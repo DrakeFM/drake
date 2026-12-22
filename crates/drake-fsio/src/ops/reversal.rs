@@ -1462,7 +1462,102 @@ pub(crate) fn string_step<T>(
     io_step(paths, || f().map_err(error)).map_err(|e| e.to_string())
 }
 
+/// How the names `from` and `to` of one directory relate to its entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Alias {
+    /// Not two names of one entry: at most one resolves, they resolve to
+    /// different inodes, or the listing holds both (two hard links).
+    No,
+    /// Both resolve to one entry, which the listing holds under `to`'s exact
+    /// name: the entry already has the name a move to `to` gives it.
+    Named,
+    /// Both resolve to one entry, and the listing holds no entry under `to`'s
+    /// exact name: a case-insensitive (or name-normalising) directory folds
+    /// `to` onto the entry.
+    Unnamed,
+}
+
+/// Whether `to` is another name of the entry `from` names. One inode is not
+/// enough: two hard links in one directory are two entries, and the listing
+/// holds both names. Only a name the listing lacks can be an alias.
+fn alias(from: &Path, to: &Path) -> io::Result<Alias> {
+    let (Some(dir), Some(from_name), Some(to_name)) =
+        (from.parent(), from.file_name(), to.file_name())
+    else {
+        return Ok(Alias::No);
+    };
+    if to.parent() != Some(dir) || from_name == to_name {
+        return Ok(Alias::No);
+    }
+    let (Some(f), Some(t)) = (identity(from)?, identity(to)?) else {
+        return Ok(Alias::No);
+    };
+    if f.dev != t.dev || f.ino != t.ino {
+        return Ok(Alias::No);
+    }
+    let (mut from_listed, mut to_listed) = (false, false);
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        from_listed |= name == from_name;
+        to_listed |= name == to_name;
+    }
+    Ok(match (from_listed, to_listed) {
+        (true, true) => Alias::No,
+        (false, true) => Alias::Named,
+        (_, false) => Alias::Unnamed,
+    })
+}
+
+/// Gives the entry `from` names the exact name `to`, which the directory
+/// already resolves to that entry. A rename between two names of one entry
+/// changes nothing (and fails with `EEXIST` under `RENAME_NOREPLACE`), so the
+/// entry moves through `.drake-<journal id>-<move index>.case` in the same
+/// directory: two journaled atomic moves, each undone by `restore_atomic`.
+/// Neither name of a hop is an alias of the other, so a crash between or
+/// within the hops recovers like any atomic move.
+fn rename_alias(from: &Path, to: &Path) -> io::Result<()> {
+    let Some(log) = ACTIVE.with(|a| a.borrow().clone()) else {
+        return Err(error("case-only rename outside a reversal"));
+    };
+    let (id, index) = {
+        let log = log.borrow();
+        let id = log
+            .path
+            .file_stem()
+            .ok_or_else(|| error("missing reversal id"))?
+            .to_string_lossy()
+            .into_owned();
+        (id, log.journal.moves.len())
+    };
+    let dir = from
+        .parent()
+        .ok_or_else(|| error("move source has no parent"))?;
+    let via = dir.join(format!(".drake-{id}-{index}.case"));
+    if !try_atomic_move(from, &via)? {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "case-only rename of {} needs an atomic rename; nothing changed",
+                from.display()
+            ),
+        ));
+    }
+    if !try_atomic_move(&via, to)? {
+        return Err(error(format!(
+            "{} appeared during a case-only rename; the entry waits at {}",
+            to.display(),
+            via.display()
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn move_step(from: &Path, to: &Path) -> io::Result<()> {
+    match alias(from, to)? {
+        Alias::No => {}
+        Alias::Named => return Ok(()),
+        Alias::Unnamed => return rename_alias(from, to),
+    }
     if try_atomic_move(from, to)? {
         return Ok(());
     }
@@ -2549,7 +2644,14 @@ pub(crate) fn recover(claim: &JournalClaim, keep: bool) -> io::Result<()> {
         log.verify_current()?;
         for m in &log.journal.moves {
             if m.after.is_some() {
-                durability::sync_node(&path(&m.to))?;
+                // A later move may have taken this move's entry on, as the
+                // second hop of a case-only rename does.
+                let to = path(&m.to);
+                if identity(&to)?.is_some() {
+                    durability::sync_node(&to)?;
+                } else {
+                    durability::sync_existing_parent(&to)?;
+                }
                 durability::sync_existing_parent(&path(&m.from))?;
             }
         }
@@ -4003,6 +4105,83 @@ mod tests {
         assert!(link.is_dir(), "the directory at the link path stays");
         assert_eq!(fs::read(link.join("kept")).unwrap(), b"user data");
         assert_eq!(fs::read(&target).unwrap(), b"linked bytes");
+    }
+
+    /// `foo` and `Foo` as two hard links of one inode on a case-sensitive
+    /// filesystem are two entries, never a case alias: undoing the rename
+    /// `foo` → `Foo` refuses as for any uncaptured hard link, before any
+    /// mutation (no retry journal), and keeps both links and the data.
+    #[test]
+    fn case_only_rename_between_two_hard_links_is_no_alias() {
+        let f = Fixture::new();
+        let lower = f.p("foo");
+        let upper = f.p("Foo");
+        fs::write(&lower, b"linked bytes").unwrap();
+        fs::hard_link(&lower, &upper).unwrap();
+        assert_eq!(alias(&upper, &lower).unwrap(), Alias::No);
+        assert_eq!(alias(&lower, &upper).unwrap(), Alias::No);
+        let edit = FileEdit::Rename {
+            dir: f.0.clone(),
+            old: "foo".into(),
+            new: "Foo".into(),
+        };
+        let r = run(Uuid::new_v4(), Direction::Undo, edit, None);
+        assert_ne!(r.breakage, Breakage::None);
+        let message = r.message.unwrap_or_default();
+        assert!(message.contains("hard-link"), "{message}");
+        assert_eq!(r.retry, None, "refused before any mutation");
+        assert_eq!(entries(&f), ["Foo", "foo"]);
+        assert_eq!(
+            fs::metadata(&lower).unwrap().ino(),
+            fs::metadata(&upper).unwrap().ino()
+        );
+        assert_eq!(fs::read(&upper).unwrap(), b"linked bytes");
+    }
+
+    /// A journal abandoned after the hops of `rename_alias` (`hops == 2`) or
+    /// between them (`hops == 1`, the first hop's move to the `.case` name).
+    fn abandoned_alias_hops(f: &Fixture, hops: usize) -> PathBuf {
+        let edit = FileEdit::Rename {
+            dir: f.0.clone(),
+            old: "b".into(),
+            new: "a".into(),
+        };
+        let log = Rc::new(RefCell::new(
+            Log::begin(Uuid::new_v4(), Direction::Undo, &edit, None).unwrap(),
+        ));
+        let p = log.borrow().path.clone();
+        let id = p.file_stem().unwrap().to_string_lossy().into_owned();
+        ACTIVE.with(|a| *a.borrow_mut() = Some(log.clone()));
+        let result = if hops == 2 {
+            rename_alias(&f.p("a"), &f.p("b"))
+        } else {
+            try_atomic_move(&f.p("a"), &f.p(&format!(".drake-{id}-0.case"))).map(|moved| {
+                assert!(moved);
+            })
+        };
+        ACTIVE.with(|a| *a.borrow_mut() = None);
+        result.unwrap();
+        drop(log);
+        p
+    }
+
+    /// The two hops of a case-only rename are two journaled atomic moves:
+    /// a reversal that dies after either hop rolls back to the original name
+    /// alone, and after both can be kept under the new name alone. The hops'
+    /// names are distinct on any filesystem, so a case-sensitive one
+    /// exercises the same records and recovery.
+    #[test]
+    fn case_only_rename_hops_recover_after_either_hop() {
+        for (hops, keep, left) in [(1, false, "a"), (2, false, "a"), (2, true, "b")] {
+            let f = Fixture::new();
+            fs::write(f.p("a"), b"entry").unwrap();
+            let j = abandoned_alias_hops(&f, hops);
+            assert_eq!(entries(&f).len(), 1, "one entry after {hops} hops");
+            f.recover(&j, keep).unwrap();
+            assert_eq!(entries(&f), [left], "{hops} hops, keep {keep}");
+            assert_eq!(fs::read(f.p(left)).unwrap(), b"entry");
+            assert!(!j.exists(), "the settled journal is retired");
+        }
     }
 
     #[test]
