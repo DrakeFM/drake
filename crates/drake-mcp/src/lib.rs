@@ -24,7 +24,7 @@ use serde::Deserialize;
 
 use drake_core::command::{Command, CommandResult, ViewKind};
 use drake_core::ipc::{request, DaemonReply, RequestError, WindowInfo, WireCmd};
-use drake_core::state::StateView;
+use drake_core::state::{PaneRole, StateView};
 
 #[derive(Clone)]
 struct Manager;
@@ -107,25 +107,31 @@ impl DrakeServer {
         }
     }
 
-    async fn resolve(&self, window_id: u32, input: &str) -> Result<PathBuf, String> {
+    /// `input` as an absolute path and the tab the command goes to. A
+    /// relative path is joined to the folder of `tab`, or of the focused
+    /// pane's active tab when `tab` is omitted; that tab is then named, so
+    /// the command acts on the tab whose folder the path was resolved in.
+    async fn resolve(
+        &self,
+        window_id: u32,
+        tab: Option<u64>,
+        input: &str,
+    ) -> Result<(PathBuf, Option<u64>), String> {
         let p = PathBuf::from(input);
         if p.is_absolute() {
-            return Ok(p);
+            return Ok((p, tab));
         }
-        let cwd = self.window_cwd(window_id).await?;
-        Ok(cwd.join(p))
+        let snapshot = self.snapshot(window_id, tab).await?;
+        Ok((snapshot.cwd.join(p), Some(snapshot.tab)))
     }
 
-    async fn window_cwd(&self, window_id: u32) -> Result<PathBuf, String> {
+    async fn snapshot(&self, window_id: u32, tab: Option<u64>) -> Result<StateView, String> {
         match self
             .manager
-            .dispatch(Command::Snapshot {
-                window_id,
-                tab: None,
-            })
+            .dispatch(Command::Snapshot { window_id, tab })
             .await
         {
-            CommandResult::State { snapshot } => Ok(snapshot.cwd),
+            CommandResult::State { snapshot } => Ok(snapshot),
             CommandResult::Error { message } => Err(message),
             _ => Err("snapshot did not return state".into()),
         }
@@ -145,6 +151,10 @@ struct PathParam {
     path: String,
     #[serde(default)]
     window_id: Option<u32>,
+    /// The tab to act on, by id (see `get_state`); omitted: the focused
+    /// pane's active tab. A closed tab is an error.
+    #[serde(default)]
+    tab: Option<u64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -169,12 +179,51 @@ struct SetViewParams {
     kind: String,
     #[serde(default)]
     window_id: Option<u32>,
+    /// The tab to act on, by id (see `get_state`); omitted: the focused
+    /// pane's active tab. A closed tab is an error.
+    #[serde(default)]
+    tab: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct StateParams {
+    #[serde(default)]
+    window_id: Option<u32>,
+    /// The tab whose folder, view and selection to report, by id; omitted:
+    /// the focused pane's active tab. A closed tab is an error.
+    #[serde(default)]
+    tab: Option<u64>,
+}
+
+fn role(r: PaneRole) -> &'static str {
+    match r {
+        PaneRole::Primary => "primary",
+        PaneRole::Secondary => "secondary",
+    }
+}
+
+/// The window's panes and their tabs, one line per tab: `*` marks a pane's
+/// shown tab, and a tab sitting outside its home pane names its home.
+fn format_panes(s: &StateView) -> String {
+    let mut out = format!("focused_pane: {}", role(s.focused_pane));
+    for pane in &s.panes {
+        let _ = write!(out, "\n{} pane:", role(pane.role));
+        for t in &pane.tabs {
+            let shown = if t.id == pane.active_tab { "*" } else { " " };
+            let _ = write!(out, "\n {shown} tab={} cwd={}", t.id, t.cwd.display());
+            if t.home != pane.role {
+                let _ = write!(out, " home={}", role(t.home));
+            }
+        }
+    }
+    out
 }
 
 fn format_state(s: &StateView) -> String {
     let mut out = format!(
-        "window_id:  {}\ncwd:        {}\nview:       {:?}\nundo_depth: {}",
+        "window_id:  {}\ntab:        {}\ncwd:        {}\nview:       {:?}\nundo_depth: {}",
         s.window_id,
+        s.tab,
         s.cwd.display(),
         s.view,
         s.undo_depth,
@@ -191,6 +240,8 @@ fn format_state(s: &StateView) -> String {
             let _ = write!(out, "\n  {}", p.display());
         }
     }
+    out.push('\n');
+    out.push_str(&format_panes(s));
     out
 }
 
@@ -229,7 +280,13 @@ impl DrakeServer {
                 .await
             {
                 CommandResult::State { snapshot } => {
-                    format!("id={} cwd={}", id, snapshot.cwd.display())
+                    let tabs: usize = snapshot.panes.iter().map(|p| p.tabs.len()).sum();
+                    format!(
+                        "id={} cwd={} tab={} tabs={tabs}",
+                        id,
+                        snapshot.cwd.display(),
+                        snapshot.tab
+                    )
                 }
                 _ => format!("id={id} cwd=<unreachable>"),
             };
@@ -257,7 +314,7 @@ impl DrakeServer {
     }
 
     #[tool]
-    async fn get_state(&self, params: Parameters<OptWindowIdParam>) -> String {
+    async fn get_state(&self, params: Parameters<StateParams>) -> String {
         let window_id = match self.manager.window(params.0.window_id).await {
             Ok(id) => id,
             Err(e) => return format!("error: {e}"),
@@ -265,11 +322,25 @@ impl DrakeServer {
         match self
             .run(Command::Snapshot {
                 window_id,
-                tab: None,
+                tab: params.0.tab,
             })
             .await
         {
             Ok(r) => format_result(&r),
+            Err(e) => format!("error: {e}"),
+        }
+    }
+
+    /// The window's panes and tabs with their ids; `*` marks each pane's
+    /// shown tab.
+    #[tool]
+    async fn list_tabs(&self, params: Parameters<OptWindowIdParam>) -> String {
+        let window_id = match self.manager.window(params.0.window_id).await {
+            Ok(id) => id,
+            Err(e) => return format!("error: {e}"),
+        };
+        match self.snapshot(window_id, None).await {
+            Ok(s) => format_panes(&s),
             Err(e) => format!("error: {e}"),
         }
     }
@@ -292,7 +363,7 @@ impl DrakeServer {
             Ok(id) => id,
             Err(e) => return format!("error: {e}"),
         };
-        let path = match self.resolve(wid, &params.0.path).await {
+        let (path, tab) = match self.resolve(wid, params.0.tab, &params.0.path).await {
             Ok(p) => p,
             Err(e) => return format!("error: {e}"),
         };
@@ -302,7 +373,7 @@ impl DrakeServer {
                 window_id: wid,
                 path: path.clone(),
                 already_resolved: false,
-                tab: None,
+                tab,
             })
             .await
         {
@@ -326,7 +397,7 @@ impl DrakeServer {
             .run(Command::SetView {
                 window_id: wid,
                 kind,
-                tab: None,
+                tab: params.0.tab,
             })
             .await
         {
@@ -341,7 +412,7 @@ impl DrakeServer {
             Ok(id) => id,
             Err(e) => return format!("error: {e}"),
         };
-        let path = match self.resolve(wid, &params.0.path).await {
+        let (path, tab) = match self.resolve(wid, params.0.tab, &params.0.path).await {
             Ok(p) => p,
             Err(e) => return format!("error: {e}"),
         };
@@ -349,7 +420,7 @@ impl DrakeServer {
             .run(Command::FocusFile {
                 window_id: wid,
                 path,
-                tab: None,
+                tab,
             })
             .await
         {
@@ -397,7 +468,62 @@ impl DrakeServer {
 
 #[cfg(test)]
 mod tests {
-    use super::pick_window;
+    use super::{format_panes, format_state, pick_window};
+    use drake_core::state::{PaneRole, PaneView, StateView, TabInfo};
+    use std::path::PathBuf;
+
+    fn split_state() -> StateView {
+        let tab = |id, cwd: &str, home| TabInfo {
+            id,
+            cwd: PathBuf::from(cwd),
+            home,
+        };
+        StateView {
+            window_id: 5,
+            cwd: PathBuf::from("/b"),
+            view: drake_core::command::ViewKind::Detail,
+            flat: false,
+            selection: Vec::new(),
+            undo_depth: 0,
+            clipboard: None,
+            shelf: Vec::new(),
+            mode: "shallow".into(),
+            tab: 3,
+            focused_pane: PaneRole::Secondary,
+            panes: vec![
+                PaneView {
+                    role: PaneRole::Primary,
+                    active_tab: 1,
+                    tabs: vec![
+                        tab(1, "/a", PaneRole::Primary),
+                        tab(2, "/c", PaneRole::Secondary),
+                    ],
+                },
+                PaneView {
+                    role: PaneRole::Secondary,
+                    active_tab: 3,
+                    tabs: vec![tab(3, "/b", PaneRole::Secondary)],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn the_panes_list_every_tab_with_its_id_the_shown_one_and_a_foreign_home() {
+        assert_eq!(
+            format_panes(&split_state()),
+            "focused_pane: secondary\n\
+             primary pane:\n * tab=1 cwd=/a\n   tab=2 cwd=/c home=secondary\n\
+             secondary pane:\n * tab=3 cwd=/b"
+        );
+    }
+
+    #[test]
+    fn the_state_names_the_tab_it_describes() {
+        let text = format_state(&split_state());
+        assert!(text.contains("tab:        3\ncwd:        /b"), "{text}");
+        assert!(text.ends_with("secondary pane:\n * tab=3 cwd=/b"), "{text}");
+    }
 
     #[test]
     fn the_only_window_is_picked() {
