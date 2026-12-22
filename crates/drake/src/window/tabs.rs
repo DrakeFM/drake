@@ -1106,8 +1106,14 @@ impl DrakeWindow {
                 gtk4::Widget::next_sibling,
             ));
         }
+        let strip = self.imp().pane().notebook.borrow().as_ref().and_then(|nb| {
+            std::iter::successors(nb.first_child(), gtk4::Widget::next_sibling)
+                .find(|w| w.css_name() == "header")
+                .filter(gtk4::prelude::WidgetExt::is_mapped)
+        });
         serde_json::json!({
             "content": rect(self.child()),
+            "strip": rect(strip),
             "header": rect(header),
             "list": rect(scroll),
             "bottom_bar": rect(self.imp().bottom_bar.borrow().clone().map(gtk4::Widget::from)),

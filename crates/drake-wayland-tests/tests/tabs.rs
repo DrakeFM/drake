@@ -470,8 +470,36 @@ fn tabs_file_column_layout() {
                 && l["rows_mapped"].as_u64().unwrap_or(0) > 0)
         })?;
         let l = tabs(b)?["layout"].clone();
-        b.run
-            .record("file-column-layout", json!({"when": when, "layout": l}))
+        b.run.record(
+            "file-column-layout",
+            json!({"when": when, "layout": l.clone()}),
+        )?;
+        // Flush, as B2 draws it: the strip spans the file column from the
+        // header bar down, 32 px high, and the column header follows it on
+        // the same left edge.
+        let (content, header, bar) = (
+            rect(&l["content"]),
+            rect(&l["header"]),
+            rect(&l["bottom_bar"]),
+        );
+        let near = |a: f64, b: f64| (a - b).abs() <= 1.0;
+        let top = if l["strip"].is_null() {
+            content[1]
+        } else {
+            let strip = rect(&l["strip"]);
+            require(
+                near(strip[0], bar[0])
+                    && near(strip[2], bar[2])
+                    && near(strip[1], content[1])
+                    && near(strip[3], 32.0),
+                format!("{when}: the strip is not flush with the file column: {l}"),
+            )?;
+            strip[1] + strip[3]
+        };
+        require(
+            near(header[0], bar[0]) && near(header[1], top),
+            format!("{when}: the column header is inset: {l}"),
+        )
     }
     session("tabs_layout", "normal", |b| {
         let a = b.run.a.clone();
