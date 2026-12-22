@@ -283,6 +283,15 @@ fn tabs_share_the_strip_and_narrow_tabs_drop_their_close_button() {
         };
         let first = tabs(b)?;
         b.run.record("tabs-wide", json!({"tabs": first}))?;
+        let t = tabs(b)?;
+        let (page, window) = (
+            t["page_height"].as_i64().unwrap_or(0),
+            t["window_height"].as_i64().unwrap_or(0),
+        );
+        require(
+            page > window / 2,
+            format!("the file list fills the pane: page {page} px of a {window} px window"),
+        )?;
         b.settle("three tabs at the cap", |b| {
             let w = widths(b)?;
             Ok(w.len() == 3 && w.iter().all(|w| (170.0..=180.5).contains(w)))

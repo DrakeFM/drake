@@ -174,9 +174,27 @@ pub(super) fn size_strip(pane: &Rc<Pane>) {
     let tabs = pane.tabs();
     let count = i32::try_from(tabs.len()).unwrap_or(i32::MAX);
     let shared = strip_tabs_width(&notebook).map(|t| t.saturating_add(rest_widget.width()));
-    let (tab, rest) = match shared {
-        Some(shared) => super::pane::strip_layout(shared, count, 0, MAX_PX),
-        None => (MAX_PX, 0),
+    let (tab, rest) = if let Some(shared) = shared {
+        super::pane::strip_layout(shared, count, 0, MAX_PX)
+    } else {
+        if notebook.shows_tabs() {
+            // The header shows from a coming frame on: size it then.
+            let weak_pane = Rc::downgrade(pane);
+            notebook.add_tick_callback(move |nb, _| {
+                let Some(pane) = weak_pane.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                if !nb.shows_tabs() {
+                    return glib::ControlFlow::Break;
+                }
+                if strip_tabs_width(nb).is_none() {
+                    return glib::ControlFlow::Continue;
+                }
+                size_strip(&pane);
+                glib::ControlFlow::Break
+            });
+        }
+        (MAX_PX, 0)
     };
     if rest_widget.width_request() != rest {
         rest_widget.set_size_request(rest, -1);
@@ -334,6 +352,10 @@ impl DrakeWindow {
         }
         pane.notebook.replace(Some(notebook.clone()));
         let probe = super::width_probe::WidthProbe::new(&notebook);
+        // The probe passes no expand flags up from its child: it fills the
+        // file area as the notebook would.
+        probe.set_hexpand(true);
+        probe.set_vexpand(true);
         {
             let weak_pane = Rc::downgrade(pane);
             probe.connect_width_changed(move |_| {
@@ -542,6 +564,7 @@ impl DrakeWindow {
         }
         let strip_focused = self.strip_has_focus(&notebook);
         notebook.set_show_tabs(show);
+        size_strip(pane);
         if !show && strip_focused {
             self.grab_active_view_focus();
         }
@@ -1046,6 +1069,8 @@ impl DrakeWindow {
             "strip_shown": notebook.as_ref().is_some_and(gtk4::Notebook::shows_tabs),
             "notebook_page": notebook.as_ref().and_then(gtk4::Notebook::current_page),
             "strip_focused": self.focus_in_strip(),
+            "page_height": pane.active().page.borrow().as_ref().map(gtk4::prelude::WidgetExt::height),
+            "window_height": self.height(),
             "closed": self.imp().closed_tabs.borrow().len(),
         })
     }
