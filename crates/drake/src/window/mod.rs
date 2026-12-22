@@ -8531,6 +8531,10 @@ async fn bind_and_register<F, Fut>(
 
 async fn bind_window_socket(path: &std::path::Path) -> Option<tokio::net::UnixListener> {
     if let Some(dir) = path.parent().map(std::path::Path::to_path_buf) {
+        if let Err(e) = crate::core::ipc::ensure_socket_dir(&dir).await {
+            tracing::error!("window socket not bound: {e}");
+            return None;
+        }
         let _ = tokio::task::spawn_blocking(move || drake_core::window_sockets::sweep_orphan(&dir))
             .await;
     }

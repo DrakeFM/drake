@@ -20,16 +20,53 @@ pub fn window_sock_path(local_id: u32) -> PathBuf {
         .join(format!("window-{pid}-{}-{local_id}.sock", *PROCESS_TOKEN))
 }
 
-pub async fn ensure_socket_dir(dir: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
+/// Creates the control socket folder `dir` and proves it private: a real
+/// directory (not a link) owned by this user with no access for group or
+/// others, set to 0700 when this user owns it. Any other state is an error,
+/// and no socket may be bound in it: under `/tmp` another user can create the
+/// folder first and swap a socket in it.
+pub async fn ensure_socket_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
         tracing::warn!(
             "XDG_RUNTIME_DIR unset — control sockets go under {} (protected only by 0700 dir perms)",
             dir.display()
         );
     }
-    let _ = tokio::fs::create_dir_all(dir).await;
-    let _ = tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await;
+    let refuse = |why: &str| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("control socket folder {} {why}", dir.display()),
+        )
+    };
+    match tokio::fs::create_dir(dir).await {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            match tokio::fs::create_dir(dir).await {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                other => other?,
+            }
+        }
+        other => other?,
+    }
+    let meta = tokio::fs::symlink_metadata(dir).await?;
+    if !meta.file_type().is_dir() {
+        return Err(refuse("is not a directory"));
+    }
+    if meta.uid() != rustix::process::geteuid().as_raw() {
+        return Err(refuse("belongs to another user"));
+    }
+    if meta.mode() & 0o077 != 0 {
+        tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await?;
+        let mode = tokio::fs::symlink_metadata(dir).await?.mode();
+        if mode & 0o077 != 0 {
+            return Err(refuse("stays open to other users"));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -185,6 +222,32 @@ mod tests {
 
     const TEST_DEADLINE: std::time::Duration = std::time::Duration::from_millis(200);
     const TEST_LIMIT: usize = 1 << 20;
+
+    /// The socket folder is made private when this user owns it, and
+    /// refused when it is a link or not a directory.
+    #[test]
+    fn the_socket_folder_is_private_or_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("drake-ipc-dir-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&base).expect("scratch dir");
+        let check = |dir: &std::path::Path| crate::TOKIO.block_on(ensure_socket_dir(dir));
+        let fresh = base.join("a/drake");
+        check(&fresh).expect("a new folder");
+        let mode = |p: &std::path::Path| std::fs::metadata(p).expect("stat").permissions().mode();
+        assert_eq!(mode(&fresh) & 0o777, 0o700);
+        let open = base.join("open");
+        std::fs::create_dir(&open).expect("open dir");
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        check(&open).expect("an open folder this user owns");
+        assert_eq!(mode(&open) & 0o777, 0o700);
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&open, &link).expect("symlink");
+        assert!(check(&link).is_err(), "a link is refused");
+        let file = base.join("file");
+        std::fs::write(&file, b"").expect("file");
+        assert!(check(&file).is_err(), "a file is refused");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     fn scratch_sock(name: &str) -> PathBuf {
         let dir =
