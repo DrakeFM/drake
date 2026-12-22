@@ -281,6 +281,12 @@ impl DrakeWindow {
                         .borrow()
                         .as_ref()
                         .and_then(super::preview::PreviewPanel::validation_web_bounds));
+                    state["keys"]["preview_toggles"] = json!(self
+                        .imp()
+                        .preview_panel
+                        .borrow()
+                        .as_ref()
+                        .map(super::preview::PreviewPanel::validation_toggles));
                 }
                 state["keys"]["sidebar_hidden"] = json!(self.imp().sidebar_hidden.get());
                 state["config"]["min_file_view_px"] =

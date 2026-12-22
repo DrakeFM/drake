@@ -3708,3 +3708,51 @@ fn preview_links_route_through_navigation() {
         b.run.goto(&a)
     });
 }
+
+/// From the rendered Markdown preview, one click on the line-number button
+/// shows the text view with line numbers; a second click in the text view
+/// turns them off and keeps the text view.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn preview_line_numbers_from_the_rendered_view() {
+    session("preview_line_numbers", NORMAL, |b| {
+        if !preview_rich(b, "preview_line_numbers")? {
+            return Ok(());
+        }
+        let folder = b.run.root.join("preview-lines");
+        fs::create_dir(&folder)?;
+        fs::write(folder.join("notes.md"), "# Notes\n\nSome text.\n")?;
+        b.run.goto(&folder)?;
+        detail_view(b)?;
+        b.focus_file_view()?;
+        search_jump(b, "notes.md")?;
+        if !truthy(&b.key("preview_visible")?) {
+            tap("F3")?;
+        }
+        let toggles = |b: &mut Bindings| -> Result<(String, bool)> {
+            let t = b.key("preview_toggles")?;
+            Ok((
+                t["mode"].as_str().unwrap_or_default().to_owned(),
+                truthy(&t["line_numbers"]),
+            ))
+        };
+        b.settle("notes.md rendered without line numbers", |b| {
+            Ok(name_of(&b.key("preview_path")?) == "notes.md"
+                && toggles(b)? == ("reader".to_owned(), false))
+        })?;
+        let click = |b: &mut Bindings| -> Result<()> {
+            let reply = b.run.control("click-label", json!({"label": "#"}))?;
+            require(reply["ok"] == true, format!("line-number button: {reply}"))
+        };
+        click(b)?;
+        b.settle("one click: text view with line numbers", |b| {
+            Ok(toggles(b)? == ("text".to_owned(), true))
+        })?;
+        click(b)?;
+        b.settle("a second click: text view without line numbers", |b| {
+            Ok(toggles(b)? == ("text".to_owned(), false))
+        })?;
+        let a = b.run.a.clone();
+        b.run.goto(&a)
+    });
+}

@@ -414,6 +414,13 @@ pub(crate) fn new_web_view(related: Option<&webkit6::WebView>) -> webkit6::WebVi
     view
 }
 
+/// The line numbers after a click on their button: the text view flips
+/// them; from another view the click opens the text view with them on.
+#[cfg(feature = "preview-rich")]
+fn line_numbers_after_click(in_text: bool, on: bool) -> bool {
+    !(in_text && on)
+}
+
 /// The local path a clicked link to `uri` names, when the window's navigation
 /// takes it: a `file:` URI on this host, other than a fragment of the document
 /// `current` shows (that one scrolls in place). Query and fragment are dropped.
@@ -1426,8 +1433,12 @@ impl PreviewPanel {
                 let ctx = std::rc::Rc::downgrade(&ctx);
                 line_btn.connect_clicked(move |_| {
                     let Some(ctx) = ctx.upgrade() else { return };
-                    if ctx.mode.get() == ViewKind::Text {
-                        RenderCtx::set_line_numbers_active(!RenderCtx::line_numbers_active());
+                    let in_text = ctx.mode.get() == ViewKind::Text;
+                    RenderCtx::set_line_numbers_active(line_numbers_after_click(
+                        in_text,
+                        RenderCtx::line_numbers_active(),
+                    ));
+                    if in_text {
                         ctx.sync_toggle_buttons();
                         ctx.render_current();
                     } else {
@@ -1796,6 +1807,20 @@ impl PreviewPanel {
         self.ctx.find.validation_state()
     }
 
+    /// The shown view and whether the line-number toggle is on.
+    #[cfg(all(feature = "preview-rich", feature = "test-hooks"))]
+    pub fn validation_toggles(&self) -> serde_json::Value {
+        let mode = match self.ctx.mode.get() {
+            ViewKind::Reader => "reader",
+            ViewKind::Text => "text",
+            ViewKind::Table => "table",
+        };
+        serde_json::json!({
+            "mode": mode,
+            "line_numbers": self.ctx.line_btn.has_css_class("active"),
+        })
+    }
+
     /// The mapped web view's bounds in its window, for a real click into it.
     #[cfg(all(feature = "preview-rich", feature = "test-hooks"))]
     pub fn validation_web_bounds(&self) -> Option<serde_json::Value> {
@@ -2033,6 +2058,14 @@ mod tests {
             Route::NeedsSniff => "sniff",
             Route::None => "none",
         }
+    }
+
+    #[test]
+    fn the_line_number_button_flips_in_text_and_turns_on_from_elsewhere() {
+        assert!(line_numbers_after_click(true, false));
+        assert!(!line_numbers_after_click(true, true));
+        assert!(line_numbers_after_click(false, false));
+        assert!(line_numbers_after_click(false, true));
     }
 
     #[test]
