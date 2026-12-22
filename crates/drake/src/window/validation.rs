@@ -293,6 +293,8 @@ impl DrakeWindow {
                     json!(crate::config::get().sidebar.min_file_view_px);
                 state["config"]["additive_bulk"] =
                     json!(crate::config::get().selection.additive_bulk);
+                state["config"]["external_links"] =
+                    json!(crate::config::get().preview.external_links);
                 state["config"]["start_mode"] = json!(crate::config::get().drake.mode.clone());
                 state["config"]["mutate_ms"] = json!(crate::config::get().timeouts.mutate_ms);
                 state["config"]["search_end_on_focus_leave"] =

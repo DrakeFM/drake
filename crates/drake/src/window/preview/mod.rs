@@ -342,11 +342,10 @@ pub(crate) fn new_web_view(related: Option<&webkit6::WebView>) -> webkit6::WebVi
     if let Some(ctx) = webkit6::prelude::WebViewExt::web_context(&view) {
         ctx.set_cache_model(webkit6::CacheModel::DocumentViewer);
     }
-    // Belt and braces for the markup setting, whose documented guarantee covers
-    // elements and attributes stripped while parsing: a navigation to a
-    // `javascript:` URL is refused outright. A clicked link to a local file is
-    // refused too and goes through the window's navigation, which reveals the
-    // target in the file view, so the preview then shows it the normal way.
+    // What a navigation in the preview may do is `link_route`'s decision. The
+    // markup setting already strips the page's scripts; `javascript:` URLs are
+    // refused here as well. A clicked local link goes through the window's
+    // navigation, so the preview then shows its target the normal way.
     view.connect_decide_policy(|view, decision, kind| {
         use webkit6::prelude::{PolicyDecisionExt, WebViewExt};
         if kind != webkit6::PolicyDecisionType::NavigationAction
@@ -364,27 +363,31 @@ pub(crate) fn new_web_view(related: Option<&webkit6::WebView>) -> webkit6::WebVi
         let Some(uri) = uri else {
             return false;
         };
-        if uri
-            .get(..11)
-            .is_some_and(|s| s.eq_ignore_ascii_case("javascript:"))
-        {
-            tracing::debug!("preview: refused a javascript: navigation");
-            decision.ignore();
-            return true;
-        }
-        if !clicked {
+        let external = crate::config::get().preview.external_links;
+        let route = link_route(view.uri().as_deref(), &uri, clicked, external);
+        if route == LinkRoute::Pass {
             return false;
         }
-        let Some(target) = local_link_target(view.uri().as_deref(), &uri) else {
-            return false;
-        };
         decision.ignore();
         let window = view
             .root()
             .and_then(|r| r.downcast::<crate::window::DrakeWindow>().ok());
-        tracing::debug!(target = %target.display(), routed = window.is_some(), "preview: local link");
-        if let Some(window) = window {
-            window.open_preview_link(target);
+        tracing::debug!(
+            ?route,
+            routed = window.is_some(),
+            "preview: navigation refused"
+        );
+        let Some(window) = window else {
+            return true;
+        };
+        match route {
+            LinkRoute::Local(target) => window.open_preview_link(target),
+            LinkRoute::External => window.open_external_link(uri.to_string()),
+            LinkRoute::ExternalOff => window.show_status_message(
+                crate::strings::MSG_PREVIEW_EXTERNAL_LINKS_OFF,
+                tracing::Level::INFO,
+            ),
+            LinkRoute::Pass | LinkRoute::Refuse => {}
         }
         true
     });
@@ -419,6 +422,59 @@ pub(crate) fn new_web_view(related: Option<&webkit6::WebView>) -> webkit6::WebVi
 #[cfg(feature = "preview-rich")]
 fn line_numbers_after_click(in_text: bool, on: bool) -> bool {
     !(in_text && on)
+}
+
+/// What a navigation in the preview leads to.
+#[cfg(feature = "preview-rich")]
+#[derive(Debug, PartialEq, Eq)]
+enum LinkRoute {
+    /// The web view takes it: Drake's own loads, and a fragment of the shown page.
+    Pass,
+    /// A clicked link to a local file or folder: the window navigates to it.
+    Local(std::path::PathBuf),
+    /// A clicked link to another target, opted in: the system handler opens it.
+    External,
+    /// A clicked link to another target without the opt-in: refused, and the
+    /// status bar names the setting.
+    ExternalOff,
+    /// Refused without a word: `javascript:`, a file on another host, and any
+    /// navigation away from local content nobody clicked (a refresh tag).
+    Refuse,
+}
+
+/// The route of a navigation to `uri` from the page `current` shows; `clicked`
+/// when a link click started it, `external` when `[preview] external_links`
+/// is on.
+#[cfg(feature = "preview-rich")]
+fn link_route(current: Option<&str>, uri: &str, clicked: bool, external: bool) -> LinkRoute {
+    let scheme = uri
+        .split_once(':')
+        .map_or("", |(s, _)| s)
+        .to_ascii_lowercase();
+    if scheme == "javascript" {
+        return LinkRoute::Refuse;
+    }
+    if !clicked {
+        return if matches!(scheme.as_str(), "file" | "about" | "data" | "blob") {
+            LinkRoute::Pass
+        } else {
+            LinkRoute::Refuse
+        };
+    }
+    if let Some((document, _)) = uri.split_once('#') {
+        let shown = current.map(|c| c.split_once('#').map_or(c, |(d, _)| d));
+        if shown == Some(document) {
+            return LinkRoute::Pass;
+        }
+    }
+    if scheme == "file" {
+        return local_link_target(current, uri).map_or(LinkRoute::Refuse, LinkRoute::Local);
+    }
+    if external {
+        LinkRoute::External
+    } else {
+        LinkRoute::ExternalOff
+    }
 }
 
 /// The local path a clicked link to `uri` names, when the window's navigation
@@ -2066,6 +2122,63 @@ mod tests {
         assert!(!line_numbers_after_click(true, true));
         assert!(line_numbers_after_click(false, false));
         assert!(line_numbers_after_click(false, true));
+    }
+
+    #[test]
+    fn a_navigation_routes_by_scheme_click_and_opt_in() {
+        use std::path::PathBuf;
+        let page = Some("file:///docs/");
+        let local = |p: &str| LinkRoute::Local(PathBuf::from(p));
+        let cases = [
+            (
+                page,
+                "file:///docs/other.md",
+                true,
+                false,
+                local("/docs/other.md"),
+            ),
+            (page, "file:///docs/#below", true, false, LinkRoute::Pass),
+            (page, "file://elsewhere/x.md", true, true, LinkRoute::Refuse),
+            (
+                page,
+                "https://example.org/",
+                true,
+                false,
+                LinkRoute::ExternalOff,
+            ),
+            (
+                page,
+                "https://example.org/",
+                true,
+                true,
+                LinkRoute::External,
+            ),
+            (
+                page,
+                "mailto:user@example.org",
+                true,
+                false,
+                LinkRoute::ExternalOff,
+            ),
+            (
+                page,
+                "mailto:user@example.org",
+                true,
+                true,
+                LinkRoute::External,
+            ),
+            (page, "JavaScript:alert(1)", true, true, LinkRoute::Refuse),
+            (None, "file:///docs/", false, false, LinkRoute::Pass),
+            (None, "about:blank", false, false, LinkRoute::Pass),
+            (page, "https://example.org/", false, true, LinkRoute::Refuse),
+        ];
+        for (current, uri, clicked, external, want) in cases {
+            assert_eq!(
+                link_route(current, uri, clicked, external),
+                want,
+                "{uri} clicked {clicked} external {external}"
+            );
+        }
     }
 
     #[test]

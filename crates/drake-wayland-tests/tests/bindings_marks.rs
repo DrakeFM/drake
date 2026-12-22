@@ -3756,3 +3756,101 @@ fn preview_line_numbers_from_the_rendered_view() {
         b.run.goto(&a)
     });
 }
+
+/// Puts a stand-in `xdg-open` first on the processes' `PATH`: it appends
+/// `<cwd>|<arguments>` to `fake-opener/terminal-cwd.log` and exits.
+fn fake_opener(run: &mut harness::Run) -> Result<()> {
+    let dir = run.root.join("fake-opener");
+    fs::create_dir_all(&dir)?;
+    let opener = dir.join("xdg-open");
+    fs::copy(env!("CARGO_BIN_EXE_bindings_terminal"), &opener)?;
+    fs::set_permissions(&opener, fs::Permissions::from_mode(0o755))?;
+    let inherited = run
+        .env
+        .get(std::ffi::OsStr::new("PATH"))
+        .cloned()
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    let mut path = dir.into_os_string();
+    path.push(":");
+    path.push(inherited);
+    run.set_env("PATH", Some(&path));
+    Ok(())
+}
+
+/// What the stand-in `xdg-open` was started with, one line per start.
+fn opened(b: &Bindings) -> Result<Vec<String>> {
+    match fs::read_to_string(b.run.root.join("fake-opener/terminal-cwd.log")) {
+        Ok(log) => Ok(log
+            .lines()
+            .map(|l| l.split_once('|').map_or(l, |(_, args)| args).to_owned())
+            .collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+const EXTERNAL: &str = "https://example.invalid/page";
+
+/// A folder with `external.md`, one block link to [`EXTERNAL`], shown.
+fn external_link_fixture(b: &mut Bindings) -> Result<()> {
+    let folder = b.run.root.join("preview-external");
+    fs::create_dir(&folder)?;
+    fs::write(folder.join("external.md"), block_link(EXTERNAL))?;
+    b.run.goto(&folder)?;
+    detail_view(b)?;
+    b.focus_file_view()
+}
+
+/// By default a click on a link to anything but a local file is refused:
+/// nothing is opened, the preview keeps its document, and the status bar
+/// names the setting that allows it.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn preview_external_links_are_refused_by_default() {
+    bindings_support::session_prepared("preview_external_off", NORMAL, fake_opener, |b| {
+        if !preview_rich(b, "preview_external_off")? {
+            return Ok(());
+        }
+        external_link_fixture(b)?;
+        click_rendered_link(b, "external.md")?;
+        b.settle("the status bar names the setting", |b| {
+            Ok(b.key("status_text")?
+                .as_str()
+                .is_some_and(|t| t.contains("external_links")))
+        })?;
+        pause(1.0); // a launch would have happened by now
+        require(opened(b)?.is_empty(), format!("opened: {:?}", opened(b)?))?;
+        require(
+            name_of(&b.key("preview_path")?) == "external.md",
+            "the refused link changed the previewed file",
+        )?;
+        let a = b.run.a.clone();
+        b.run.goto(&a)
+    });
+}
+
+/// With `[preview] external_links = true` the same click hands the link to
+/// the system handler (`xdg-open <uri>`), once.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn preview_external_links_open_when_opted_in() {
+    bindings_support::session_prepared("preview_external_on", NORMAL, fake_opener, |b| {
+        if !preview_rich(b, "preview_external_on")? {
+            return Ok(());
+        }
+        b.write_config("[preview]\nexternal_links = true\n")?;
+        b.settle("the opt-in is loaded", |b| {
+            Ok(truthy(&b.run.inspect()?["config"]["external_links"]))
+        })?;
+        external_link_fixture(b)?;
+        click_rendered_link(b, "external.md")?;
+        b.settle("xdg-open got the link", |b| Ok(opened(b)? == [EXTERNAL]))?;
+        require(
+            name_of(&b.key("preview_path")?) == "external.md",
+            "the opened link changed the previewed file",
+        )?;
+        let a = b.run.a.clone();
+        b.run.goto(&a)
+    });
+}

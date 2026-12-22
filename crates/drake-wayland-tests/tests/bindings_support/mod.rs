@@ -331,7 +331,18 @@ pub(crate) fn search_jump(b: &mut Bindings, text: &str) -> Result<()> {
 /// the window, runs `scenario`, records `PASS` and stops everything, also on
 /// failure. Panics with the failure.
 pub(crate) fn session(name: &str, mode: &str, scenario: impl FnOnce(&mut Bindings) -> Result<()>) {
-    if let Err(error) = run_session(name, mode, scenario) {
+    session_prepared(name, mode, |_| Ok(()), scenario);
+}
+
+/// [`session`] with `prepare` run on the fixtures before anything starts, for
+/// example to change the environment the processes get.
+pub(crate) fn session_prepared(
+    name: &str,
+    mode: &str,
+    prepare: impl FnOnce(&mut Run) -> Result<()>,
+    scenario: impl FnOnce(&mut Bindings) -> Result<()>,
+) {
+    if let Err(error) = run_session(name, mode, prepare, scenario) {
         panic!("{name} ({mode}): {error}");
     }
 }
@@ -339,6 +350,7 @@ pub(crate) fn session(name: &str, mode: &str, scenario: impl FnOnce(&mut Binding
 fn run_session(
     name: &str,
     mode: &str,
+    prepare: impl FnOnce(&mut Run) -> Result<()>,
     scenario: impl FnOnce(&mut Bindings) -> Result<()>,
 ) -> Result<()> {
     require_wayland()?;
@@ -356,6 +368,7 @@ fn run_session(
     let terminal = fake_terminal(&root)?;
     run.set_env("TERMINAL", Some(terminal.as_os_str()));
     bookmarks(&run)?;
+    prepare(&mut run)?;
     let mut b = Bindings::new(run, mode);
     let outcome = (|| {
         prepare_config(&b.run, mode)?;

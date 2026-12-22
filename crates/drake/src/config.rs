@@ -521,6 +521,9 @@ pub struct ShelfSection {
 #[serde(default)]
 pub struct PreviewSection {
     pub line_numbers: bool,
+    /// A clicked link to anything but a local file opens with the system
+    /// handler; off, such a click is refused.
+    pub external_links: bool,
     pub max_text_lines: usize,
     pub max_text_kib: usize,
 }
@@ -529,6 +532,7 @@ impl Default for PreviewSection {
     fn default() -> Self {
         Self {
             line_numbers: false,
+            external_links: false,
             max_text_lines: 2000,
             max_text_kib: 2048,
         }

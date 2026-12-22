@@ -4474,6 +4474,29 @@ impl DrakeWindow {
         }
     }
 
+    /// An external link clicked in the preview, opted in: the system handler
+    /// opens it, started and reaped off the main loop.
+    #[cfg(feature = "preview-rich")]
+    pub(crate) fn open_external_link(&self, uri: String) {
+        let win = self.downgrade();
+        glib::spawn_future_local(async move {
+            let target = uri.clone();
+            let launched = crate::TOKIO
+                .spawn_blocking(move || {
+                    spawn_reaped(std::process::Command::new("xdg-open").arg(&target))
+                })
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+            tracing::debug!(uri, ok = launched.is_ok(), "preview: external link opened");
+            if let (Err(e), Some(win)) = (launched, win.upgrade()) {
+                win.show_status_message(
+                    &strings::msg_external_link_failed(&uri, &e.to_string()),
+                    tracing::Level::WARN,
+                );
+            }
+        });
+    }
+
     fn reveal_in_folder(&self, path: PathBuf) {
         let Some(dir) = path.parent().map(std::path::Path::to_path_buf) else {
             return;

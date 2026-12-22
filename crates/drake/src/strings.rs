@@ -183,6 +183,11 @@ pub fn type_label(mime: &str, name: &str) -> String {
 pub const LBL_PREVIEW_LINE_NUMBERS: &str = "#";
 pub const LBL_FLAT_VIEW_TIP: &str = "Flat view — every file in this folder and its subfolders";
 pub const LBL_PREVIEW_LINE_NUMBERS_TIP: &str = "Toggle line numbers";
+pub const MSG_PREVIEW_EXTERNAL_LINKS_OFF: &str =
+    "External links are off: set external_links = true under [preview] in drake.toml";
+pub fn msg_external_link_failed(uri: &str, reason: &str) -> String {
+    format!("Couldn't open {uri}: {reason}")
+}
 pub const LBL_PREVIEW_DIFF: &str = "±";
 pub const LBL_PREVIEW_DIFF_TIP: &str = "Toggle diff view";
 pub const LBL_PREVIEW_VIEW_TIP: &str = "Switch view (rendered / source)";

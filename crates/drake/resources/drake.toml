@@ -43,6 +43,10 @@
 [preview]
 # Line numbers in the text preview (the toolbar toggles them per session).
 # line_numbers = false
+# A link in a Markdown or HTML preview to a local file reveals it in the file
+# list. A link to anything else (http, https, mailto, ...) opens with the
+# system handler when this is on; off, such a click is refused.
+# external_links = false
 # Most lines a text preview shows.
 # max_text_lines = 2000
 # Most of a text file a preview reads, in KiB.
