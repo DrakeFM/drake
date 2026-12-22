@@ -78,8 +78,8 @@ cargo xtask test-wayland   # real windows in a private headless Sway
 ```
 
 `cargo xtask test-wayland` starts its own headless Sway, so no window appears on
-your screen and Sway need not be your desktop. It needs `sway`, `wtype`, `wlrctl`,
-`grim`, `gdbus` (glib2) and `fusermount3` (fuse3) on `PATH`, and `/dev/fuse` for
-its hung-mount scenarios. An argument filters the tests by name
-(`cargo xtask test-wayland transfer`); each run prints the directory it keeps
-its records, logs and screenshots in.
+your screen and Sway need not be your desktop. It needs `sway`, `swaymsg` (sway),
+`wtype`, `wlrctl`, `grim`, `gdbus` (glib2), `fusermount3` (fuse3) and `wl-paste`
+(wl-clipboard) on `PATH`, and `/dev/fuse` for its hung-mount scenarios. An
+argument filters the tests by name (`cargo xtask test-wayland transfer`); each
+run prints the directory it keeps its records, logs and screenshots in.

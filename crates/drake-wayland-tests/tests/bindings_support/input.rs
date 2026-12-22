@@ -66,7 +66,7 @@ pub(crate) fn focus_pid(pid: u32) -> Result<()> {
 pub(crate) fn skip_reason() -> Result<Option<String>> {
     if !on_path("wtype") {
         return Ok(Some(
-            "wtype is not installed (optional validation tool, docs/dependencies.md)".into(),
+            "wtype is not installed (a validation tool; see the wiki's Validation page)".into(),
         ));
     }
     let probe = Command::new("wtype")
@@ -136,7 +136,7 @@ impl HeldPointer {
     pub(crate) fn hold() -> Result<Self> {
         require(
             on_path("wlrctl"),
-            "pointer checks need wlrctl (docs/dependencies.md)",
+            "pointer checks need wlrctl (see the wiki's Validation page)",
         )?;
         if pointer_capability()? {
             return Ok(HeldPointer { process: None });

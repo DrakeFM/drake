@@ -1,12 +1,13 @@
 # Build-time tuning — Drake's internal knobs, fixed into the binary.
 #
 # The settings a user changes at runtime live in drake.toml (see the template
-# resources/drake.toml). These are the rest: values a packager or developer may
-# want to adjust for their hardware, but not mid-session. build.rs reads this
-# file plus an optional, untracked `tuning.local.toml` (same layout, only the
-# keys you override), checks the couplings below, and generates
-# `crate::tuning::<section>::<KEY>` constants. Change one, rebuild
-# (`make install` always re-runs build.rs).
+# crates/drake/resources/drake.toml). These are the rest: values a packager or
+# developer may want to adjust for their hardware, but not mid-session. build.rs
+# reads this file plus an optional, untracked `tuning.local.toml` (same layout,
+# only the keys you override), checks the couplings below, and generates
+# `crate::tuning::<section>::<KEY>` constants. Change one and rebuild
+# (`cargo xtask install`, or any cargo build): build.rs runs again whenever this
+# file or tuning.local.toml changes.
 #
 # Each entry: { type = "...", value = ..., doc = "..." }
 #   types: usize | u32 | u64 | i32 | f64 | ms (→ Duration) | [f64] | str

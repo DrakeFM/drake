@@ -1,4 +1,4 @@
-# cargo-deny configuration — run with `make deny`.
+# cargo-deny configuration — run with `cargo xtask deny`.
 
 [graph]
 all-features = true

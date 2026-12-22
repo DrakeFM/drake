@@ -2461,7 +2461,7 @@ fn named_actions() {
             "requires one printable",
         )?;
         // The character operation: the file view's type-ahead is shallow's;
-        // normal has none (docs/mode-protocol.md §10).
+        // normal has none (the wiki's Mode protocol page, "Mode policy").
         refused(
             &act(b, "find.type-ahead", json!({"character": "p"}))?,
             "type-ahead by name in normal",

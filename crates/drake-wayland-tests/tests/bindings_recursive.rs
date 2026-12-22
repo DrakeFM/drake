@@ -257,8 +257,8 @@ fn lines_of(path: &Path) -> Result<Vec<String>> {
 // ---------------------------------------------------------------------------
 // recursive_mode
 
-/// docs/mode-protocol.md §15, plan 5a: `//` opens the recursive line over
-/// the root's listing (no walk yet); typing starts walk and search, and the
+/// The wiki's Search page, "Recursive search": `//` opens the recursive line
+/// over the root's listing (no walk yet); typing starts walk and search, and the
 /// list becomes the search hit view in discovery order (breadth-first: never
 /// a deeper hit before a shallower one). An invalid term shows its message
 /// and no hits. Return on a file confirms into a frozen search hit view in
@@ -675,7 +675,7 @@ fn status_has(b: &mut Bindings, description: &str, wanted: &str) -> Result<()> {
     b.settle_for(description, secs(10), |b| Ok(status(b)?.contains(wanted)))
 }
 
-/// docs/mode-protocol.md §15, plan 5b (Q6): marks live by path for the
+/// The wiki's Search page, "Marks in a hit list": marks live by path for the
 /// recursive-search chain. Listing marks carry into the recursive search;
 /// marks survive query changes and count as hidden while the list does not
 /// show them ("N marked, M hidden"); copy acts on hidden marks too; an empty
@@ -1026,8 +1026,8 @@ fn recursive_marks() {
 // ---------------------------------------------------------------------------
 // recursive_steps
 
-/// docs/mode-protocol.md §14, §15, Q7 + Q8 (plan 5c): one stack of line
-/// steps for search and recursive. A folder entered from the line
+/// The wiki's Search page, the search line and "Recursive search": one stack
+/// of line steps for search and recursive. A folder entered from the line
 /// (`search.enter`, `recursive.enter`) and the `//` edge are steps;
 /// `BackSpace` on the empty line takes back the last one, and with none left
 /// does nothing. A failed way back keeps its step. Closing the line while
@@ -1277,9 +1277,9 @@ fn recursive_steps() {
 // ---------------------------------------------------------------------------
 // recursive_zoxide
 
-/// Plan 6 of docs/plans/recursive-search.md (§15 "Sources", DESIGN.md's one
-/// exception): zoxide's folders below the root come first in a recursive
-/// search, once each; a deleted folder or one outside the root never shows.
+/// The wiki's Search page, "zoxide": zoxide's folders below the root come
+/// first in a recursive search, once each; a deleted folder or one outside
+/// the root never shows.
 /// A slow zoxide (also one waiting for its slot, held by the `zoxide` gate)
 /// is cut at the phase's deadline and a failing one is reported — the walk's
 /// hits show either way; an absent one is silent. `[zoxide] add` (off by
@@ -1620,8 +1620,8 @@ fn window_sockets(root: &Path) -> Result<BTreeSet<PathBuf>> {
     Ok(found)
 }
 
-/// docs/mode-protocol.md §15, the search hit view after operations: only
-/// confirmed changes fold into a shown search hit view — a hit trashed,
+/// The wiki's Search page, "Recursive search", the hit view after operations:
+/// only confirmed changes fold into a shown search hit view — a hit trashed,
 /// deleted or moved away leaves the list and the marks; undoing that very
 /// operation brings it back at its old place, unmarked; a rename keeps the
 /// row under its new name (a folder rename carries the hits below it); a new
@@ -2068,7 +2068,8 @@ fn recursive_fold_hidden() {
 }
 
 /// When the cursor's file vanishes, the cursor lands on the first remaining
-/// row after it, else on the last one before it (DESIGN.md "Selection"):
+/// row after it, else on the last one before it (the wiki's Selection and
+/// Marks page, "When files change"):
 /// past a marked block the cursor's operation took along, at the end of the
 /// list, and for a file removed outside Drake.
 fn check_vanish_landing(b: &mut Bindings) -> Result<()> {
@@ -2130,11 +2131,11 @@ fn vanish_landing() {
 // ---------------------------------------------------------------------------
 // trash_watchdog
 
-/// docs/plans/trash-watchdog.md §10: a trash child held after `go` stalls,
-/// is killed and checked; the dialog offers Retry and Delete permanently;
-/// the trashed part is one undo entry; the not-trashed files are marked
-/// again in the same listing unless the user changed the marks; a cancel
-/// stops at the next file. Each case on a fresh folder.
+/// The wiki's File Operation Engine page, trash batches: a trash child held
+/// after `go` stalls, is killed and checked; the dialog offers Retry and
+/// Delete permanently; the trashed part is one undo entry; the not-trashed
+/// files are marked again in the same listing unless the user changed the
+/// marks; a cancel stops at the next file. Each case on a fresh folder.
 #[allow(clippy::too_many_lines)]
 fn check_trash_watchdog(b: &mut Bindings) -> Result<()> {
     let wid = b.window_id()?;
@@ -3126,8 +3127,8 @@ fn f3_twice() -> Result<()> {
     Ok(())
 }
 
-/// docs/focus-protocol.md "Two kinds of rebuild": a navigation the user
-/// asked for homes focus to the file view — from the path bar (Enter), a
+/// The wiki's Focus protocol page, "Two kinds of rebuild": a navigation the
+/// user asked for homes focus to the file view — from the path bar (Enter), a
 /// sidebar click and a sidebar Return alike. A hidden sidebar is no focus
 /// target: Ctrl+Left and the region ring pass it, as they pass a closed
 /// preview.
@@ -3608,11 +3609,11 @@ fn no_header(text: &str, what: &str) -> Result<()> {
     )
 }
 
-/// docs/focus-protocol.md "A closing field hands focus on" and "Late
-/// landings", docs/mode-protocol.md §15 "Restoring": Escape over the hit
-/// view hands focus from the line to the file view before the line closes
-/// (never the header), and the root's rows come back from the kept listing
-/// without reading the folder. While a listing is held before it applies,
+/// The wiki's Focus protocol page, "A closing field hands focus on" and
+/// "Late landings": Escape over the hit view hands focus from the line to the
+/// file view before the line closes (never the header), and the root's rows
+/// come back from the kept listing without reading the folder. While a
+/// listing is held before it applies,
 /// the file view keeps focus; focus moved to the sidebar meanwhile stays
 /// there when the listing lands (the cursor still goes to its file). A file
 /// created while the search hit view covered the folder appears after the
@@ -3822,9 +3823,9 @@ fn recursive_cancel_focus_shallow() {
     );
 }
 
-/// docs/focus-protocol.md "Late landings": a new folder's name editor opens
-/// once the create's refresh lands. When the user opened a menu in the
-/// meantime, the menu keeps focus and no editor opens; the cursor goes to
+/// The wiki's Focus protocol page, "Late landings": a new folder's name
+/// editor opens once the create's refresh lands. When the user opened a menu
+/// in the meantime, the menu keeps focus and no editor opens; the cursor goes to
 /// the new folder. The create's listing is held (`listing-hold`) so the menu
 /// is open when it lands.
 fn check_late_rename(b: &mut Bindings) -> Result<()> {

@@ -29,15 +29,17 @@ git clone https://github.com/DrakeFM/drake.wiki.git ../drake.wiki
 
 Read its design and architecture overview before changing behavior, and the
 protocol page of the area you work in (focus, modes, bindings, popups, previews,
-file engine). Its contributing pages cover validation, performance measurement
-and the dependency inventory.
+file engine). Its contributing pages cover validation and performance
+measurement; its Install page lists the dependencies.
 
 Documentation sometimes lags the code. Check the actual code and Cargo features
 before claiming a feature is built or missing, and correct the page that is wrong.
 
 ## Code map
 
-A Cargo workspace of five crates under `crates/` builds four binaries:
+A Cargo workspace of seven crates under `crates/`. Five of them make up Drake
+and build its four binaries; `drake-wayland-tests` holds the real-Wayland
+suites and `xtask` the repository tasks (see "Build, run, and validate"):
 
 - `drake` (`crates/drake`): GUI and CLI, with the `gui` feature.
 - `drake-fsio` (`crates/drake-fsio`): slim, GTK-free host of the killable helper
@@ -133,8 +135,10 @@ freed.
 ### Keyboard, focus and bindings
 
 Focus has two levels: Ctrl+Tab/F6 cycles regions; Tab cycles and wraps within
-the current region through `focus::contain_tab`. Read the focus protocol before
-changing input handling, including capture/bubble propagation phases.
+the current region through `focus::step_focus_within`, and
+`focus::contain_modal_focus` keeps Tab and the arrow keys inside a modal dialog.
+Read the focus protocol before changing input handling, including capture/bubble
+propagation phases.
 
 Keyboard-driven header controls remain focusable and participate in their
 region's Tab order. Pointer-only chrome opts out: window min/max/close,
@@ -168,8 +172,8 @@ Bindings:
 
 ### Dependencies and visuals
 
-Update the wiki's dependency inventory and the README's install section in the
-same change whenever external dependencies change. This includes native-library
+Update the wiki's Install page and the README's install section in the same
+change whenever external dependencies change. This includes native-library
 crates, subprocess tools, runtime plugin probes, codecs, and loaders required by
 newly registered preview formats.
 
@@ -259,9 +263,10 @@ dependency policy. Do not
 claim a gate passes merely because it is documented.
 
 `cargo xtask test-wayland` runs the ignored tests of `drake-wayland-tests` one
-at a time in a private headless Sway. It needs `sway`, `wtype`, `wlrctl`, `grim`,
-`gdbus` (glib2), `fusermount3` (fuse3) and `/dev/fuse`; it refuses to start
-without them. `cargo xtask test` never needs a compositor.
+at a time in a private headless Sway. It needs `sway`, `swaymsg` (sway), `wtype`,
+`wlrctl`, `grim`, `gdbus` (glib2), `fusermount3` (fuse3), `wl-paste`
+(wl-clipboard) and `/dev/fuse`; it refuses to start without them.
+`cargo xtask test` never needs a compositor.
 
 GUI regression tests must exercise the real entry point and lifecycle, not just
 an isolated helper. Cover first entry, repeated switches and relevant resize,
@@ -287,7 +292,7 @@ record provenance and license, pin a version and verify checksums; keep large
 files out of git. Include adversarial inputs relevant to the change.
 
 For hot-path changes, measure before and after in release on a stated fixture,
-and update `perf/scorecard.toml` when a tracked result changes. Distinguish
+and record the numbers as the wiki's Performance page describes. Distinguish
 command-handler time, worst main-loop turn, completion time and presentation
 latency. 16 ms is the perception threshold, not a gate: a turn between 16 and
 about 32 ms does not block a change; it becomes a follow-up.
