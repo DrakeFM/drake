@@ -21,11 +21,25 @@ impl MarkSet {
         if self.by_path.contains_key(&path) {
             return false;
         }
+        if self.next == u64::MAX {
+            self.renumber();
+        }
         let seq = self.next;
         self.next = self.next.saturating_add(1);
         self.order.insert(seq, path.clone());
         self.by_path.insert(path, seq);
         true
+    }
+
+    /// Numbers the marks 0, 1, … in their order again, so the sequence has room
+    /// for the next mark: at most `len` numbers are in use, far below the end.
+    fn renumber(&mut self) {
+        let order = std::mem::take(&mut self.order);
+        for (seq, path) in (0u64..).zip(order.into_values()) {
+            self.by_path.insert(path.clone(), seq);
+            self.order.insert(seq, path);
+        }
+        self.next = u64::try_from(self.order.len()).unwrap_or(u64::MAX);
     }
 
     pub fn remove(&mut self, path: &Path) -> bool {
@@ -66,6 +80,26 @@ mod tests {
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
+    }
+
+    /// At the end of the sequence numbers a new mark still goes last and no
+    /// earlier mark loses its place or its entry.
+    #[test]
+    fn the_last_sequence_number_overwrites_no_mark() {
+        let mut m = MarkSet::from_paths([p("/r/a")]);
+        m.next = u64::MAX;
+        assert!(m.insert(p("/r/b")));
+        assert!(m.insert(p("/r/c")));
+        assert_eq!(
+            m.iter().cloned().collect::<Vec<_>>(),
+            [p("/r/a"), p("/r/b"), p("/r/c")]
+        );
+        assert_eq!(m.len(), 3);
+        assert!(m.remove(Path::new("/r/b")));
+        assert_eq!(
+            m.iter().cloned().collect::<Vec<_>>(),
+            [p("/r/a"), p("/r/c")]
+        );
     }
 
     #[test]
