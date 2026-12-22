@@ -240,6 +240,7 @@ impl DrakeWindow {
                 Self::content_type_of(&paths[..paths.len().min(1)]).as_deref(),
             );
             win.dispatch(Command::SetSelection {
+                tab: None,
                 window_id: win.window_id(),
                 paths,
             });
@@ -459,6 +460,7 @@ impl DrakeWindow {
                 }
 
                 win.dispatch(Command::SetSelection {
+                    tab: None,
                     window_id: win.window_id(),
                     paths: win.selected_paths(),
                 });

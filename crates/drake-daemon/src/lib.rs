@@ -590,7 +590,13 @@ mod tests {
         let dir = scratch("unreachable");
         let state = DaemonState::new();
         let id = block(state.register(10, 1, dir.join("gone.sock"), None));
-        let result = block(state.dispatch_to_window(id, Command::Refresh { window_id: id }));
+        let result = block(state.dispatch_to_window(
+            id,
+            Command::Refresh {
+                window_id: id,
+                tab: None,
+            },
+        ));
         assert!(matches!(result, CommandResult::Error { .. }));
         assert!(block(state.list()).is_empty());
     }
@@ -644,6 +650,17 @@ mod tests {
             clipboard: None,
             shelf: Vec::new(),
             mode: "shallow".into(),
+            tab: 4,
+            focused_pane: drake_core::state::PaneRole::Secondary,
+            panes: vec![drake_core::state::PaneView {
+                role: drake_core::state::PaneRole::Primary,
+                active_tab: 4,
+                tabs: vec![drake_core::state::TabInfo {
+                    id: 4,
+                    cwd: PathBuf::from("/x"),
+                    home: drake_core::state::PaneRole::Secondary,
+                }],
+            }],
         };
         std::thread::spawn(move || {
             use std::io::{BufRead, Write};
@@ -686,13 +703,54 @@ mod tests {
         let sock = dir.join("w.sock");
         let server = fake_window(&sock, 7, dir.to_path_buf());
         let public = block(state.register(10, 7, sock, None));
-        let result =
-            block(state.dispatch_to_window(public, Command::Snapshot { window_id: public }));
+        let result = block(state.dispatch_to_window(
+            public,
+            Command::Snapshot {
+                window_id: public,
+                tab: None,
+            },
+        ));
         let _ = server.join();
         match result {
-            CommandResult::State { snapshot } => assert_eq!(snapshot.window_id, public),
+            CommandResult::State { snapshot } => {
+                assert_eq!(snapshot.window_id, public);
+                assert_eq!(
+                    (snapshot.tab, snapshot.focused_pane, snapshot.panes.len()),
+                    (4, drake_core::state::PaneRole::Secondary, 1),
+                    "the panes and tabs pass through unchanged"
+                );
+            }
             other => panic!("expected a snapshot, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_named_tab_reaches_the_window_unchanged() {
+        let dir = scratch("tab");
+        let state = DaemonState::new();
+        let sock = dir.join("w.sock");
+        let server = fake_window(&sock, 7, dir.to_path_buf());
+        let public = block(state.register(10, 7, sock, None));
+        let _ = block(state.dispatch_to_window(
+            public,
+            Command::SetView {
+                window_id: public,
+                kind: drake_core::command::ViewKind::Thumb,
+                tab: Some(9),
+            },
+        ));
+        let got = server.join().expect("fake window").expect("a command");
+        assert!(
+            matches!(
+                got,
+                Command::SetView {
+                    window_id: 7,
+                    tab: Some(9),
+                    ..
+                }
+            ),
+            "{got:?}"
+        );
     }
 
     #[test]
@@ -783,7 +841,10 @@ mod tests {
                 std::time::Duration::from_secs(2),
                 send_window_cmd_within(
                     &sock,
-                    &Command::Snapshot { window_id: 1 },
+                    &Command::Snapshot {
+                        window_id: 1,
+                        tab: None,
+                    },
                     std::time::Duration::from_millis(100),
                     1 << 20,
                 ),

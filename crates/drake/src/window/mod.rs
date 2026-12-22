@@ -38,6 +38,7 @@ mod width_probe;
 
 mod imp;
 mod pane;
+mod tab_address;
 mod tab_stack;
 mod tabs;
 
@@ -803,13 +804,29 @@ impl DrakeWindow {
             .expect("WindowCore not initialised")
     }
 
+    /// Runs `cmd` for the tab it names, else for the tab code acts on (the
+    /// focused pane's active tab outside a tab-bound handler). A named tab
+    /// that is not open fails the command.
     fn dispatch(&self, cmd: Command) -> CommandResult {
         if self.imp().closed.get() {
             return CommandResult::error("window closed");
         }
+        match cmd.tab() {
+            Some(id) => match self.addressed_tab(id) {
+                Ok(tab) => self.with_tab(&tab, || self.dispatch_acting(cmd)),
+                Err(refused) => CommandResult::error(refused),
+            },
+            None => self.dispatch_acting(cmd),
+        }
+    }
+
+    fn dispatch_acting(&self, cmd: Command) -> CommandResult {
         if let Command::Navigate { path, .. } = cmd {
             self.navigate(path);
             return CommandResult::Ok;
+        }
+        if let Command::Snapshot { .. } = cmd {
+            return self.state_view(&self.imp().tab());
         }
         if !matches!(
             cmd,
@@ -1184,8 +1201,16 @@ impl DrakeWindow {
                     continue;
                 }
                 let result = match cmd {
-                    Command::Navigate { path, .. } => {
-                        win.navigate_request(&path, NavIntent::Push, Some(reply));
+                    Command::Navigate { path, tab, .. } => {
+                        match tab.map(|id| win.addressed_tab(id)).transpose() {
+                            Ok(Some(tab)) => win.with_tab(&tab, || {
+                                win.navigate_request(&path, NavIntent::Push, Some(reply));
+                            }),
+                            Ok(None) => win.navigate_request(&path, NavIntent::Push, Some(reply)),
+                            Err(refused) => {
+                                let _ = reply.send(CommandResult::error(refused));
+                            }
+                        }
                         continue;
                     }
                     Command::CloseWindow { .. } => {
@@ -1196,8 +1221,9 @@ impl DrakeWindow {
                         window_id,
                         action,
                         character,
+                        tab,
                     } => {
-                        win.run_named_action(window_id, &action, character, reply);
+                        win.run_named_action(window_id, &action, character, tab, reply);
                         continue;
                     }
                     other => win.dispatch(other),
@@ -2825,6 +2851,7 @@ impl DrakeWindow {
         let started = glib::monotonic_time();
         self.apply_view(next);
         self.dispatch(Command::SetView {
+            tab: None,
             window_id: self.window_id(),
             kind: to_core_view(next),
         });
@@ -2838,6 +2865,7 @@ impl DrakeWindow {
         tracing::info!(on, reason, "flat: switch");
         self.imp().tab().flat_view.set(on);
         self.dispatch(Command::SetFlatView {
+            tab: None,
             window_id: self.window_id(),
             on,
         });
@@ -4014,6 +4042,7 @@ impl DrakeWindow {
 
     pub fn set_view(&self, kind: ViewKind) {
         self.dispatch(Command::SetView {
+            tab: None,
             window_id: self.window_id(),
             kind: to_core_view(kind),
         });
@@ -4025,6 +4054,7 @@ impl DrakeWindow {
             self.focus_active_view(i);
         }
         self.dispatch(Command::FocusFile {
+            tab: None,
             window_id: self.window_id(),
             path: path.to_path_buf(),
         });
@@ -6394,6 +6424,7 @@ impl DrakeWindow {
 
     fn refresh_status_total(&self) {
         self.dispatch(Command::SetSelection {
+            tab: None,
             window_id: self.window_id(),
             paths: self.selected_paths(),
         });
@@ -6551,6 +6582,7 @@ impl DrakeWindow {
             };
             win.imp().tab().refresh_pending.set(false);
             win.dispatch(Command::Refresh {
+                tab: None,
                 window_id: win.window_id(),
             });
         });

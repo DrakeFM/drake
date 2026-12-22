@@ -152,25 +152,49 @@ pub enum Command {
         path: PathBuf,
         #[serde(default)]
         already_resolved: bool,
+        /// The tab the command acts on; without one, the focused pane's
+        /// active tab. A tab that is not open fails the command.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<u64>,
     },
     SetView {
         window_id: u32,
         kind: ViewKind,
+        /// The tab the command acts on; without one, the focused pane's
+        /// active tab. A tab that is not open fails the command.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<u64>,
     },
     SetFlatView {
         window_id: u32,
         on: bool,
+        /// The tab the command acts on; without one, the focused pane's
+        /// active tab. A tab that is not open fails the command.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<u64>,
     },
     FocusFile {
         window_id: u32,
         path: PathBuf,
+        /// The tab the command acts on; without one, the focused pane's
+        /// active tab. A tab that is not open fails the command.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<u64>,
     },
     SetSelection {
         window_id: u32,
         paths: Vec<PathBuf>,
+        /// The tab the command acts on; without one, the focused pane's
+        /// active tab. A tab that is not open fails the command.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<u64>,
     },
     Refresh {
         window_id: u32,
+        /// The tab the command acts on; without one, the focused pane's
+        /// active tab. A tab that is not open fails the command.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<u64>,
     },
 
     OpenWindow {
@@ -185,6 +209,10 @@ pub enum Command {
         action: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         character: Option<char>,
+        /// The tab the command acts on; without one, the focused pane's
+        /// active tab. A tab that is not open fails the command.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<u64>,
     },
 
     ModeTransition {
@@ -209,6 +237,10 @@ pub enum Command {
 
     Snapshot {
         window_id: u32,
+        /// The tab the command acts on; without one, the focused pane's
+        /// active tab. A tab that is not open fails the command.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<u64>,
     },
     UndoHistory {
         window_id: u32,
@@ -257,6 +289,22 @@ impl Command {
             | Self::CreateUnique { .. }
             | Self::Delete { .. }
             | Self::OpenWindow { .. } => None,
+        }
+    }
+
+    /// The tab the command names; `None` for a command that names none,
+    /// which acts on the focused pane's active tab when it acts on a tab.
+    pub fn tab(&self) -> Option<u64> {
+        match self {
+            Self::Navigate { tab, .. }
+            | Self::SetView { tab, .. }
+            | Self::SetFlatView { tab, .. }
+            | Self::FocusFile { tab, .. }
+            | Self::SetSelection { tab, .. }
+            | Self::Refresh { tab, .. }
+            | Self::Action { tab, .. }
+            | Self::Snapshot { tab, .. } => *tab,
+            _ => None,
         }
     }
 
@@ -343,6 +391,7 @@ mod tests {
             window_id: 9,
             action: "view.mode".into(),
             character: None,
+            tab: None,
         };
         action.set_window_id(3);
         assert_eq!(action.window_id(), Some(3));
@@ -368,6 +417,40 @@ mod tests {
         }
         let undo: Command = serde_json::from_str(r#"{"op":"undo","window_id":2}"#).unwrap();
         assert_eq!(undo.window_id(), Some(2));
+    }
+
+    #[test]
+    fn a_tab_is_optional_and_kept_through_the_window_rewrite() {
+        let plain: Command =
+            serde_json::from_str(r#"{"op":"navigate","window_id":2,"path":"/x"}"#).unwrap();
+        assert_eq!(plain.tab(), None);
+        let mut named: Command =
+            serde_json::from_str(r#"{"op":"set_view","window_id":2,"kind":"thumb","tab":17}"#)
+                .unwrap();
+        named.set_window_id(5);
+        assert_eq!((named.window_id(), named.tab()), (Some(5), Some(17)));
+        let json = serde_json::to_string(&named).unwrap();
+        assert!(json.contains(r#""tab":17"#), "{json}");
+        let unnamed = serde_json::to_string(&Command::Snapshot {
+            window_id: 2,
+            tab: None,
+        })
+        .unwrap();
+        assert!(!unnamed.contains("tab"), "{unnamed}");
+    }
+
+    #[test]
+    fn a_tab_that_is_no_id_is_refused() {
+        for json in [
+            r#"{"op":"refresh","window_id":2,"tab":-1}"#,
+            r#"{"op":"refresh","window_id":2,"tab":"3"}"#,
+            r#"{"op":"refresh","window_id":2,"tab":1.5}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Command>(json).is_err(),
+                "{json} parsed"
+            );
+        }
     }
 
     #[test]

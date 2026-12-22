@@ -200,6 +200,7 @@ impl DrakeWindow {
         self.imp().tab().recursive.borrow_mut().marks = Some(MarkSet::from_paths(shown));
         tracing::debug!(target: "drake::recursive", why, hidden, "recursive: hidden marks replaced");
         self.dispatch(Command::SetSelection {
+            tab: None,
             window_id: self.window_id(),
             paths: self.selected_paths(),
         });
@@ -226,6 +227,7 @@ impl DrakeWindow {
         }
         // Hidden marks have no row, so clearing them emits no selection signal.
         self.dispatch(Command::SetSelection {
+            tab: None,
             window_id: self.window_id(),
             paths: self.selected_paths(),
         });
@@ -1003,6 +1005,7 @@ impl DrakeWindow {
         };
         self.recursive_show_marks();
         self.dispatch(Command::SetSelection {
+            tab: None,
             window_id: self.window_id(),
             paths: self.selected_paths(),
         });
@@ -1077,6 +1080,7 @@ impl DrakeWindow {
             *self.imp().tab().recursive.borrow_mut() = RecursiveState::default();
         } else {
             self.dispatch(Command::SetSelection {
+                tab: None,
                 window_id: self.window_id(),
                 paths: self.selected_paths(),
             });
@@ -1764,6 +1768,7 @@ impl DrakeWindow {
             f.hits = rows;
         }
         win.dispatch(crate::core::Command::SetSelection {
+            tab: None,
             window_id: win.window_id(),
             paths: win.selected_paths(),
         });

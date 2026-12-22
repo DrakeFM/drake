@@ -153,6 +153,7 @@ mod lifecycle {
                     CoreCommand::SetSelection {
                         window_id: 0,
                         paths: vec![self.root.join("unrelated")],
+                        tab: None,
                     }
                 ),
                 CommandResult::Ok

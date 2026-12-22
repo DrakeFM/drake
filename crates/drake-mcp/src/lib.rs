@@ -117,7 +117,14 @@ impl DrakeServer {
     }
 
     async fn window_cwd(&self, window_id: u32) -> Result<PathBuf, String> {
-        match self.manager.dispatch(Command::Snapshot { window_id }).await {
+        match self
+            .manager
+            .dispatch(Command::Snapshot {
+                window_id,
+                tab: None,
+            })
+            .await
+        {
             CommandResult::State { snapshot } => Ok(snapshot.cwd),
             CommandResult::Error { message } => Err(message),
             _ => Err("snapshot did not return state".into()),
@@ -215,7 +222,10 @@ impl DrakeServer {
         for id in ids {
             let line = match self
                 .manager
-                .dispatch(Command::Snapshot { window_id: id })
+                .dispatch(Command::Snapshot {
+                    window_id: id,
+                    tab: None,
+                })
                 .await
             {
                 CommandResult::State { snapshot } => {
@@ -252,7 +262,13 @@ impl DrakeServer {
             Ok(id) => id,
             Err(e) => return format!("error: {e}"),
         };
-        match self.run(Command::Snapshot { window_id }).await {
+        match self
+            .run(Command::Snapshot {
+                window_id,
+                tab: None,
+            })
+            .await
+        {
             Ok(r) => format_result(&r),
             Err(e) => format!("error: {e}"),
         }
@@ -286,6 +302,7 @@ impl DrakeServer {
                 window_id: wid,
                 path: path.clone(),
                 already_resolved: false,
+                tab: None,
             })
             .await
         {
@@ -309,6 +326,7 @@ impl DrakeServer {
             .run(Command::SetView {
                 window_id: wid,
                 kind,
+                tab: None,
             })
             .await
         {
@@ -331,6 +349,7 @@ impl DrakeServer {
             .run(Command::FocusFile {
                 window_id: wid,
                 path,
+                tab: None,
             })
             .await
         {

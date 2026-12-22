@@ -696,3 +696,202 @@ fn split_close_and_reopen_across_panes() {
         b.run.record("split-close", json!({"panes": p}))
     });
 }
+
+/// The window socket's snapshot of a tab, or of the focused pane's active
+/// tab when `tab` is `None`; the raw reply.
+fn snapshot(b: &mut Bindings, window: &Value, tab: Option<u64>) -> Result<Value> {
+    let mut values = json!({"window_id": window});
+    if let Some(tab) = tab {
+        values["tab"] = tab.into();
+    }
+    b.run.command("snapshot", values)
+}
+
+fn state_of(b: &mut Bindings, window: &Value, tab: Option<u64>) -> Result<Value> {
+    let reply = snapshot(b, window, tab)?;
+    require(reply["result"] == "state", format!("a state: {reply}"))?;
+    Ok(reply["snapshot"].clone())
+}
+
+fn refused(reply: &Value, message: &str) -> Result<()> {
+    require(
+        reply["result"] == "error" && reply["message"] == message,
+        format!("refused with {message:?}: {reply}"),
+    )
+}
+
+/// Commands over the window socket address tabs by id: the snapshot lists
+/// both panes with their tabs, homes and shown tabs and names the tab it
+/// describes; a background tab of the unfocused pane navigates, changes its
+/// view and closes by id without the focused pane moving; a closed id and an
+/// unknown id fail and never reach another tab; an action that acts where
+/// focus is takes no tab; a focus change shows in the snapshot's tab and
+/// focused pane; a move by id routes through the tab's own pane.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_tabs_addressed_over_the_window_socket() {
+    session("split_address", "shallow", |b| {
+        let a = b.run.a.clone();
+        let dest = b.run.dest.clone();
+        b.run.goto(&a)?;
+        b.focus_file_view()?;
+        chord(&["ctrl"], "t")?;
+        b.settle("two tabs in the primary, both listed", |b| {
+            let p = panes(b)?;
+            Ok(ids(&p, "primary").len() == 2
+                && p["primary"]["tabs"][1]["path"] == text(&a).as_str())
+        })?;
+        let p = panes(b)?;
+        let background = ids(&p, "primary")[0];
+        let primary_active = active_id(&p, "primary").unwrap_or_default();
+        chord(&["ctrl"], "p")?;
+        b.settle("split, the secondary focused and listed", |b| {
+            let p = panes(b)?;
+            Ok(truthy(&p["split"])
+                && p["focused"] == "Secondary"
+                && p["secondary"]["tabs"][0]["path"] == text(&a).as_str())
+        })?;
+        let p = panes(b)?;
+        let secondary = active_id(&p, "secondary").unwrap_or_default();
+        let window = b.run.window_id()?;
+
+        let s = state_of(b, &window, None)?;
+        let tab_ids = |pane: &Value| -> Vec<u64> {
+            pane["tabs"].as_array().map_or_else(Vec::new, |t| {
+                t.iter().filter_map(|t| t["id"].as_u64()).collect()
+            })
+        };
+        require(
+            s["focused_pane"] == "secondary" && s["tab"] == secondary,
+            format!("the snapshot names the focused pane and its tab: {s}"),
+        )?;
+        require(
+            s["panes"].as_array().map_or(0, Vec::len) == 2
+                && s["panes"][0]["role"] == "primary"
+                && s["panes"][0]["active_tab"] == primary_active
+                && tab_ids(&s["panes"][0]) == ids(&p, "primary")
+                && s["panes"][0]["tabs"][0]["home"] == "primary"
+                && s["panes"][0]["tabs"][0]["cwd"] == text(&a).as_str()
+                && s["panes"][1]["role"] == "secondary"
+                && tab_ids(&s["panes"][1]) == vec![secondary]
+                && s["panes"][1]["tabs"][0]["home"] == "secondary",
+            format!("the snapshot lists both panes and their tabs: {s}"),
+        )?;
+
+        let reply = b.run.command(
+            "navigate",
+            json!({"window_id": window, "path": text(&dest), "tab": background}),
+        )?;
+        require(reply["result"] == "ok", format!("navigate by id: {reply}"))?;
+        b.settle("the background tab lists its new folder", |b| {
+            Ok(panes(b)?["primary"]["tabs"][0]["path"] == text(&dest).as_str())
+        })?;
+        let p = panes(b)?;
+        require(
+            p["focused"] == "Secondary" && active_id(&p, "primary") == Some(primary_active),
+            format!("the focused pane and the shown tabs stay: {p}"),
+        )?;
+        let shown = state_of(b, &window, None)?;
+        require(
+            shown["tab"] == secondary && shown["cwd"] == text(&a).as_str(),
+            format!("the snapshot without a tab stays on the focused pane's: {shown}"),
+        )?;
+        require(
+            state_of(b, &window, Some(background))?["cwd"] == text(&dest).as_str(),
+            "the snapshot of the named tab shows its folder",
+        )?;
+
+        let reply = b.run.command(
+            "set_view",
+            json!({"window_id": window, "kind": "thumb", "tab": primary_active}),
+        )?;
+        require(reply["result"] == "ok", format!("set_view by id: {reply}"))?;
+        require(
+            state_of(b, &window, Some(primary_active))?["view"] == "thumb"
+                && state_of(b, &window, None)?["view"] == "detail",
+            "only the named tab changes its view",
+        )?;
+
+        let reply = b.run.command(
+            "action",
+            json!({"window_id": window, "action": "view.hidden", "tab": background}),
+        )?;
+        refused(
+            &reply,
+            "'view.hidden' acts where focus is and takes no tab; nothing was run",
+        )?;
+
+        let reply = b.run.command(
+            "action",
+            json!({"window_id": window, "action": "tab.close", "tab": background}),
+        )?;
+        require(reply["result"] == "ok", format!("tab.close by id: {reply}"))?;
+        b.settle("the named tab closes in its own pane", |b| {
+            let p = panes(b)?;
+            Ok(ids(&p, "primary") == vec![primary_active]
+                && ids(&p, "secondary") == vec![secondary])
+        })?;
+        require(
+            focused(b)? == "Secondary",
+            "closing a tab of the other pane leaves the focused pane",
+        )?;
+        let closed = format!("tab {background} is closed");
+        let reply = b.run.command(
+            "navigate",
+            json!({"window_id": window, "path": text(&a), "tab": background}),
+        )?;
+        refused(&reply, &closed)?;
+        refused(&snapshot(b, &window, Some(background))?, &closed)?;
+        let reply = b.run.command(
+            "set_view",
+            json!({"window_id": window, "kind": "thumb", "tab": background}),
+        )?;
+        refused(&reply, &closed)?;
+        require(
+            state_of(b, &window, None)?["view"] == "detail",
+            "a closed id reaches no other tab",
+        )?;
+        refused(
+            &snapshot(b, &window, Some(999_999))?,
+            "this window has no tab 999999",
+        )?;
+
+        chord(&["shift"], "F6")?;
+        b.settle("focus in the primary", |b| Ok(focused(b)? == "Primary"))?;
+        let s = state_of(b, &window, None)?;
+        require(
+            s["focused_pane"] == "primary"
+                && s["tab"] == primary_active
+                && s["cwd"] == text(&a).as_str()
+                && s["view"] == "thumb",
+            format!("a focus change shows in the snapshot's tab and pane: {s}"),
+        )?;
+        require(
+            b.run.inspect()?["tabs"]["tabs"][0]["view"] == "Thumb",
+            "the window applied the view to the named tab",
+        )?;
+
+        let reply = b.run.command(
+            "action",
+            json!({"window_id": window, "action": "tab.move-left", "tab": secondary}),
+        )?;
+        require(
+            reply["result"] == "ok",
+            format!("tab.move-left by id: {reply}"),
+        )?;
+        b.settle("the secondary's tab moves in, the secondary hides", |b| {
+            let p = panes(b)?;
+            Ok(!truthy(&p["split"]) && ids(&p, "primary") == vec![primary_active, secondary])
+        })?;
+        let reply = b.run.command(
+            "action",
+            json!({"window_id": window, "action": "tab.move-left", "tab": secondary}),
+        )?;
+        refused(
+            &reply,
+            "'tab.move-left' not run: it does not apply right now",
+        )?;
+        let s = state_of(b, &window, None)?;
+        b.run.record("split-address", json!({"snapshot": s}))
+    });
+}

@@ -53,6 +53,9 @@ pub struct WindowCore {
     /// The tab the command being dispatched acts for: its mirror changes and
     /// its events carry it.
     acting_tab: u64,
+    /// The newest closed tabs' ids, so that a command naming one fails as a
+    /// closed tab rather than as no tab of this window.
+    retired_tabs: std::collections::VecDeque<u64>,
     pub clipboard: Option<ClipboardView>,
     pub shelf: Vec<PathBuf>,
     pub shelf_jobs: std::collections::HashMap<Uuid, crate::core::ShelfAfter>,
@@ -78,6 +81,7 @@ impl WindowCore {
             tabs: std::iter::once((tab, TabView::new(cwd))).collect(),
             active_tab: tab,
             acting_tab: tab,
+            retired_tabs: std::collections::VecDeque::new(),
             clipboard: None,
             shelf: Vec::new(),
             shelf_jobs: std::collections::HashMap::new(),
@@ -100,15 +104,26 @@ impl WindowCore {
 
     /// Adds a tab's mirror (a new or a reopened tab).
     pub fn open_tab(&mut self, tab: u64, view: TabView) {
+        self.retired_tabs.retain(|t| *t != tab);
         self.tabs.insert(tab, view);
     }
 
     /// Drops a closed tab's mirror. The shown tab is never dropped: the
     /// window shows another tab before it closes this one.
     pub fn close_tab(&mut self, tab: u64) {
-        if tab != self.active_tab {
-            self.tabs.remove(&tab);
+        if tab != self.active_tab && self.tabs.remove(&tab).is_some() {
+            self.retired_tabs.push_back(tab);
+            let over = self
+                .retired_tabs
+                .len()
+                .saturating_sub(crate::tuning::tabs::RETIRED_IDS_MAX);
+            self.retired_tabs.drain(..over);
         }
+    }
+
+    /// Whether `tab` was a tab of this window that is closed now.
+    pub fn tab_was_closed(&self, tab: u64) -> bool {
+        !self.tabs.contains_key(&tab) && self.retired_tabs.contains(&tab)
     }
 
     /// Makes `tab` the shown tab.
@@ -146,22 +161,38 @@ impl WindowCore {
             .or_insert_with(|| TabView::new(fallback))
     }
 
+    /// The window's state with the shown tab's view. The panes are the
+    /// window's to fill in: the core mirrors tabs, not their panes.
     pub fn snapshot(&self) -> StateView {
         let shown = self
             .tabs
             .get(&self.active_tab)
             .cloned()
             .unwrap_or_else(|| TabView::new(PathBuf::new()));
+        self.state_with(self.active_tab, shown)
+    }
+
+    /// The window's state with tab `tab`'s view; `None` when the core
+    /// mirrors no such tab.
+    pub fn snapshot_of(&self, tab: u64) -> Option<StateView> {
+        let view = self.tabs.get(&tab).cloned()?;
+        Some(self.state_with(tab, view))
+    }
+
+    fn state_with(&self, tab: u64, view: TabView) -> StateView {
         StateView {
             window_id: self.window_id,
-            cwd: shown.cwd,
-            view: shown.view,
-            flat: shown.flat,
-            selection: shown.selection,
+            cwd: view.cwd,
+            view: view.view,
+            flat: view.flat,
+            selection: view.selection,
             undo_depth: self.undo.len(),
             clipboard: self.clipboard.clone(),
             shelf: self.shelf.clone(),
             mode: DRAKE.mode_def(self.mode).name.to_string(),
+            tab,
+            focused_pane: crate::core::state::PaneRole::Primary,
+            panes: Vec::new(),
         }
     }
 
@@ -1597,6 +1628,51 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_names_the_tab_it_describes() {
+        let core = WindowCore::with_tab(0, PathBuf::from("/a"), 1);
+        core.borrow_mut()
+            .open_tab(2, TabView::new(PathBuf::from("/b")));
+        let shown = core.borrow().snapshot();
+        assert_eq!((shown.tab, shown.cwd), (1, PathBuf::from("/a")));
+        let named = core.borrow().snapshot_of(2).expect("tab 2 is open");
+        assert_eq!((named.tab, named.cwd), (2, PathBuf::from("/b")));
+        assert!(core.borrow().snapshot_of(3).is_none(), "no fallback");
+    }
+
+    #[test]
+    fn a_closed_tab_is_known_as_closed_until_it_reopens() {
+        let core = WindowCore::with_tab(0, PathBuf::from("/a"), 1);
+        core.borrow_mut()
+            .open_tab(2, TabView::new(PathBuf::from("/b")));
+        assert!(!core.borrow().tab_was_closed(2), "an open tab");
+        assert!(!core.borrow().tab_was_closed(9), "never a tab here");
+        core.borrow_mut().close_tab(2);
+        assert!(core.borrow().tab_was_closed(2));
+        core.borrow_mut()
+            .open_tab(2, TabView::new(PathBuf::from("/b")));
+        assert!(!core.borrow().tab_was_closed(2), "reopened");
+        core.borrow_mut().close_tab(1);
+        assert!(
+            !core.borrow().tab_was_closed(1),
+            "the shown tab's mirror stays"
+        );
+    }
+
+    #[test]
+    fn only_the_newest_closed_ids_are_remembered() {
+        let max = crate::tuning::tabs::RETIRED_IDS_MAX as u64;
+        let core = WindowCore::with_tab(0, PathBuf::from("/a"), 1);
+        for id in 2..=max + 2 {
+            core.borrow_mut()
+                .open_tab(id, TabView::new(PathBuf::from("/b")));
+            core.borrow_mut().close_tab(id);
+        }
+        assert!(!core.borrow().tab_was_closed(2), "the oldest is dropped");
+        assert!(core.borrow().tab_was_closed(3));
+        assert!(core.borrow().tab_was_closed(max + 2));
+    }
+
+    #[test]
     fn mode_transitions_follow_the_table() {
         let core = WindowCore::new(0, PathBuf::from("/tmp"));
         let mut rx = core.borrow().subscribe();
@@ -1678,6 +1754,7 @@ mod tests {
         let res = dispatch(
             &core,
             Command::Navigate {
+                tab: None,
                 window_id: 0,
                 path: nonexistent_dir(),
                 already_resolved: false,
@@ -1700,6 +1777,7 @@ mod tests {
         let forged = dispatch(
             &core,
             Command::Navigate {
+                tab: None,
                 window_id: 0,
                 path: nonexistent_dir(),
                 already_resolved: true,

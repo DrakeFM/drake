@@ -896,13 +896,34 @@ impl DrakeWindow {
         window_id: u32,
         action: &str,
         character: Option<char>,
+        tab: Option<u64>,
         reply: tokio::sync::oneshot::Sender<CommandResult>,
     ) {
+        let tab = match tab {
+            None => None,
+            Some(_) if !super::tab_address::action_takes_tab(action) => {
+                let _ = reply.send(CommandResult::error(if DRAKE.action(action).is_ok() {
+                    strings::msg_action_takes_no_tab(action)
+                } else {
+                    strings::msg_action_unknown(action)
+                }));
+                return;
+            }
+            Some(id) => match self.addressed_tab(id) {
+                Ok(tab) => Some(tab),
+                Err(refused) => {
+                    let _ = reply.send(CommandResult::error(refused));
+                    return;
+                }
+            },
+        };
         let outcome = self.prepare_named_action(window_id, action, character);
         let result = match outcome {
             Err(result) => result,
             Ok(Outcome::Run { hit, .. }) => {
-                let done = if let Some(c) = character {
+                let done = if let Some(tab) = &tab {
+                    self.run_tab_action(action, tab)
+                } else if let Some(c) = character {
                     self.run_printable_action(hit.scope, c)
                 } else if hit.scope == Catalogue::ROOT {
                     self.run_action(hit)
@@ -914,6 +935,9 @@ impl DrakeWindow {
                 } else {
                     CommandResult::error(strings::msg_action_not_applicable(action))
                 }
+            }
+            Ok(Outcome::Attempt { .. }) if tab.is_some() => {
+                CommandResult::error(strings::msg_action_not_applicable(action))
             }
             Ok(Outcome::Attempt { request, hit, .. }) => {
                 let weak = self.downgrade();

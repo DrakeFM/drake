@@ -80,6 +80,7 @@ bookmark_lock_wait = { type = "ms", value = 2000, doc = "How long a bookmark hel
 max_px = { type = "i32", value = 180, doc = "Widest a tab grows; tabs share the strip equally up to this." }
 narrow_px = { type = "i32", value = 96, doc = "Below this width a tab other than the active one shows no close button." }
 closed_max = { type = "usize", value = 20, doc = "Closed tabs a window keeps for reopening; the oldest is dropped beyond this." }
+retired_ids_max = { type = "usize", value = 4096, doc = "Closed tab ids a window remembers so that a command naming one fails with \"tab closed\"; an older id fails as no tab of the window." }
 unfold_slack_px = { type = "i32", value = 64, doc = "How much wider than two panes need the row must be before a folded secondary pane comes back." }
 fold_stable_frames = { type = "u32", value = 3, doc = "Frames the widths must stay unchanged before a pane or the preview folds or comes back." }
 

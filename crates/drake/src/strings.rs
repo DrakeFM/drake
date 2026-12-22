@@ -25,6 +25,18 @@ pub const LBL_MENU_OPEN_TERMINAL: &str = "Open in Terminal";
 pub const LBL_MENU_OPEN_IN_NEW_TAB: &str = "Open in New Tab";
 pub const LBL_TAB_NEW: &str = "New tab";
 pub const MSG_TAB_CLOSED: &str = "the tab is closed";
+
+pub fn msg_tab_closed(id: u64) -> String {
+    format!("tab {id} is closed")
+}
+
+pub fn msg_tab_unknown(id: u64) -> String {
+    format!("this window has no tab {id}")
+}
+
+pub fn msg_action_takes_no_tab(action: &str) -> String {
+    format!("'{action}' acts where focus is and takes no tab; nothing was run")
+}
 pub const LBL_TAB_CLOSE: &str = "Close tab";
 pub const LBL_TAB_MENU_MOVE_OTHER: &str = "Move to Other Pane";
 pub const LBL_TAB_MENU_MOVE_NEW: &str = "Move to New Pane";
