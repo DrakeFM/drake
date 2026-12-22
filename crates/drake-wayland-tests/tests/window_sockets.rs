@@ -2,7 +2,8 @@
 //! cannot remove its `window-<pid>-<token>-<id>.sock`. The next window that
 //! binds its own socket, and the next `draked` start, remove such a socket
 //! once its process is gone and it refuses connections; a live window's
-//! socket stays.
+//! socket stays. A window whose socket path is too long for a Unix socket
+//! says so in its status bar.
 //!
 //! Run it with `cargo xtask test-wayland window_sockets`.
 
@@ -92,6 +93,74 @@ fn orphaned_window_sockets_are_swept() {
         let mut run = Run::new(&root, &binaries)?;
         println!("evidence {}", root.display());
         let outcome = scenario(&mut run);
+        run.stop();
+        finish_evidence(&root, outcome)
+    })();
+    if let Err(error) = outcome {
+        panic!("{error}");
+    }
+}
+
+/// Longest path `bind(2)` takes for a Unix socket: `sun_path` holds 108 bytes
+/// with the terminating NUL.
+const SOCKET_PATH_MAX: usize = 107;
+
+/// A window whose socket path is too long for a Unix socket runs on without
+/// one: it says so in its status bar, and the harness names the cause instead
+/// of timing out.
+fn too_long_scenario(run: &mut Run) -> Result<()> {
+    run.start_daemon()?;
+    let refused = run.start_gui("gui");
+    let Err(error) = refused else {
+        return Err(Error::Assertion(
+            "a window socket path over the limit was bound".into(),
+        ));
+    };
+    require(
+        error.to_string().contains("without its window socket"),
+        format!("the harness names the unbound window socket: {error}"),
+    )?;
+    let validation = run.validation.clone();
+    wait_until(
+        "validation socket",
+        DEFAULT_WAIT,
+        || Ok(validation.exists()),
+    )?;
+    let shown = harness::wait("the status bar names the socket path", DEFAULT_WAIT, || {
+        let status = run.inspect()?["keys"]["status_text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        Ok(status.contains("socket path").then_some(status))
+    })?;
+    run.record("socket-too-long", serde_json::json!({ "status": shown }))
+}
+
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn a_window_socket_path_over_the_limit_is_reported() {
+    let outcome = (|| -> Result<()> {
+        require_wayland()?;
+        let binaries = binaries!()?;
+        let root = evidence_root("drake-window-sockets-")?;
+        // `<deep>/runtime/drake/daemon.sock` still fits; the window's
+        // `window-<pid>-<32 hex>-<id>.sock` beside it does not.
+        let fixed = root.as_os_str().len() + "/runtime/drake/".len();
+        let pad = (SOCKET_PATH_MAX - "daemon.sock".len())
+            .checked_sub(fixed + 1)
+            .filter(|pad| *pad > 0)
+            .ok_or_else(|| {
+                Error::Assertion(format!("evidence root too long: {}", root.display()))
+            })?;
+        let deep = root.join("p".repeat(pad));
+        std::fs::create_dir(&deep)?;
+        let window_len = fixed + pad + 1 + "window-1--1.sock".len() + 32;
+        require(
+            window_len > SOCKET_PATH_MAX,
+            format!("the window socket path would fit: {window_len} bytes"),
+        )?;
+        let mut run = Run::new(&deep, &binaries)?;
+        let outcome = too_long_scenario(&mut run);
         run.stop();
         finish_evidence(&root, outcome)
     })();

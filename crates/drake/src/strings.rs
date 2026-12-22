@@ -1042,6 +1042,17 @@ pub const MSG_BOOKMARKS_UNAVAILABLE: &str =
 
 pub const MSG_BOOKMARKS_TIMED_OUT: &str = "Saving bookmarks timed out; showing what the file holds";
 
+pub fn msg_window_socket_path_too_long(len: usize, max: usize) -> String {
+    format!(
+        "draked cannot reach this window: its socket path is {len} bytes, a Unix socket takes \
+         at most {max}; a shorter XDG_RUNTIME_DIR fixes it"
+    )
+}
+
+pub fn msg_window_socket_unbound(err: impl std::fmt::Display) -> String {
+    format!("draked cannot reach this window: its socket could not be bound: {err}")
+}
+
 pub const MSG_BOOKMARKS_NO_CONFIG_DIR: &str =
     "no configuration folder: neither XDG_CONFIG_HOME nor HOME is usable";
 

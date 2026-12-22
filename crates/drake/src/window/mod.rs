@@ -8531,7 +8531,7 @@ async fn bind_and_register<F, Fut>(
     if closed.load(SeqCst) {
         return;
     }
-    let Some(listener) = bind_window_socket(&sock).await else {
+    let Some(listener) = bind_window_socket(&sock, local_id).await else {
         return;
     };
     if closed.load(SeqCst) {
@@ -8553,10 +8553,30 @@ async fn bind_and_register<F, Fut>(
     }
 }
 
-async fn bind_window_socket(path: &std::path::Path) -> Option<tokio::net::UnixListener> {
+/// Longest path `bind(2)` takes for a Unix socket: `sun_path` holds 108 bytes
+/// with the terminating NUL.
+const SOCKET_PATH_MAX: usize = 107;
+
+/// The status message of a window that runs without its socket at `path`.
+fn window_socket_message(path: &std::path::Path, error: &std::io::Error) -> String {
+    let len = path.as_os_str().len();
+    if len > SOCKET_PATH_MAX {
+        strings::msg_window_socket_path_too_long(len, SOCKET_PATH_MAX)
+    } else {
+        strings::msg_window_socket_unbound(error)
+    }
+}
+
+/// Binds window `window_id`'s socket at `path`. A failure is logged, and the
+/// `window_id` field routes its status message to that window's status bar.
+async fn bind_window_socket(
+    path: &std::path::Path,
+    window_id: u32,
+) -> Option<tokio::net::UnixListener> {
     if let Some(dir) = path.parent().map(std::path::Path::to_path_buf) {
         if let Err(e) = crate::core::ipc::ensure_socket_dir(&dir).await {
             tracing::error!("window socket not bound: {e}");
+            tracing::warn!(window_id, "{}", strings::msg_window_socket_unbound(&e));
             return None;
         }
         let _ = tokio::task::spawn_blocking(move || drake_core::window_sockets::sweep_orphan(&dir))
@@ -8567,6 +8587,7 @@ async fn bind_window_socket(path: &std::path::Path) -> Option<tokio::net::UnixLi
         Ok(l) => Some(l),
         Err(e) => {
             tracing::error!("window socket bind error: {e}");
+            tracing::warn!(window_id, "{}", window_socket_message(path, &e));
             None
         }
     }
@@ -8839,6 +8860,25 @@ mod page_navigation_tests {
 #[cfg(test)]
 mod socket_tests {
     use super::{bind_and_register, serve_window_socket, Command, CommandResult};
+
+    #[test]
+    fn the_status_message_names_a_socket_path_over_the_limit() {
+        let error = std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path must be shorter than SUN_LEN",
+        );
+        let at_limit = std::path::PathBuf::from(format!("/{}", "s".repeat(106)));
+        let over = std::path::PathBuf::from(format!("/{}", "s".repeat(107)));
+        assert_eq!(
+            super::window_socket_message(&over, &error),
+            crate::strings::msg_window_socket_path_too_long(108, 107)
+        );
+        assert_eq!(
+            super::window_socket_message(&at_limit, &error),
+            crate::strings::msg_window_socket_unbound(&error),
+            "a path that fits failed for another reason"
+        );
+    }
 
     #[test]
     fn the_exit_waits_for_a_pending_socket_cleanup() {

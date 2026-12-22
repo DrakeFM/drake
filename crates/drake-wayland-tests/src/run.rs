@@ -232,7 +232,14 @@ impl Run {
         self.app = Some(index);
         let pid = self.app_pid()?;
         let (root, validation) = (self.root.clone(), self.validation.clone());
+        let log = root.join(format!("{name}.log"));
         let wire = wait("real window sockets", DEFAULT_WAIT, || {
+            let written = fs::read_to_string(&log).unwrap_or_default();
+            if let Some(line) = crate::window_socket_failure(&written) {
+                return Err(Error::Assertion(format!(
+                    "drake runs without its window socket: {line}"
+                )));
+            }
             Ok(if validation.exists() {
                 window_socket(&root, pid)?
             } else {

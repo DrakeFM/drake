@@ -156,6 +156,16 @@ pub fn with(mut values: Value, key: &str, value: Value) -> Result<Value> {
     Ok(values)
 }
 
+/// The log line of a `drake --debug` run that says its window socket was not
+/// bound; such a window runs on without one, so waiting for it cannot succeed.
+pub fn window_socket_failure(log: &str) -> Option<&str> {
+    log.lines()
+        .find(|line| {
+            line.contains("window socket bind error") || line.contains("window socket not bound")
+        })
+        .map(str::trim)
+}
+
 /// The window socket of process `pid`, once bound: one per window, named
 /// `window-<pid>-<process token>-<local id>.sock`. These suites open one
 /// window per process, so more than one is an error.
@@ -523,5 +533,29 @@ mod prune_tests {
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(kept, [true; 3], "records, logs and screenshots stay");
         assert_eq!(gone, [false; 2], "fixtures go");
+    }
+}
+
+#[cfg(test)]
+mod window_socket_failure_tests {
+    use super::window_socket_failure;
+
+    #[test]
+    fn a_bind_error_in_the_log_is_found() {
+        let log = "2026-01-01T00:00:00Z  INFO drake: start\n\
+                   2026-01-01T00:00:01Z ERROR drake::window: window socket bind error: \
+                   path must be shorter than SUN_LEN\n";
+        assert_eq!(
+            window_socket_failure(log),
+            Some(
+                "2026-01-01T00:00:01Z ERROR drake::window: window socket bind error: \
+                 path must be shorter than SUN_LEN"
+            )
+        );
+        assert!(window_socket_failure(
+            "ERROR drake::window: window socket not bound: socket folder is not private\n"
+        )
+        .is_some());
+        assert_eq!(window_socket_failure("INFO drake: start\n"), None);
     }
 }
