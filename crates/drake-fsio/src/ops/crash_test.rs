@@ -224,6 +224,13 @@ fn run_driver(argv: &[std::ffi::OsString]) -> io::Result<()> {
         };
         return super::link_edit::replace_link(&swap, &id.to_string(), |_| Ok(()));
     }
+    // A case-only rename in the fixture root: `photo.jpg` becomes `Photo.JPG`.
+    if action == "case-rename-forward" {
+        enable_job(id);
+        let outcome =
+            super::transfer::rename_tagged(&root.join("photo.jpg"), "Photo.JPG", &id.to_string());
+        return outcome.error.map_or(Ok(()), |e| Err(io::Error::other(e)));
+    }
     let source = root.join("src/file");
     let dest = root.join("dst");
     let store = root.join("original-staging");

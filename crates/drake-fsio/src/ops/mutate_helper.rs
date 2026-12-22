@@ -238,9 +238,14 @@ impl MutationDone {
 const CODE_NO_TRASH: &[u8] = b"no-trash";
 
 pub async fn mutate_one(job: uuid::Uuid, req: MutationReq) -> MutationDone {
+    mutate_one_with_exe(crate::headless::headless_exe(), job, req).await
+}
+
+/// `mutate_one` in a helper started from `exe`.
+pub async fn mutate_one_with_exe(exe: PathBuf, job: uuid::Uuid, req: MutationReq) -> MutationDone {
     use tokio::process::Command;
 
-    let child = match Command::new(crate::headless::headless_exe())
+    let child = match Command::new(exe)
         .arg("--mutate-one")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

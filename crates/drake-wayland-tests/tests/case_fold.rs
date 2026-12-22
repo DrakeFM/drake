@@ -6,6 +6,10 @@
 //! case that direction restores, with its contents; a redo whose entry
 //! already has the new name succeeds without a change.
 //!
+//! The window's own rename, through the mutate helper, must give the entry
+//! the new case and only then reply with the edit undo history records. A
+//! helper killed between its two hops leaves the entry under its hidden name.
+//!
 //! The suite needs FUSE but no compositor; it is an ignored suite so that
 //! `cargo xtask test-wayland case_fold` runs it with the FUSE prerequisites
 //! checked, and `cargo xtask test` stays free of FUSE.
@@ -16,11 +20,17 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::net::UnixListener;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use drake_core::effect::MutationCommit;
 use drake_fsio::ops::edit::FileEdit;
+use drake_fsio::ops::mutate_helper::{self, MutationDone, MutationReq};
 use drake_fsio::ops::reversal_helper::client::{self, ReversalRequest, ReversalResult};
 use drake_fsio::ops::transfer::Progress;
 use drake_fsio::ops::undo::{Breakage, Direction};
@@ -131,6 +141,183 @@ fn case_only_rename(binaries: &Binaries, data: &Path, dir: &Path) -> Result<()> 
     only(dir, NEW)
 }
 
+/// The window's rename of `photo.jpg` to `Photo.JPG` in a real mutate helper.
+/// The helper's reply is what undo history records, so a reply carrying the
+/// edit must come with the entry renamed; a rename to the name the entry
+/// already has is refused and records nothing.
+fn forward_rename(binaries: &Binaries, dir: &Path) -> Result<()> {
+    fs::write(dir.join(OLD), CONTENT)?;
+    let rename = |old: &str, new: &str| {
+        let req = MutationReq::Rename {
+            src: dir.join(old),
+            new_name: new.into(),
+        };
+        let exe = binaries.fsio.clone();
+        drake_core::TOKIO.block_on(async {
+            tokio::time::timeout(
+                DEADLINE,
+                mutate_helper::mutate_one_with_exe(exe, uuid::Uuid::new_v4(), req),
+            )
+            .await
+        })
+    };
+    let done = rename(OLD, NEW).map_err(|_| Error::Timeout("the mutate helper".into()))?;
+    let names = listing(dir)?;
+    println!("rename: listing {names:?}");
+    match done {
+        MutationDone::Ok {
+            commit: MutationCommit::Rename { dir: d, old, new },
+            error: None,
+            ..
+        } if d == dir && old == OLD && new == NEW => require(
+            names == [NEW],
+            format!("the rename to {NEW} is recorded, but the folder holds {names:?}"),
+        )?,
+        MutationDone::Ok { commit, error, .. } => {
+            return Err(Error::Assertion(format!(
+                "unexpected rename reply: {commit:?}, {error:?}"
+            )))
+        }
+        MutationDone::Err { message, .. } => {
+            return Err(Error::Assertion(format!("rename failed: {message}")))
+        }
+    }
+    only(dir, NEW)?;
+    // `photo.jpg` still finds the entry, which already is `Photo.JPG`.
+    let done = rename(OLD, NEW).map_err(|_| Error::Timeout("the mutate helper".into()))?;
+    if let MutationDone::Ok { commit, .. } = done {
+        return Err(Error::Assertion(format!(
+            "a rename that changes nothing was recorded: {commit:?}"
+        )));
+    }
+    only(dir, NEW)
+}
+
+/// `drake --test-reversal <action> <dir> <id>`, the crash-test driver of the
+/// test-hooks build, killed with SIGKILL where it reaches `checkpoint`. Its
+/// journals go under `data`.
+fn kill_at(
+    binaries: &Binaries,
+    data: &Path,
+    dir: &Path,
+    action: &str,
+    id: uuid::Uuid,
+    checkpoint: &str,
+) -> Result<()> {
+    // Socket paths are short: `sockaddr_un` limits them.
+    let socket = PathBuf::from(format!(
+        "/tmp/drake-case-fold-{}.sock",
+        uuid::Uuid::new_v4()
+    ));
+    let listener = UnixListener::bind(&socket)?;
+    let result = (|| {
+        listener.set_nonblocking(true)?;
+        let mut child = Command::new(&binaries.drake)
+            .args(["--test-reversal", action])
+            .arg(dir)
+            .arg(id.to_string())
+            .env("XDG_DATA_HOME", data)
+            .env("DRAKE_TEST_SOCKET", &socket)
+            .env("DRAKE_TEST_CHECKPOINT", checkpoint)
+            .env("DRAKE_TEST_JOB_ID", id.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let end = Instant::now() + DEADLINE;
+        let reached = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break Ok(stream),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => break Err(Error::from(e)),
+            }
+            if child.try_wait()?.is_some() || Instant::now() >= end {
+                let _ = child.kill();
+                let _ = child.wait();
+                let mut stderr = String::new();
+                if let Some(mut pipe) = child.stderr.take() {
+                    pipe.read_to_string(&mut stderr)?;
+                }
+                break Err(Error::Assertion(format!(
+                    "{action} never reached {checkpoint}: {}",
+                    stderr.trim()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let reached = reached.and_then(|stream| {
+            stream.set_nonblocking(false)?;
+            stream.set_read_timeout(Some(DEADLINE))?;
+            let mut line = String::new();
+            BufReader::new(&stream).take(8192).read_line(&mut line)?;
+            require(
+                line.contains(&format!("\"checkpoint\":\"{checkpoint}\"")),
+                format!("checkpoint event {line:?}"),
+            )?;
+            Ok(stream)
+        });
+        // Killed while the checkpoint holds it: nothing after it runs.
+        let _ = child.kill();
+        let status = child.wait()?;
+        let _stream = reached?;
+        require(
+            status.signal() == Some(9),
+            format!("{action} killed at {checkpoint}: {status:?}"),
+        )
+    })();
+    let removed = fs::remove_file(&socket);
+    result.and(removed.map_err(Error::from))
+}
+
+/// The window's rename killed between its hops: no journal records them and
+/// no reply reached undo history, so the entry stays, durable, under the
+/// hidden name `.Photo.JPG.drake-<job>.case` with its contents, and neither
+/// `photo.jpg` nor `Photo.JPG` names it any more.
+fn forward_rename_killed_between_hops(binaries: &Binaries, data: &Path, dir: &Path) -> Result<()> {
+    fs::write(dir.join(OLD), CONTENT)?;
+    let id = uuid::Uuid::new_v4();
+    kill_at(
+        binaries,
+        data,
+        dir,
+        "case-rename-forward",
+        id,
+        "case-rename-hidden",
+    )?;
+    let hidden = format!(".{NEW}.drake-{id}.case");
+    println!("killed between the hops: listing {:?}", listing(dir)?);
+    only(dir, &hidden)?;
+    require(
+        fs::symlink_metadata(dir.join(OLD)).is_err(),
+        "no name but the hidden one finds the entry",
+    )
+}
+
+/// Runs every scenario in its own folder under `parent`.
+fn scenarios(binaries: &Binaries, data: &Path, parent: &Path) -> Result<()> {
+    let results = [
+        (
+            "undo and redo",
+            in_folder(parent, |dir| case_only_rename(binaries, data, dir)),
+        ),
+        (
+            "forward rename",
+            in_folder(parent, |dir| forward_rename(binaries, dir)),
+        ),
+        (
+            "forward rename killed between the hops",
+            in_folder(parent, |dir| {
+                forward_rename_killed_between_hops(binaries, data, dir)
+            }),
+        ),
+    ];
+    let failed: Vec<String> = results
+        .into_iter()
+        .filter_map(|(name, result)| result.err().map(|e| format!("{name}: {e}")))
+        .collect();
+    require(failed.is_empty(), failed.join("\n"))
+}
+
 /// Runs `scenario` in a new folder `case-fold` under `parent` and removes the
 /// folder whatever it returned.
 fn in_folder(parent: &Path, scenario: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
@@ -149,12 +336,12 @@ fn run_suite() -> Result<()> {
     let fsroot = root.join("fuse");
     fs::create_dir(&fsroot)?;
     let mut mount = Hangfs::with_options(&fsroot, &binaries, None, true)?;
-    let fuse = in_folder(&mount.mount, |dir| case_only_rename(&binaries, &data, dir));
+    let fuse = scenarios(&binaries, &data, &mount.mount);
     let stopped = mount.stop();
     let real = match std::env::var_os("DRAKE_CASEFOLD_DIR").map(PathBuf::from) {
         Some(real) => {
             println!("also on {}", real.display());
-            in_folder(&real, |dir| case_only_rename(&binaries, &data, dir))
+            scenarios(&binaries, &data, &real)
         }
         None => Ok(()),
     };

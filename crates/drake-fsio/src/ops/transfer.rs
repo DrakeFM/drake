@@ -766,6 +766,13 @@ pub(crate) fn move_source_journaled(
 }
 
 pub fn rename(src: &Path, new_name: &str) -> Outcome {
+    rename_tagged(src, new_name, &uuid::Uuid::new_v4().to_string())
+}
+
+/// `rename`, with `tag` naming the hidden entry a case-only rename passes
+/// through.
+pub(crate) fn rename_tagged(src: &Path, new_name: &str, tag: &str) -> Outcome {
+    use super::reversal::Alias;
     let mut out = Outcome::default();
     let Some(dir) = src.parent() else {
         return Outcome::fail(crate::ops::messages::msg_op_no_parent_dir(src));
@@ -774,6 +781,25 @@ pub fn rename(src: &Path, new_name: &str) -> Outcome {
         return Outcome::fail(crate::ops::messages::msg_op_invalid_new_name(new_name));
     }
     let dst = dir.join(new_name);
+    // A rename between two names of one entry succeeds and changes nothing.
+    match super::reversal::alias(src, &dst) {
+        Ok(Alias::No) => {}
+        Ok(Alias::Unnamed) => return rename_case_only(src, &dst, tag),
+        Ok(Alias::Named) => {
+            return Outcome::fail(format!(
+                "{} already has this name; nothing changed",
+                dst.display()
+            ))
+        }
+        Err(e) => {
+            return Outcome::fail(crate::ops::messages::msg_op_two_path_failed(
+                OpVerb::Rename,
+                src,
+                &dst,
+                e,
+            ))
+        }
+    }
     let src_g = gio::File::for_path(src);
     let dst_g = gio::File::for_path(&dst);
     let flags = gio::FileCopyFlags::NOFOLLOW_SYMLINKS;
@@ -788,6 +814,62 @@ pub fn rename(src: &Path, new_name: &str) -> Outcome {
             &dst,
             e,
         )),
+    }
+}
+
+/// Gives the entry `src` names the exact name `dst`, which its directory
+/// already resolves to that entry: a case-only rename on a case-insensitive
+/// filesystem. The entry moves through a hidden name of its own in the same
+/// directory (`.<new name>.drake-<tag>.case`), each hop a `RENAME_NOREPLACE`
+/// whose directory is synced before the next step. A failure after the first
+/// hop moves the entry back to `src`. Killed between the hops, the entry stays
+/// under the hidden name: no journal records the hops, and no rename reaches
+/// undo history because no reply was written.
+fn rename_case_only(src: &Path, dst: &Path, tag: &str) -> Outcome {
+    use crate::ops::durability::sync_parent;
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    use rustix::io::Errno;
+    let failed = |cause: std::io::Error| {
+        crate::ops::messages::msg_op_two_path_failed(OpVerb::Rename, src, dst, cause)
+    };
+    let via = hidden_path(dst, tag, "case");
+    if let Err(e) = renameat_with(CWD, src, CWD, &via, RenameFlags::NOREPLACE) {
+        if matches!(e, Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) {
+            return Outcome::fail(format!(
+                "a case-only rename of {} needs an atomic rename, which this filesystem \
+                 does not offer; nothing changed",
+                src.display()
+            ));
+        }
+        return Outcome::fail(failed(e.into()));
+    }
+    // The entry is under `via` now: every failure from here moves it back.
+    let back = |cause: String| match renameat_with(CWD, &via, CWD, src, RenameFlags::NOREPLACE) {
+        Ok(()) => match sync_parent(src) {
+            Ok(()) => Outcome::fail(format!("{cause}; nothing changed")),
+            Err(e) => Outcome::fail(format!("{cause}; {} is back, unsynced: {e}", src.display())),
+        },
+        Err(e) => Outcome::fail(format!(
+            "{cause}; the entry waits at {} and could not be moved back: {e}",
+            via.display()
+        )),
+    };
+    if let Err(e) = sync_parent(&via) {
+        return back(failed(e));
+    }
+    #[cfg(feature = "test-hooks")]
+    super::crash_test::hit("case-rename-hidden", &via);
+    if let Err(e) = renameat_with(CWD, &via, CWD, dst, RenameFlags::NOREPLACE) {
+        return back(failed(e.into()));
+    }
+    // The entry has its new name, so undo history must learn of it: a failed
+    // directory barrier is a warning, not a failed rename.
+    if let Err(e) = sync_parent(dst) {
+        tracing::warn!(path = %dst.display(), "case-only rename without a directory barrier: {e}");
+    }
+    Outcome {
+        committed: vec![dst.to_path_buf()],
+        ..Outcome::default()
     }
 }
 
@@ -1564,12 +1646,18 @@ fn stream_copy_with_progress(
 }
 
 pub(crate) fn part_path(dst: &Path, job: &str) -> PathBuf {
+    hidden_path(dst, job, "part")
+}
+
+/// `.<name>.drake-<job>.<kind>` beside `dst`, hidden and tagged with its job;
+/// a name too long for that is replaced by its hash.
+fn hidden_path(dst: &Path, job: &str, kind: &str) -> PathBuf {
     const NAME_MAX: usize = 255;
     let dir = dst.parent().unwrap_or_else(|| Path::new("."));
     let name = dst
         .file_name()
         .map_or_default(std::os::unix::ffi::OsStrExt::as_bytes);
-    let suffix = format!(".drake-{job}.part");
+    let suffix = format!(".drake-{job}.{kind}");
     let mut part = Vec::with_capacity(NAME_MAX);
     if 1 + name.len() + suffix.len() <= NAME_MAX {
         part.push(b'.');

@@ -1464,7 +1464,7 @@ pub(crate) fn string_step<T>(
 
 /// How the names `from` and `to` of one directory relate to its entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Alias {
+pub(crate) enum Alias {
     /// Not two names of one entry: at most one resolves, they resolve to
     /// different inodes, or the listing holds both (two hard links).
     No,
@@ -1480,7 +1480,7 @@ enum Alias {
 /// Whether `to` is another name of the entry `from` names. One inode is not
 /// enough: two hard links in one directory are two entries, and the listing
 /// holds both names. Only a name the listing lacks can be an alias.
-fn alias(from: &Path, to: &Path) -> io::Result<Alias> {
+pub(crate) fn alias(from: &Path, to: &Path) -> io::Result<Alias> {
     let (Some(dir), Some(from_name), Some(to_name)) =
         (from.parent(), from.file_name(), to.file_name())
     else {
