@@ -263,3 +263,54 @@ fn tabs_new_from_other_regions() {
         b.run.record("tabs-new-regions", json!({"tabs": t}))
     });
 }
+
+/// Tabs share the strip equally up to 180 px; with many tabs in a narrow
+/// window they shrink equally and only the active tab keeps its close button.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn tabs_share_the_strip_and_narrow_tabs_drop_their_close_button() {
+    session("tabs_widths", "shallow", |b| {
+        let a = b.run.a.clone();
+        b.run.goto(&a)?;
+        for n in 2..=3 {
+            chord(&["ctrl"], "t")?;
+            b.settle("one more tab", |b| Ok(count(b)? == n))?;
+        }
+        pause(0.5);
+        let widths = |b: &mut Bindings| -> Result<Vec<f64>> {
+            Ok(tabs(b)?["tabs"].as_array().map_or_else(Vec::new, |t| {
+                t.iter().filter_map(|t| t["width"].as_f64()).collect()
+            }))
+        };
+        let first = tabs(b)?;
+        b.run.record("tabs-wide", json!({"tabs": first}))?;
+        b.settle("three tabs at the cap", |b| {
+            let w = widths(b)?;
+            Ok(w.len() == 3 && w.iter().all(|w| (170.0..=180.5).contains(w)))
+        })?;
+        b.run.set_window_size(640, 600)?;
+        for n in 4..=9 {
+            chord(&["ctrl"], "t")?;
+            b.settle("one more tab", |b| Ok(count(b)? == n))?;
+        }
+        b.settle("nine equal narrow tabs", |b| {
+            let w = widths(b)?;
+            let min = w.iter().copied().fold(f64::INFINITY, f64::min);
+            let max = w.iter().copied().fold(0.0, f64::max);
+            Ok(w.len() == 9 && max - min <= 2.0 && max < 96.0)
+        })?;
+        let t = tabs(b)?;
+        let active = t["active"].as_u64().unwrap_or(0);
+        let ok = t["tabs"].as_array().is_some_and(|all| {
+            all.iter()
+                .enumerate()
+                .all(|(i, tab)| tab["close_targetable"] == (u64::try_from(i).ok() == Some(active)))
+        });
+        b.run.screenshot("tabs-narrow")?;
+        b.run.record("tabs-widths", json!({"tabs": t}))?;
+        require(
+            ok,
+            format!("only the active narrow tab keeps its close button: {t}"),
+        )
+    });
+}

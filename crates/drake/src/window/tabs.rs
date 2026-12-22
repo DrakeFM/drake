@@ -131,6 +131,59 @@ pub struct TabSeed {
     pub cursor: Option<PathBuf>,
 }
 
+/// The width a notebook's header gives its tabs, while the header shows.
+fn strip_tabs_width(notebook: &gtk4::Notebook) -> Option<i32> {
+    let header = std::iter::successors(notebook.first_child(), gtk4::Widget::next_sibling)
+        .find(|w| w.css_name() == "header")
+        .filter(gtk4::prelude::WidgetExt::is_mapped)?;
+    std::iter::successors(header.first_child(), gtk4::Widget::next_sibling)
+        .find(|w| w.css_name() == "tabs")
+        .map(|t| t.width())
+}
+
+/// Sizes the strip: equal tabs up to the cap, the empty end taking the
+/// rest, and no close button on a narrow tab other than the active one.
+/// The tabs expand into their share, so the strip never asks for more
+/// than its notebook has and the window can still narrow. The share is
+/// measured from the header as allocated: the width its tabs and empty
+/// end hold together.
+pub(super) fn size_strip(pane: &Rc<Pane>) {
+    use crate::tuning::tabs::{MAX_PX, NARROW_PX};
+    let Some(notebook) = pane.notebook.borrow().clone() else {
+        return;
+    };
+    let Some(rest_widget) = pane.strip_rest.borrow().clone() else {
+        return;
+    };
+    let tabs = pane.tabs();
+    let count = i32::try_from(tabs.len()).unwrap_or(i32::MAX);
+    let shared = strip_tabs_width(&notebook).map(|t| t.saturating_add(rest_widget.width()));
+    let (tab, rest) = match shared {
+        Some(shared) => super::pane::strip_layout(shared, count, 0, MAX_PX),
+        None => (MAX_PX, 0),
+    };
+    if rest_widget.width_request() != rest {
+        rest_widget.set_size_request(rest, -1);
+    }
+    let narrow = tab < NARROW_PX;
+    let active = pane.active();
+    for t in &tabs {
+        let Some(entry) = t.strip_entry.borrow().clone() else {
+            continue;
+        };
+        let bare = narrow && !Rc::ptr_eq(t, &active);
+        if bare {
+            entry.add_css_class("narrow");
+        } else {
+            entry.remove_css_class("narrow");
+        }
+        if let Some(close) = entry.last_child() {
+            close.set_can_target(!bare);
+        }
+    }
+    tracing::trace!(?shared, count, tab, rest, narrow, "tabs: strip sized");
+}
+
 /// A notebook's own key bindings (page switching, tab reordering, focus out)
 /// never fire: Drake's key router owns every key, as the binding protocol
 /// says.
@@ -158,12 +211,12 @@ pub(crate) fn tab_title(path: &Path) -> String {
 impl DrakeWindow {
     /// The pane's strip and pages: a notebook whose tabs show only while the
     /// pane has two tabs or more (or `tabs.always_show_strip` asks for them).
-    pub(super) fn build_notebook(&self, pane: &Rc<Pane>) -> gtk4::Notebook {
+    pub(super) fn build_notebook(&self, pane: &Rc<Pane>) -> super::width_probe::WidthProbe {
         let notebook = gtk4::Notebook::new();
         notebook.add_css_class("drake-tabs");
         notebook.add_css_class("focused-pane");
         notebook.set_show_border(false);
-        notebook.set_scrollable(false);
+        notebook.set_scrollable(true);
         notebook.set_hexpand(true);
         notebook.set_vexpand(true);
         notebook.set_focus_on_click(false);
@@ -187,6 +240,22 @@ impl DrakeWindow {
             });
         }
         notebook.set_action_widget(&plus, gtk4::PackType::Start);
+        let rest =
+            super::width_probe::WidthProbe::new(&gtk4::Box::new(gtk4::Orientation::Horizontal, 0));
+        rest.add_css_class("drake-tab-rest");
+        {
+            let weak_pane = Rc::downgrade(pane);
+            rest.connect_width_changed(move |_| {
+                let weak_pane = weak_pane.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(pane) = weak_pane.upgrade() {
+                        size_strip(&pane);
+                    }
+                });
+            });
+        }
+        notebook.set_action_widget(&rest, gtk4::PackType::End);
+        pane.strip_rest.replace(Some(rest.upcast()));
 
         {
             let win = self.downgrade();
@@ -225,6 +294,7 @@ impl DrakeWindow {
                     return;
                 }
                 pane.set_active(&new);
+                size_strip(&pane);
                 win.core().borrow_mut().activate_tab(new.id.raw());
                 tracing::debug!(tab = new.id.raw(), "tab: shown");
                 win.enter_shown_tab(win.imp().switch_from_list.replace(false));
@@ -247,7 +317,20 @@ impl DrakeWindow {
             });
         }
         pane.notebook.replace(Some(notebook.clone()));
-        notebook
+        let probe = super::width_probe::WidthProbe::new(&notebook);
+        {
+            let weak_pane = Rc::downgrade(pane);
+            probe.connect_width_changed(move |_| {
+                let weak_pane = weak_pane.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(pane) = weak_pane.upgrade() {
+                        size_strip(&pane);
+                    }
+                });
+            });
+        }
+        pane.strip_probe.replace(Some(probe.clone()));
+        probe
     }
 
     /// Builds `tab`'s list stack and its strip entry, and inserts its page at
@@ -436,6 +519,7 @@ impl DrakeWindow {
         let Some(notebook) = pane.notebook.borrow().clone() else {
             return;
         };
+        size_strip(pane);
         let show = pane.len() > 1 || crate::config::get().tabs.always_show_strip;
         if notebook.shows_tabs() == show {
             return;
@@ -574,10 +658,22 @@ impl DrakeWindow {
         tab
     }
 
+    /// The folder `tab` lists, or the one it is opening while its first
+    /// listing is still on the way; `None` before it has any.
+    pub(crate) fn tab_folder(&self, tab: &Tab) -> Option<PathBuf> {
+        let listed = tab.dir_model.current_path();
+        if listed.as_os_str().is_empty() {
+            self.core().borrow().tab_cwd(tab.id.raw())
+        } else {
+            Some(listed)
+        }
+    }
+
     /// `tab.new`: the active tab's folder in a new tab, made active.
     pub(crate) fn tab_new(&self) {
-        let folder = self.imp().shown_tab().dir_model.current_path();
-        self.open_tab(folder, true);
+        if let Some(folder) = self.tab_folder(&self.imp().shown_tab()) {
+            self.open_tab(folder, true);
+        }
     }
 
     /// Opens `folder` in a background tab of the focused pane.
@@ -627,7 +723,9 @@ impl DrakeWindow {
         if pane.set_active(tab) {
             self.show_tab(tab);
         }
-        let folder = tab.dir_model.current_path();
+        let Some(folder) = self.tab_folder(tab) else {
+            return;
+        };
         let (marks, cursor) = self.with_tab(tab, || {
             let cursor = self
                 .snapshot_cursor_path()
@@ -820,7 +918,7 @@ impl DrakeWindow {
     /// sidebar, nothing from another place or the preview, and the focused
     /// pane's folder from everywhere else.
     pub(crate) fn new_tab_folder(&self) -> Option<PathBuf> {
-        let pane_folder = || Some(self.imp().shown_tab().dir_model.current_path());
+        let pane_folder = || self.tab_folder(&self.imp().shown_tab());
         match self.focused_sidebar_place() {
             Some(SidebarPlace::Folder(path)) => return Some(path),
             Some(SidebarPlace::Other) => return None,
@@ -871,6 +969,13 @@ impl DrakeWindow {
                     "path": t.dir_model.current_path(),
                     "title": t.strip_label.borrow().as_ref().map(|l| l.text().to_string()),
                     "nav_history": t.nav_history.borrow().clone(),
+                    "width": t.strip_entry.borrow().as_ref()
+                        .and_then(gtk4::prelude::WidgetExt::parent)
+                        .and_then(|tab| tab.compute_bounds(&tab))
+                        .map(|b| b.width().round()),
+                    "close_targetable": t.strip_entry.borrow().as_ref()
+                        .and_then(gtk4::prelude::WidgetExt::last_child)
+                        .map(|close| close.can_target()),
                 })
             })
             .collect();

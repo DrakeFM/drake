@@ -1553,11 +1553,11 @@ impl DrakeWindow {
 
         let file_area = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
 
-        let notebook = self.build_notebook(&self.imp().pane());
+        let pane_root = self.build_notebook(&self.imp().pane());
         let first = self.imp().tab();
         self.add_tab_page(&first, None);
         self.setup_list_actions();
-        let file_overlay = self.setup_file_view_region(&notebook);
+        let file_overlay = self.setup_file_view_region(&pane_root);
         let jobs_overlay = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         jobs_overlay.add_css_class("jobs-overlay");
         jobs_overlay.set_valign(gtk4::Align::End);
@@ -2007,8 +2007,8 @@ impl DrakeWindow {
         self.build_region_ring();
     }
 
-    fn setup_file_view_region(&self, notebook: &gtk4::Notebook) -> gtk4::Overlay {
-        let (overlay, ring) = crate::window::focus::ring_wrap(notebook);
+    fn setup_file_view_region(&self, pane_root: &impl IsA<gtk4::Widget>) -> gtk4::Overlay {
+        let (overlay, ring) = crate::window::focus::ring_wrap(pane_root);
         crate::window::focus::mark_region(&overlay, "file-view");
         self.register_binding_scope(&overlay, "file-view");
         {

@@ -76,6 +76,11 @@ slide = { type = "ms", value = 180, doc = "Sidebar open/shut animation." }
 bookmark_edit = { type = "ms", value = 3000, doc = "One bookmark edit in its helper (lock, read, write) before the helper is killed. Until it is reaped, edits are refused and the sidebar reload waits." }
 bookmark_lock_wait = { type = "ms", value = 2000, doc = "How long a bookmark helper retries the bookmark file lock held by another Drake process before it gives up." }
 
+[tabs]
+max_px = { type = "i32", value = 180, doc = "Widest a tab grows; tabs share the strip equally up to this." }
+narrow_px = { type = "i32", value = 96, doc = "Below this width a tab other than the active one shows no close button." }
+closed_max = { type = "usize", value = 20, doc = "Closed tabs a window keeps for reopening; the oldest is dropped beyond this." }
+
 [preview]
 office_timeout = { type = "ms", value = 60000, doc = "LibreOffice conversion of one document." }
 pdf_page_timeout = { type = "ms", value = 10000, doc = "One PDF page render before the renderer counts as hung." }

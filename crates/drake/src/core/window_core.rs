@@ -123,6 +123,14 @@ impl WindowCore {
         self.acting_tab = tab;
     }
 
+    /// The folder tab `tab` lists or is on its way to.
+    pub fn tab_cwd(&self, tab: u64) -> Option<PathBuf> {
+        self.tabs
+            .get(&tab)
+            .map(|t| t.cwd.clone())
+            .filter(|p| !p.as_os_str().is_empty())
+    }
+
     /// The mirror of the tab commands act for.
     pub fn tab_view(&self) -> Option<&TabView> {
         self.tabs.get(&self.acting_tab)

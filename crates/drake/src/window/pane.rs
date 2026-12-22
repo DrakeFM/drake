@@ -261,6 +261,19 @@ pub(crate) fn active_after_removal(len: usize, removed: usize, active: usize) ->
     })
 }
 
+/// How wide each tab is and how wide the strip's empty end is, for a strip
+/// of `width` px holding `count` tabs behind a + button of `plus` px: the
+/// tabs share the width equally up to `max` px each, and the end takes the
+/// rest.
+pub(crate) fn strip_layout(width: i32, count: i32, plus: i32, max: i32) -> (i32, i32) {
+    let room = width.saturating_sub(plus).max(0);
+    let Some(share) = room.checked_div(count.max(1)) else {
+        return (0, room);
+    };
+    let tab = share.min(max);
+    (tab, room.saturating_sub(tab.saturating_mul(count.max(1))))
+}
+
 /// One pane: its tabs in strip order and the one it shows.
 pub struct Pane {
     tabs: RefCell<Vec<Rc<Tab>>>,
@@ -269,6 +282,10 @@ pub struct Pane {
     active: RefCell<Rc<Tab>>,
     /// The pane's strip and pages.
     pub notebook: RefCell<Option<gtk4::Notebook>>,
+    /// The notebook's width, for sizing the tabs.
+    pub strip_probe: RefCell<Option<super::width_probe::WidthProbe>>,
+    /// The empty end of the strip, which takes what the capped tabs leave.
+    pub strip_rest: RefCell<Option<gtk4::Widget>>,
 }
 
 impl Pane {
@@ -277,6 +294,8 @@ impl Pane {
             tabs: RefCell::new(vec![Rc::clone(&first)]),
             active: RefCell::new(first),
             notebook: RefCell::new(None),
+            strip_probe: RefCell::new(None),
+            strip_rest: RefCell::new(None),
         })
     }
 
@@ -420,6 +439,15 @@ impl Default for Panes {
 mod tests {
     use super::{active_after_removal, Pane, Panes, Tab};
     use std::rc::Rc;
+
+    #[test]
+    fn tabs_share_the_strip_up_to_their_cap() {
+        use super::strip_layout;
+        assert_eq!(strip_layout(1000, 3, 32, 180), (180, 1000 - 32 - 540));
+        assert_eq!(strip_layout(332, 3, 32, 180), (100, 0));
+        assert_eq!(strip_layout(332, 0, 32, 180), (180, 300 - 180));
+        assert_eq!(strip_layout(10, 3, 32, 180), (0, 0));
+    }
 
     #[test]
     fn a_leaving_active_tab_hands_over_to_its_right_neighbour() {
