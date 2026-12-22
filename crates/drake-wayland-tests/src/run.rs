@@ -481,12 +481,11 @@ impl Run {
         self.screenshot_sized(name, width, height)
     }
 
-    /// Floats and resizes only this run's window to `width`x`height`, waits for
-    /// that allocation and two real GTK paints, and captures the window's
-    /// compositor rectangle with `grim` into `<root>/<name>.png`.
-    pub fn screenshot_sized(&mut self, name: &str, width: u64, height: u64) -> Result<()> {
-        let cwd = PathBuf::from(text(&self.inspect()?["snapshot"]["cwd"], "cwd")?);
-        require(cwd.starts_with(&self.root), "screenshot outside fixture")?;
+    /// Floats and resizes only this run's window to `width`x`height`, centred
+    /// and focused, and waits for that allocation. A step that derives pointer
+    /// coordinates from widget geometry sets the size first, so its clicks do
+    /// not depend on the size the compositor would tile the window to.
+    pub fn set_window_size(&mut self, width: u64, height: u64) -> Result<()> {
         let pid = self.app_pid()?;
         let criterion = format!("[pid={pid}]");
         let resize = format!("resize set width {width} px height {height} px");
@@ -522,6 +521,17 @@ impl Run {
                 other => other,
             });
         }
+        Ok(())
+    }
+
+    /// [`set_window_size`](Run::set_window_size), then waits for two real GTK
+    /// paints and captures the window's compositor rectangle with `grim` into
+    /// `<root>/<name>.png`.
+    pub fn screenshot_sized(&mut self, name: &str, width: u64, height: u64) -> Result<()> {
+        let cwd = PathBuf::from(text(&self.inspect()?["snapshot"]["cwd"], "cwd")?);
+        require(cwd.starts_with(&self.root), "screenshot outside fixture")?;
+        self.set_window_size(width, height)?;
+        let pid = self.app_pid()?;
         // Sway respects client minimum sizes for floating windows; capture and
         // report the actual dimensions rather than assuming the request.
         for _ in 0..2 {

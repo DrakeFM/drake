@@ -3632,8 +3632,10 @@ fn block_link(href: &str) -> String {
 }
 
 /// The rendered preview of `name` (cursor on it, preview shown): a real
-/// click into the upper middle of the web view.
+/// click into the upper middle of the web view, in a window of the size the
+/// screenshot steps use.
 fn click_rendered_link(b: &mut Bindings, name: &str) -> Result<()> {
+    b.run.set_window_size(1600, 680)?;
     search_jump(b, name)?;
     b.settle(&format!("cursor on {name}"), |b| b.cursor_on(name))?;
     if !truthy(&b.key("preview_visible")?) {
