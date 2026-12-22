@@ -542,3 +542,53 @@ fn tabs_first_strip_is_capped() {
         )
     });
 }
+
+/// Toggling the preview narrows and widens the file column: every painted
+/// frame shows the tabs at the width the strip has in that frame, never a
+/// frame with the old widths in the new strip.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn tabs_keep_their_share_in_every_frame_when_the_preview_toggles() {
+    session("tabs_frames", "shallow", |b| {
+        let a = b.run.a.clone();
+        b.run.goto(&a)?;
+        for n in 2..=4 {
+            chord(&["ctrl"], "t")?;
+            b.settle("one more tab", |b| Ok(count(b)? == n))?;
+        }
+        pause(0.8);
+        let frames = |b: &mut Bindings| -> Result<Vec<Value>> {
+            Ok(tabs(b)?["frames"].as_array().cloned().unwrap_or_default())
+        };
+        let start = frames(b)?.len();
+        let bad = |frame: &Value| -> bool {
+            let header = frame["header"].as_f64().unwrap_or(0.0);
+            let plus = frame["plus"].as_f64().unwrap_or(0.0);
+            let tabs: Vec<f64> = frame["tabs"]
+                .as_array()
+                .map_or_else(Vec::new, |t| t.iter().filter_map(Value::as_f64).collect());
+            if tabs.is_empty() {
+                return false;
+            }
+            #[allow(clippy::cast_precision_loss)] // four tabs
+            let share = ((header - plus) / tabs.len() as f64).floor().min(180.0);
+            tabs.iter().any(|w| (w - share).abs() > 3.0)
+        };
+        for (round, open) in [(1, true), (2, false)] {
+            tap("F3")?;
+            b.settle(&format!("round {round}: preview toggled"), |b| {
+                Ok(truthy(&b.key("preview_visible")?) == open)
+            })?;
+            pause(1.0);
+        }
+        let all = frames(b)?;
+        let seen: Vec<Value> = all.into_iter().skip(start.saturating_sub(5)).collect();
+        let wrong: Vec<&Value> = seen.iter().filter(|f| bad(f)).collect();
+        b.run
+            .record("tabs-frames", json!({"frames": seen.len(), "wrong": wrong}))?;
+        require(
+            seen.len() > 5 && wrong.is_empty(),
+            format!("frames showed tabs off their share: {wrong:?}"),
+        )
+    });
+}

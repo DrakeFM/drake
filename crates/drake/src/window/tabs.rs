@@ -164,6 +164,13 @@ fn strip_tabs_width(notebook: &gtk4::Notebook) -> Option<i32> {
 /// measured from the header as allocated: the width its tabs and empty
 /// end hold together.
 pub(super) fn size_strip(pane: &Rc<Pane>) {
+    size_strip_for(pane, 0);
+}
+
+/// [`size_strip`] for a header about to change its width by `delta` px:
+/// called while the pane is being allocated, it lays the tabs out for the
+/// width they are about to get, so no frame shows them at the old one.
+fn size_strip_for(pane: &Rc<Pane>, delta: i32) {
     use crate::tuning::tabs::{MAX_PX, NARROW_PX};
     let Some(notebook) = pane.notebook.borrow().clone() else {
         return;
@@ -174,7 +181,7 @@ pub(super) fn size_strip(pane: &Rc<Pane>) {
     let tabs = pane.tabs();
     let count = i32::try_from(tabs.len()).unwrap_or(i32::MAX);
     let shared = strip_tabs_width(&notebook)
-        .map(|t| t.saturating_add(rest_widget.width()))
+        .map(|t| t.saturating_add(rest_widget.width()).saturating_add(delta))
         .filter(|w| *w > 0);
     let (tab, rest) = if let Some(shared) = shared {
         super::pane::strip_layout(shared, count, 0, MAX_PX)
@@ -218,6 +225,50 @@ pub(super) fn size_strip(pane: &Rc<Pane>) {
         }
     }
     tracing::trace!(?shared, count, tab, rest, narrow, "tabs: strip sized");
+}
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    /// The strip as each painted frame showed it, newest last: header width,
+    /// + width and every tab's width, for the Wayland suites.
+    static STRIP_FRAMES: std::cell::RefCell<std::collections::VecDeque<serde_json::Value>> =
+        std::cell::RefCell::default();
+}
+
+#[cfg(feature = "test-hooks")]
+fn record_strip_frame(notebook: &gtk4::Notebook) {
+    let Some(header) = std::iter::successors(notebook.first_child(), gtk4::Widget::next_sibling)
+        .find(|w| w.css_name() == "header")
+        .filter(gtk4::prelude::WidgetExt::is_mapped)
+    else {
+        return;
+    };
+    let Some(tabs) = std::iter::successors(header.first_child(), gtk4::Widget::next_sibling)
+        .find(|w| w.css_name() == "tabs")
+    else {
+        return;
+    };
+    let widths: Vec<i32> = std::iter::successors(tabs.first_child(), gtk4::Widget::next_sibling)
+        .filter(|w| w.css_name() == "tab")
+        .filter_map(|w| w.compute_bounds(&w))
+        .map(|b| {
+            #[allow(clippy::cast_possible_truncation)] // a tab's width in px
+            let w = b.width().round() as i32;
+            w
+        })
+        .collect();
+    let plus = notebook
+        .action_widget(gtk4::PackType::Start)
+        .map_or(0, |p| p.width());
+    STRIP_FRAMES.with(|f| {
+        let mut f = f.borrow_mut();
+        if f.len() >= 400 {
+            f.pop_front();
+        }
+        f.push_back(serde_json::json!({
+            "header": header.width(), "plus": plus, "tabs": widths,
+        }));
+    });
 }
 
 /// A notebook's own key bindings (page switching, tab reordering, focus out)
@@ -352,6 +403,17 @@ impl DrakeWindow {
                 }
             });
         }
+        #[cfg(feature = "test-hooks")]
+        notebook.connect_map(|nb| {
+            if let Some(clock) = nb.frame_clock() {
+                let weak = nb.downgrade();
+                clock.connect_after_paint(move |_| {
+                    if let Some(nb) = weak.upgrade() {
+                        record_strip_frame(&nb);
+                    }
+                });
+            }
+        });
         pane.notebook.replace(Some(notebook.clone()));
         let probe = super::width_probe::WidthProbe::new(&notebook);
         {
@@ -363,6 +425,17 @@ impl DrakeWindow {
                         size_strip(&pane);
                     }
                 });
+            });
+        }
+        {
+            let weak_pane = Rc::downgrade(pane);
+            probe.connect_allocating(move |old, new| {
+                if old <= 0 {
+                    return;
+                }
+                if let Some(pane) = weak_pane.upgrade() {
+                    size_strip_for(&pane, new - old);
+                }
             });
         }
         pane.strip_probe.replace(Some(probe.clone()));
@@ -1071,6 +1144,7 @@ impl DrakeWindow {
             "window_height": self.height(),
             "layout": self.validation_layout(),
             "closed": self.imp().closed_tabs.borrow().len(),
+            "frames": STRIP_FRAMES.with(|f| f.borrow().iter().cloned().collect::<Vec<_>>()),
         })
     }
 

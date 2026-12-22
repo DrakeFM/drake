@@ -6,9 +6,12 @@ use gtk4::subclass::prelude::*;
 
 /// Told the probe's new width after each allocation that changed it.
 type WidthListener = Box<dyn Fn(i32)>;
+/// Told the old and the new width before the probe allocates its child at a
+/// changed width, so the child's size requests can follow in the same pass.
+type AllocatingListener = Box<dyn Fn(i32, i32)>;
 
 mod imp {
-    use super::{glib, Cell, RefCell, WidthListener};
+    use super::{glib, AllocatingListener, Cell, RefCell, WidthListener};
     use gtk4::prelude::*;
     use gtk4::subclass::prelude::*;
 
@@ -16,6 +19,7 @@ mod imp {
     pub struct WidthProbe {
         pub width: Cell<i32>,
         pub on_change: RefCell<Option<WidthListener>>,
+        pub on_allocating: RefCell<Option<AllocatingListener>>,
     }
 
     #[glib::object_subclass]
@@ -58,6 +62,12 @@ mod imp {
         }
 
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            let old = self.width.get();
+            if old != width {
+                if let Some(f) = self.on_allocating.borrow().as_ref() {
+                    f(old, width);
+                }
+            }
             if let Some(child) = self.obj().first_child() {
                 child.allocate(width, height, baseline, None);
             }
@@ -85,6 +95,11 @@ impl WidthProbe {
 
     pub fn last_width(&self) -> i32 {
         self.imp().width.get()
+    }
+
+    /// `f(old, new)` runs before the child is allocated at a changed width.
+    pub fn connect_allocating(&self, f: impl Fn(i32, i32) + 'static) {
+        *self.imp().on_allocating.borrow_mut() = Some(Box::new(f));
     }
 
     pub fn connect_width_changed(&self, f: impl Fn(i32) + 'static) {
