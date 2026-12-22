@@ -182,7 +182,7 @@ pub(crate) fn test_wayland(filter: &[String]) -> bool {
             "drake",
             "--no-default-features",
             "--features",
-            "gui,preview-rich,test-hooks",
+            "gui,preview-rich,git,test-hooks",
             "--bin",
             "drake",
         ]),

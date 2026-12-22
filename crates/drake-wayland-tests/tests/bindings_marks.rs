@@ -3854,3 +3854,95 @@ fn preview_external_links_open_when_opted_in() {
         b.run.goto(&a)
     });
 }
+
+/// From the rendered Markdown preview of a changed file in a git repository,
+/// one click on the diff button shows the text view with the diff; a second
+/// click in the text view turns the diff off and keeps the text view.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn preview_diff_from_the_rendered_view() {
+    session("preview_diff", NORMAL, |b| {
+        if !preview_rich(b, "preview_diff")? {
+            return Ok(());
+        }
+        let reason = if !truthy(&b.run.inspect()?["git"]) {
+            Some("built without git")
+        } else if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            Some("no git on PATH")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            println!("SKIP: preview_diff ({reason})");
+            b.run
+                .record("skip", json!({"what": "preview_diff", "reason": reason}))?;
+            b.skipped.push("preview_diff".to_owned());
+            return Ok(());
+        }
+        let folder = b.run.root.join("preview-diff");
+        fs::create_dir(&folder)?;
+        let git = |args: &[&str]| -> Result<()> {
+            let status = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "init.defaultBranch=main",
+                ])
+                .args(args)
+                .current_dir(&folder)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()?;
+            require(status.success(), format!("git {args:?}: {status}"))
+        };
+        fs::write(folder.join("notes.md"), "# Notes\n\nSome text.\n")?;
+        git(&["init", "-q"])?;
+        git(&["add", "notes.md"])?;
+        git(&["commit", "-q", "-m", "notes"])?;
+        fs::write(folder.join("notes.md"), "# Notes\n\nSome changed text.\n")?;
+        b.run.goto(&folder)?;
+        detail_view(b)?;
+        b.focus_file_view()?;
+        search_jump(b, "notes.md")?;
+        if !truthy(&b.key("preview_visible")?) {
+            tap("F3")?;
+        }
+        let toggles = |b: &mut Bindings| -> Result<(String, bool, bool)> {
+            let t = b.key("preview_toggles")?;
+            Ok((
+                t["mode"].as_str().unwrap_or_default().to_owned(),
+                truthy(&t["diff_offered"]),
+                truthy(&t["diff"]),
+            ))
+        };
+        b.settle("notes.md rendered with the diff offered and off", |b| {
+            Ok(name_of(&b.key("preview_path")?) == "notes.md"
+                && toggles(b)? == ("reader".to_owned(), true, false))
+        })?;
+        let click = |b: &mut Bindings| -> Result<()> {
+            let reply = b.run.control("click-label", json!({"label": "±"}))?;
+            require(reply["ok"] == true, format!("diff button: {reply}"))
+        };
+        click(b)?;
+        b.settle("one click: text view with the diff", |b| {
+            Ok(toggles(b)? == ("text".to_owned(), true, true))
+        })?;
+        click(b)?;
+        b.settle("a second click: text view without the diff", |b| {
+            Ok(toggles(b)? == ("text".to_owned(), true, false))
+        })?;
+        let a = b.run.a.clone();
+        b.run.goto(&a)
+    });
+}

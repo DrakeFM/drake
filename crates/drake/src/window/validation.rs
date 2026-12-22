@@ -265,6 +265,7 @@ impl DrakeWindow {
                         .iter()
                         .any(gtk4::prelude::WidgetExt::is_focusable)));
                 state["preview_rich"] = json!(cfg!(feature = "preview-rich"));
+                state["git"] = json!(cfg!(feature = "git"));
                 state["keys"]["status_text"] = json!(self
                     .imp()
                     .status_bar

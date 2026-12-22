@@ -417,10 +417,11 @@ pub(crate) fn new_web_view(related: Option<&webkit6::WebView>) -> webkit6::WebVi
     view
 }
 
-/// The line numbers after a click on their button: the text view flips
-/// them; from another view the click opens the text view with them on.
+/// A text-view toggle (line numbers, diff) after a click on its button: the
+/// text view flips it; from another view the click opens the text view with
+/// it on.
 #[cfg(feature = "preview-rich")]
-fn line_numbers_after_click(in_text: bool, on: bool) -> bool {
+fn text_toggle_after_click(in_text: bool, on: bool) -> bool {
     !(in_text && on)
 }
 
@@ -1490,7 +1491,7 @@ impl PreviewPanel {
                 line_btn.connect_clicked(move |_| {
                     let Some(ctx) = ctx.upgrade() else { return };
                     let in_text = ctx.mode.get() == ViewKind::Text;
-                    RenderCtx::set_line_numbers_active(line_numbers_after_click(
+                    RenderCtx::set_line_numbers_active(text_toggle_after_click(
                         in_text,
                         RenderCtx::line_numbers_active(),
                     ));
@@ -1509,8 +1510,10 @@ impl PreviewPanel {
                 let ctx = std::rc::Rc::downgrade(&ctx);
                 diff_btn.connect_clicked(move |_| {
                     let Some(ctx) = ctx.upgrade() else { return };
-                    if ctx.mode.get() == ViewKind::Text {
-                        ctx.diff.set(!ctx.diff.get());
+                    let in_text = ctx.mode.get() == ViewKind::Text;
+                    ctx.diff
+                        .set(text_toggle_after_click(in_text, ctx.diff.get()));
+                    if in_text {
                         ctx.sync_toggle_buttons();
                         ctx.render_current();
                     } else {
@@ -1871,10 +1874,17 @@ impl PreviewPanel {
             ViewKind::Text => "text",
             ViewKind::Table => "table",
         };
-        serde_json::json!({
+        #[cfg_attr(not(feature = "git"), allow(unused_mut))]
+        let mut toggles = serde_json::json!({
             "mode": mode,
             "line_numbers": self.ctx.line_btn.has_css_class("active"),
-        })
+        });
+        #[cfg(feature = "git")]
+        {
+            toggles["diff_offered"] = self.ctx.diff_btn.is_visible().into();
+            toggles["diff"] = self.ctx.diff_btn.has_css_class("active").into();
+        }
+        toggles
     }
 
     /// The mapped web view's bounds in its window, for a real click into it.
@@ -2117,11 +2127,11 @@ mod tests {
     }
 
     #[test]
-    fn the_line_number_button_flips_in_text_and_turns_on_from_elsewhere() {
-        assert!(line_numbers_after_click(true, false));
-        assert!(!line_numbers_after_click(true, true));
-        assert!(line_numbers_after_click(false, false));
-        assert!(line_numbers_after_click(false, true));
+    fn a_text_toggle_flips_in_text_and_turns_on_from_elsewhere() {
+        assert!(text_toggle_after_click(true, false));
+        assert!(!text_toggle_after_click(true, true));
+        assert!(text_toggle_after_click(false, false));
+        assert!(text_toggle_after_click(false, true));
     }
 
     #[test]
