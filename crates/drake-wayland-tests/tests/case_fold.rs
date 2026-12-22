@@ -216,6 +216,26 @@ fn kill_at(
     id: uuid::Uuid,
     checkpoint: &str,
 ) -> Result<()> {
+    kill_at_occurrence(
+        binaries,
+        data,
+        dir,
+        ("--test-reversal", action),
+        id,
+        (checkpoint, 1),
+    )
+}
+
+/// `drake <mode> <action> <dir> <id>` killed with SIGKILL where it reaches
+/// `checkpoint` for the `occurrence`th time.
+fn kill_at_occurrence(
+    binaries: &Binaries,
+    data: &Path,
+    dir: &Path,
+    (mode, action): (&str, &str),
+    id: uuid::Uuid,
+    (checkpoint, occurrence): (&str, usize),
+) -> Result<()> {
     // Socket paths are short: `sockaddr_un` limits them.
     let socket = PathBuf::from(format!(
         "/tmp/drake-case-fold-{}.sock",
@@ -225,12 +245,13 @@ fn kill_at(
     let result = (|| {
         listener.set_nonblocking(true)?;
         let mut child = Command::new(&binaries.drake)
-            .args(["--test-reversal", action])
+            .args([mode, action])
             .arg(dir)
             .arg(id.to_string())
             .env("XDG_DATA_HOME", data)
             .env("DRAKE_TEST_SOCKET", &socket)
             .env("DRAKE_TEST_CHECKPOINT", checkpoint)
+            .env("DRAKE_TEST_OCCURRENCE", occurrence.to_string())
             .env("DRAKE_TEST_JOB_ID", id.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -397,6 +418,39 @@ fn undo_killed(binaries: &Binaries, data: &Path, dir: &Path) -> Result<()> {
     require(failed.is_empty(), failed.join("; "))
 }
 
+/// An undo killed after both hops, then a Revert killed after it restored
+/// both hops (`Photo.JPG` back, the journal not settled): the old name
+/// `photo.jpg`, recorded absent, finds the restored entry on a
+/// case-insensitive filesystem. A second Revert must accept that and settle.
+fn revert_killed_after_restoring(binaries: &Binaries, data: &Path, dir: &Path) -> Result<()> {
+    fs::write(dir.join(NEW), CONTENT)?;
+    let id = uuid::Uuid::new_v4();
+    kill_at(
+        binaries,
+        data,
+        dir,
+        "case-rename-undo",
+        id,
+        "reversal-applied",
+    )?;
+    only(dir, OLD)?;
+    kill_at_occurrence(
+        binaries,
+        data,
+        dir,
+        ("--test-recovery", "revert"),
+        id,
+        ("reversal-atomic-restored", 2),
+    )?;
+    println!(
+        "revert killed after both restores: listing {:?}",
+        listing(dir)?
+    );
+    only(dir, NEW)?;
+    recover(binaries, data, dir, id, "revert")?;
+    only(dir, NEW)
+}
+
 /// Runs every scenario in its own folder under `parent`.
 fn scenarios(binaries: &Binaries, data: &Path, parent: &Path) -> Result<()> {
     let results = [
@@ -411,6 +465,12 @@ fn scenarios(binaries: &Binaries, data: &Path, parent: &Path) -> Result<()> {
         (
             "undo killed and recovered",
             in_folder(parent, |dir| undo_killed(binaries, data, dir)),
+        ),
+        (
+            "revert killed after restoring",
+            in_folder(parent, |dir| {
+                revert_killed_after_restoring(binaries, data, dir)
+            }),
         ),
         (
             "forward rename killed between the hops",

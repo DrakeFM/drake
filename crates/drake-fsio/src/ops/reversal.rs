@@ -1027,6 +1027,7 @@ impl Log {
             Record::Outcome { .. } => Some("reversal-outcome"),
             Record::Settled { .. } => Some("reversal-settled"),
             Record::AtomicDone { .. } => Some("reversal-atomic-done"),
+            Record::AtomicRestored { .. } => Some("reversal-atomic-restored"),
             _ => None,
         };
         let result = (|| {
@@ -2850,13 +2851,19 @@ fn preflight_compensation(log: &mut Log) -> io::Result<()> {
             );
         }
     }
-    for (p, state) in last_restored {
-        if !matches(identity(&path(&p))?.as_ref(), state.as_ref()) {
-            return Err(error(format!(
-                "restored path changed: {}",
-                path(&p).display()
-            )));
+    // A name restored absent may find the entry restored under another case
+    // of it, as the old name of a case-only rename does.
+    for (p, state) in &last_restored {
+        let now = identity(&path(p))?;
+        if matches(now.as_ref(), state.as_ref())
+            || (state.is_none() && now.is_some() && folded_onto_expected(p, &last_restored)?)
+        {
+            continue;
         }
+        return Err(error(format!(
+            "restored path changed: {}",
+            path(p).display()
+        )));
     }
     Ok(())
 }
