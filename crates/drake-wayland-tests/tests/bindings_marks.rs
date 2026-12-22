@@ -3613,6 +3613,11 @@ fn case_only_rename_in_a_case_insensitive_folder() {
             b.settle("the view lists Photo.jpg", |b| {
                 Ok(names(&mut b.run)? == ["Photo.jpg"])
             })?;
+            // The folder's watcher can list the new name before the rename
+            // job has finished and entered the history: undo only once it has.
+            b.settle("the rename is in the history", |b| {
+                Ok(b.run.inspect()?["history_depth"] == 1)
+            })?;
             chord(&["ctrl"], "z")?;
             b.settle("undo gives back photo.jpg", |_| {
                 Ok(dir_names(&folder)? == ["photo.jpg"])
