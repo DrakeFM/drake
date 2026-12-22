@@ -2106,11 +2106,18 @@ fn check_vanish_landing(b: &mut Bindings) -> Result<()> {
             && b.cursor_on("v5.txt")?
             && marked(b)?.is_empty())
     })?;
-    // Removed outside Drake: the folder watch lands on the row after it.
+    // Removed outside Drake from between two rows: the folder watch lands on
+    // the row after it, not the one before.
+    step_to(b, "v4.txt")?;
+    fs::remove_file(folder.join("v4.txt"))?;
+    b.settle_for("external delete mid-list, cursor after it", secs(10), |b| {
+        Ok(shown_names(b)? == ["v1.txt", "v5.txt"] && b.cursor_on("v5.txt")?)
+    })?;
+    // The first row removed outside Drake: the row after it.
     step_to(b, "v1.txt")?;
     fs::remove_file(folder.join("v1.txt"))?;
     b.settle_for("external delete, cursor after it", secs(10), |b| {
-        Ok(shown_names(b)? == ["v4.txt", "v5.txt"] && b.cursor_on("v4.txt")?)
+        Ok(shown_names(b)? == ["v5.txt"] && b.cursor_on("v5.txt")?)
     })
 }
 
