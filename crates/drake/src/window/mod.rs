@@ -179,6 +179,14 @@ type MetadataHook = Rc<dyn Fn(&[FileEntry])>;
 /// A status message's button: its label and what it runs.
 type StatusAction<'a> = (&'a str, Box<dyn Fn()>);
 
+/// Whether a status message is already in the log: a routed log event is, a
+/// message a window builds itself is not yet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Logged {
+    Yes,
+    No,
+}
+
 /// Opens `paths` with the application `id`, in a terminal when its desktop
 /// entry asks for one. Runs off the main loop: finding the application reads
 /// every `.desktop` file.
@@ -7539,7 +7547,7 @@ impl DrakeWindow {
                     win.show_status_message(strings::MSG_CLIPBOARD_EMPTY, tracing::Level::WARN);
                 }
                 Ok(Err(msg)) => {
-                    tracing::warn!(window_id = wid, "paste_into: system clipboard error: {msg}");
+                    tracing::debug!(window_id = wid, "paste_into: system clipboard error");
                     win.show_status_message(
                         &strings::msg_clipboard_note(&msg),
                         tracing::Level::WARN,
@@ -8195,8 +8203,15 @@ impl DrakeWindow {
         self.imp().status_active.get()
     }
 
+    /// Shows `text` in the status bar and writes it to the log at `level`.
     pub fn show_status_message(&self, text: &str, level: tracing::Level) {
-        self.show_status(text, level, None);
+        self.show_status(text, level, None, Logged::No);
+    }
+
+    /// Shows `text` in the status bar without writing it to the log, for a
+    /// message whose content the caller has already logged.
+    pub(crate) fn show_logged_status_message(&self, text: &str, level: tracing::Level) {
+        self.show_status(text, level, None, Logged::Yes);
     }
 
     pub(crate) fn show_status_action(
@@ -8206,13 +8221,22 @@ impl DrakeWindow {
         label: &str,
         action: impl Fn() + 'static,
     ) {
-        self.show_status(text, level, Some((label, Box::new(action))));
+        self.show_status(text, level, Some((label, Box::new(action))), Logged::No);
     }
 
-    fn show_status(&self, text: &str, level: tracing::Level, action: Option<StatusAction<'_>>) {
+    fn show_status(
+        &self,
+        text: &str,
+        level: tracing::Level,
+        action: Option<StatusAction<'_>>,
+        logged: Logged,
+    ) {
         let Some(bar) = self.imp().status_bar.borrow().clone() else {
             return;
         };
+        if logged == Logged::No {
+            drake_core::log::log_shown_status(self.window_id(), text, level);
+        }
         let gen = self.imp().status_msg_gen.get().wrapping_add(1);
         self.imp().status_msg_gen.set(gen);
         self.imp().status_active.set(true);
@@ -8296,7 +8320,7 @@ impl DrakeWindow {
         glib::spawn_future_local(async move {
             while let Ok(msg) = rx.recv().await {
                 let Some(win) = win_weak.upgrade() else { break };
-                win.show_status_message(&msg.text, msg.level);
+                win.show_logged_status_message(&msg.text, msg.level);
             }
         });
         self.imp().status_registration.set(Some(registration));

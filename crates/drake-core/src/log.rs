@@ -88,6 +88,21 @@ pub fn router() -> &'static StatusRouter {
     ROUTER.get_or_init(StatusRouter::new)
 }
 
+/// Target of the log line a window writes for each status message it shows. The
+/// status-bar layer skips it: that message is already on screen.
+pub const STATUS_SHOWN_TARGET: &str = "drake::status";
+
+/// Logs a status message window `window_id` shows, at the level of its tone.
+pub fn log_shown_status(window_id: u32, text: &str, level: tracing::Level) {
+    match level {
+        tracing::Level::ERROR => {
+            tracing::error!(target: STATUS_SHOWN_TARGET, window_id, "{text}");
+        }
+        tracing::Level::WARN => tracing::warn!(target: STATUS_SHOWN_TARGET, window_id, "{text}"),
+        _ => tracing::info!(target: STATUS_SHOWN_TARGET, window_id, "{text}"),
+    }
+}
+
 pub struct StatusBarLayer;
 
 impl<S> Layer<S> for StatusBarLayer
@@ -96,7 +111,7 @@ where
 {
     fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
         let level = *event.metadata().level();
-        if level > tracing::Level::WARN {
+        if level > tracing::Level::WARN || event.metadata().target() == STATUS_SHOWN_TARGET {
             return;
         }
 
@@ -328,4 +343,74 @@ pub fn init_draked() -> tracing_appender::non_blocking::WorkerGuard {
         .init();
 
     guard
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::Arc;
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if let Ok(mut out) = self.0.lock() {
+                out.extend_from_slice(buf);
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn captured_lines(run: impl FnOnce()) -> String {
+        let out = Captured::default();
+        let writer = out.clone();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .with_target(true),
+        );
+        tracing::subscriber::with_default(subscriber, run);
+        let bytes = out.0.lock().map_or_else(|_| Vec::new(), |b| b.clone());
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[test]
+    fn a_shown_status_message_is_logged_at_its_tone() {
+        let log = captured_lines(|| {
+            log_shown_status(3, "Couldn't save bookmark: disk full", tracing::Level::WARN);
+            log_shown_status(3, "Configuration reloaded", tracing::Level::INFO);
+            log_shown_status(3, "Can't read the file", tracing::Level::ERROR);
+        });
+        let line = |needle: &str| log.lines().find(|l| l.contains(needle)).unwrap_or("");
+        let warn = line("disk full");
+        assert!(
+            warn.contains(" WARN ") && warn.contains(STATUS_SHOWN_TARGET),
+            "{log}"
+        );
+        assert!(warn.contains("window_id=3"), "{log}");
+        assert!(line("reloaded").contains(" INFO "), "{log}");
+        assert!(line("Can't read").contains("ERROR "), "{log}");
+    }
+
+    #[test]
+    fn the_status_bar_skips_the_line_of_a_shown_message() {
+        const WINDOW: u32 = 900_017;
+        let (rx, registration) = router().register(WINDOW);
+        let subscriber = tracing_subscriber::registry().with(StatusBarLayer);
+        tracing::subscriber::with_default(subscriber, || {
+            log_shown_status(WINDOW, "already on screen", tracing::Level::WARN);
+            tracing::warn!(window_id = WINDOW, "routed");
+        });
+        router().unregister(registration);
+        let routed: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|m| m.text)
+            .collect();
+        assert_eq!(routed, ["routed"]);
+    }
 }

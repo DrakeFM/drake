@@ -658,7 +658,7 @@ fn finish_recovery(
             win.refresh();
         }
         if !errors.is_empty() {
-            win.show_status_message(&errors.join("; "), tracing::Level::WARN);
+            win.show_logged_status_message(&errors.join("; "), tracing::Level::WARN);
         }
     });
 }
