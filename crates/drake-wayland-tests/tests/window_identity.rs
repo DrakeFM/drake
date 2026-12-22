@@ -1172,6 +1172,19 @@ fn window_identity_components() {
         wait_until("one tab closed", SECONDS_10, || {
             Ok(fm.run.inspect()?["tabs"]["closed"] == 1)
         })?;
+        // The closed tab keeps only its state on the stack: the tab, its
+        // page and its views are freed while the window stays open.
+        let b_tabs = built_by_b.get("tab").copied().unwrap_or(0);
+        let b_pages = built_by_b.get("tab-page").copied().unwrap_or(0);
+        wait_until(
+            "the closed tab freed with the window open",
+            SECONDS_10,
+            || {
+                let c = fm.lifecycle()?["components"].clone();
+                Ok(int(&c["tab"]["reachable"], "tab reachable")? == 2 + b_tabs
+                    && int(&c["tab-page"]["reachable"], "page reachable")? == 2 + b_pages)
+            },
+        )?;
         let exercised = fm.lifecycle()?["components"].clone();
         require(
             ever(&exercised, "tab")? >= ever(&only_a, "tab")? + 2,

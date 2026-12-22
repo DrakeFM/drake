@@ -101,10 +101,9 @@ fn tabs_open_switch_close_reopen_shallow() {
             t["tabs"][1]["id"] == closed_id && t["active"] == 1,
             format!("reopened at its old place, active: {t}"),
         )?;
-        require(
-            t["tabs"][1]["path"] == text(&other).as_str(),
-            "the reopened tab kept its folder",
-        )?;
+        b.settle("the reopened tab lists its folder again", |b| {
+            Ok(tab_path(b, 1)? == text(&other).as_str())
+        })?;
 
         chord(&["ctrl"], "w")?;
         chord(&["ctrl"], "w")?;

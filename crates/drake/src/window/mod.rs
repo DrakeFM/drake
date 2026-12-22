@@ -8039,9 +8039,7 @@ impl DrakeWindow {
             imp.git_label_effect
                 .replace(crate::core::effect::EffectId(0)),
         );
-        for closed in imp.closed_tabs.borrow_mut().drain(..) {
-            closed.tab.retire();
-        }
+        imp.closed_tabs.borrow_mut().clear();
         if let Some(panel) = imp.preview_panel.borrow().as_ref() {
             panel.clear_content();
         }

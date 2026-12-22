@@ -122,13 +122,29 @@ impl TabWeak {
     }
 }
 
-/// The cursor and marks a duplicated tab starts with, applied when its
-/// listing arrives.
+/// The cursor, marks and scroll position a duplicated or reopened tab
+/// starts with, applied when its listing arrives.
 #[derive(Clone, Default)]
 pub struct TabSeed {
     pub dir: PathBuf,
     pub marks: Vec<PathBuf>,
     pub cursor: Option<PathBuf>,
+    pub scroll: Option<f64>,
+}
+
+/// Everything a tab is that a new tab can be built from: its folder and
+/// history, cursor, marks, scroll position, view settings and preview pin.
+#[derive(Clone)]
+pub struct TabState {
+    pub folder: PathBuf,
+    pub history: Vec<PathBuf>,
+    pub pos: usize,
+    pub seed: TabSeed,
+    pub view: ViewKind,
+    pub flat: bool,
+    pub hidden: bool,
+    pub thumb_px: u32,
+    pub pinned: Option<PathBuf>,
 }
 
 /// The width a notebook's header gives its tabs, while the header shows.
@@ -626,36 +642,108 @@ impl DrakeWindow {
     /// Opens `folder` in a new tab right of the focused pane's active tab;
     /// it becomes active when `activate` asks for it.
     pub(crate) fn open_tab(&self, folder: PathBuf, activate: bool) -> Rc<Tab> {
-        self.open_tab_seeded(folder, activate, |_| {})
+        let pane = self.imp().pane();
+        let at = pane.active_index() + 1;
+        self.open_tab_at(&pane, at, Tab::new(), folder, None, activate)
     }
 
-    fn open_tab_seeded(
+    /// Builds `tab` at strip position `at` of `pane` and lists `folder` in
+    /// it; `state`, when given, is the history, cursor, marks, scroll, view
+    /// settings and pin it starts with.
+    fn open_tab_at(
         &self,
+        pane: &Rc<Pane>,
+        at: usize,
+        tab: Rc<Tab>,
         folder: PathBuf,
+        state: Option<TabState>,
         activate: bool,
-        seed: impl FnOnce(&Rc<Tab>),
     ) -> Rc<Tab> {
-        let pane = self.imp().pane();
-        let tab = Tab::new();
-        seed(&tab);
-        let at = pane.insert_after_active(Rc::clone(&tab));
+        let (view, flat) = match state {
+            Some(state) => {
+                tab.nav_history.replace(state.history);
+                tab.nav_pos.set(state.pos);
+                tab.show_hidden.set(state.hidden);
+                tab.thumb_cell_size.set(state.thumb_px);
+                tab.pinned_preview.replace(state.pinned);
+                tab.seed.replace(Some(state.seed));
+                (state.view, state.flat)
+            }
+            None => (ViewKind::Detail, false),
+        };
+        let at = pane.insert(at, Rc::clone(&tab));
         self.core()
             .borrow_mut()
             .open_tab(tab.id.raw(), TabView::new(folder.clone()));
         self.add_tab_page(&tab, Some(at));
         tracing::debug!(tab = tab.id.raw(), at, activate, folder = %folder.display(), "tab: opened");
-        let replace = tab.nav_history.borrow().len();
+        let replace = !tab.nav_history.borrow().is_empty();
         self.with_tab(&tab, || {
-            if replace > 0 {
+            if replace {
                 self.navigate_intent(&folder, NavIntent::ReplacePos(tab.nav_pos.get()));
             } else {
                 self.navigate(folder);
+            }
+            if view != ViewKind::Detail {
+                self.set_view(view);
+            }
+            if flat {
+                self.set_flat_view(true, "restore");
             }
         });
         if activate {
             self.show_tab(&tab);
         }
         tab
+    }
+
+    /// Scrolls the acting tab's list to `value` once its rows are laid out.
+    pub(crate) fn restore_scroll(&self, value: f64) {
+        let win = self.downgrade();
+        let tab_ref = self.tab_ref();
+        glib::idle_add_local_once(move || {
+            let Some(win) = win.upgrade() else { return };
+            let Some(_acting) = win.enter(&tab_ref) else {
+                return;
+            };
+            if let Some(scroll) = win.imp().tab().file_scroll.borrow().as_ref() {
+                let adj = scroll.vadjustment();
+                adj.set_value(value.min(adj.upper() - adj.page_size()).max(0.0));
+                tracing::debug!(value, "tab: scroll restored");
+            }
+        });
+    }
+
+    /// What a duplicate or a reopen of `tab` is built from.
+    pub(crate) fn tab_state(&self, tab: &Rc<Tab>) -> Option<TabState> {
+        let folder = self.tab_folder(tab)?;
+        let (marks, cursor) = self.with_tab(tab, || {
+            let cursor = self
+                .snapshot_cursor_path()
+                .or_else(|| tab.sel_anchor.borrow().clone());
+            (self.marks_by_path(), cursor)
+        });
+        let scroll = tab
+            .file_scroll
+            .borrow()
+            .as_ref()
+            .map(|s| s.vadjustment().value());
+        Some(TabState {
+            folder: folder.clone(),
+            history: tab.nav_history.borrow().clone(),
+            pos: tab.nav_pos.get(),
+            seed: TabSeed {
+                dir: folder,
+                marks,
+                cursor,
+                scroll,
+            },
+            view: tab.current_view.get(),
+            flat: tab.flat_view.get(),
+            hidden: tab.show_hidden.get(),
+            thumb_px: tab.thumb_cell_size.get(),
+            pinned: tab.pinned_preview.borrow().clone(),
+        })
     }
 
     /// The folder `tab` lists, or the one it is opening while its first
@@ -714,49 +802,20 @@ impl DrakeWindow {
         });
     }
 
-    /// `tab.duplicate`: a copy of `tab` with its history, view settings,
-    /// cursor and marks, right of it and active.
+    /// `tab.duplicate`: a copy of `tab` with its whole state, right of it
+    /// and active.
     pub(crate) fn duplicate_tab(&self, tab: &Rc<Tab>) {
         let Some(pane) = self.imp().panes.borrow().pane_of(tab) else {
             return;
         };
-        if pane.set_active(tab) {
-            self.show_tab(tab);
-        }
-        let Some(folder) = self.tab_folder(tab) else {
+        let Some(index) = pane.index_of(tab) else {
             return;
         };
-        let (marks, cursor) = self.with_tab(tab, || {
-            let cursor = self
-                .snapshot_cursor_path()
-                .or_else(|| tab.sel_anchor.borrow().clone());
-            (self.marks_by_path(), cursor)
-        });
-        let source = Rc::clone(tab);
-        self.open_tab_seeded(folder.clone(), true, move |copy| {
-            copy.nav_history
-                .replace(source.nav_history.borrow().clone());
-            copy.nav_pos.set(source.nav_pos.get());
-            copy.current_view.set(ViewKind::Detail);
-            copy.show_hidden.set(source.show_hidden.get());
-            copy.thumb_cell_size.set(source.thumb_cell_size.get());
-            copy.seed.replace(Some(TabSeed {
-                dir: folder,
-                marks,
-                cursor,
-            }));
-        });
-        let view = tab.current_view.get();
-        let flat = tab.flat_view.get();
-        let copy = self.imp().shown_tab();
-        self.with_tab(&copy, || {
-            if view != ViewKind::Detail {
-                self.set_view(view);
-            }
-            if flat {
-                self.set_flat_view(true, "duplicate");
-            }
-        });
+        let Some(state) = self.tab_state(tab) else {
+            return;
+        };
+        let folder = state.folder.clone();
+        self.open_tab_at(&pane, index + 1, Tab::new(), folder, Some(state), true);
     }
 
     /// `tab.close`: closes `tab`. The last tab of a pane closes the window.
@@ -790,6 +849,7 @@ impl DrakeWindow {
                 cell.stop_editing(true);
             }
         });
+        let state = self.tab_state(tab);
         tab.retire();
         if pane.remove(tab).is_none() {
             return;
@@ -801,13 +861,22 @@ impl DrakeWindow {
                 notebook.remove_page(Some(n));
             }
         }
+        tab.page.take();
+        tab.strip_entry.take();
+        tab.strip_label.take();
         self.core().borrow_mut().close_tab(tab.id.raw());
         tracing::debug!(tab = tab.id.raw(), index, "tab: closed");
-        self.imp().closed_tabs.borrow_mut().push(ClosedTab {
-            tab: Rc::clone(tab),
-            pane: Rc::downgrade(&pane),
-            index,
-        });
+        if let Some(state) = state {
+            let mut closed = self.imp().closed_tabs.borrow_mut();
+            closed.push(ClosedTab {
+                id: tab.id,
+                state,
+                pane: Rc::downgrade(&pane),
+                index,
+            });
+            let over = closed.len().saturating_sub(crate::tuning::tabs::CLOSED_MAX);
+            closed.drain(..over);
+        }
         self.sync_strip(&pane);
     }
 
@@ -840,28 +909,16 @@ impl DrakeWindow {
             Some(pane) => (pane, closed.index),
             None => (self.imp().pane(), usize::MAX),
         };
-        let tab = closed.tab;
-        let at = pane.insert(index, Rc::clone(&tab));
-        tab.open.set(true);
-        let path = tab.dir_model.current_path();
-        self.core().borrow_mut().open_tab(
-            tab.id.raw(),
-            TabView {
-                cwd: path.clone(),
-                view: super::to_core_view(tab.current_view.get()),
-                flat: tab.flat_view.get(),
-                selection: self.with_tab(&tab, || self.selected_paths()),
-            },
+        let folder = closed.state.folder.clone();
+        let tab = self.open_tab_at(
+            &pane,
+            index,
+            Tab::with_id(closed.id),
+            folder,
+            Some(closed.state),
+            true,
         );
-        self.insert_tab_page(&tab, Some(at));
-        tracing::debug!(tab = tab.id.raw(), at, "tab: reopened");
-        self.with_tab(&tab, || {
-            if !path.as_os_str().is_empty() {
-                self.arm_watch(&path);
-                self.refresh();
-            }
-        });
-        self.show_tab(&tab);
+        tracing::debug!(tab = tab.id.raw(), "tab: reopened");
         self.grab_active_view_focus();
     }
 

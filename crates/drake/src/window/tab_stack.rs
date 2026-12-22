@@ -459,6 +459,9 @@ impl DrakeWindow {
                 win.queue_preview_refresh();
                 win.start_pending_rename_after_listing();
                 win.search_changed();
+                if let Some(value) = win.imp().tab().pending_scroll.take() {
+                    win.restore_scroll(value);
+                }
             }),
         );
 

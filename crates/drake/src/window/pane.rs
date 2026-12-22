@@ -53,8 +53,10 @@ pub struct Tab {
     pub page: RefCell<Option<gtk4::Widget>>,
     pub strip_label: RefCell<Option<gtk4::Label>>,
     pub strip_entry: RefCell<Option<gtk4::Widget>>,
-    /// The cursor and marks a duplicate starts with.
+    /// The cursor, marks and scroll a duplicate or a reopened tab starts with.
     pub seed: RefCell<Option<super::tabs::TabSeed>>,
+    /// The scroll position to restore once the seeded listing has landed.
+    pub pending_scroll: Cell<Option<f64>>,
 
     pub nav_history: RefCell<Vec<PathBuf>>,
     pub nav_pos: Cell<usize>,
@@ -134,14 +136,20 @@ pub struct Tab {
 
 impl Tab {
     pub fn new() -> Rc<Self> {
+        Self::with_id(TabId::next())
+    }
+
+    /// A tab that takes over `id`: a reopened tab keeps the id it had.
+    pub fn with_id(id: TabId) -> Rc<Self> {
         Rc::new(Self {
-            id: TabId::next(),
+            id,
             home: Cell::new(PaneRole::Primary),
             open: Cell::new(true),
             page: RefCell::new(None),
             strip_label: RefCell::new(None),
             strip_entry: RefCell::new(None),
             seed: RefCell::new(None),
+            pending_scroll: Cell::new(None),
             nav_history: RefCell::new(Vec::new()),
             nav_pos: Cell::new(0),
             nav_generation: Cell::new(crate::core::effect::EffectId(0)),
@@ -380,10 +388,12 @@ impl Pane {
     }
 }
 
-/// A closed tab on the window's stack: the tab with its whole state, the
-/// pane it came from and where it stood there.
+/// A closed tab on the window's stack: its id, the state a reopen rebuilds
+/// it from, the pane it came from and where it stood there. The tab itself,
+/// its widgets and its listing are gone.
 pub struct ClosedTab {
-    pub tab: Rc<Tab>,
+    pub id: TabId,
+    pub state: super::tabs::TabState,
     pub pane: std::rc::Weak<Pane>,
     pub index: usize,
 }
