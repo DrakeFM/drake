@@ -5,7 +5,7 @@
 
 mod bindings_support;
 
-use bindings_support::{chord, pause, session, tap, Bindings};
+use bindings_support::{chord, pause, search_jump, session, tap, Bindings};
 use harness::{json, require, truthy, Result};
 use serde_json::Value;
 
@@ -311,5 +311,68 @@ fn tabs_share_the_strip_and_narrow_tabs_drop_their_close_button() {
             ok,
             format!("only the active narrow tab keeps its close button: {t}"),
         )
+    });
+}
+
+fn clipboard(b: &mut Bindings) -> Result<Value> {
+    Ok(b.run.inspect()?["snapshot"]["clipboard"].clone())
+}
+
+/// Keys go only to the focused region: a sidebar folder place copies itself
+/// and takes a paste, never a cut; the column headers copy nothing, and
+/// Ctrl+T there opens the pane's folder.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn tabs_region_clipboard_keys() {
+    session("tabs_region_clipboard", "normal", |b| {
+        let a = b.run.a.clone();
+        let other = b.run.b.clone();
+        b.run.goto(&other)?;
+        b.focus_file_view()?;
+        search_jump(b, "B-only")?;
+        b.settle("cursor on B-only.txt", |b| b.cursor_on("B-only.txt"))?;
+        chord(&["ctrl"], "c")?;
+        b.settle("the file is copied", |b| {
+            Ok(clipboard(b)?["paths"][0] == text(&other.join("B-only.txt")).as_str())
+        })?;
+
+        chord(&["ctrl"], "Left")?;
+        b.settle("focus on the first sidebar place (A)", |b| {
+            Ok(b.key("focus_region")? == "sidebar" && b.key("sidebar_row")? == 0)
+        })?;
+        chord(&["ctrl"], "v")?;
+        b.settle("Ctrl+V on a folder place pastes into it", |_| {
+            Ok(a.join("B-only.txt").exists())
+        })?;
+        let cuts = b.acted("cut")?;
+        chord(&["ctrl"], "x")?;
+        pause(0.4);
+        require(b.acted("cut")? == cuts, "Ctrl+X on a place cuts nothing")?;
+        chord(&["ctrl"], "c")?;
+        b.settle("Ctrl+C on a folder place copies that folder", |b| {
+            let c = clipboard(b)?;
+            Ok(c["paths"].as_array().is_some_and(|p| p.len() == 1)
+                && c["paths"][0] == text(&a).as_str())
+        })?;
+
+        b.focus_file_view()?;
+        tap("Tab")?;
+        b.settle("column headers focused", |b| {
+            Ok(b.key("scope")? == "file-view.headers")
+        })?;
+        let copies = b.acted("copy")?;
+        chord(&["ctrl"], "c")?;
+        pause(0.4);
+        require(
+            b.acted("copy")? == copies && clipboard(b)?["paths"][0] == text(&a).as_str(),
+            "Ctrl+C on a column header copied",
+        )?;
+        chord(&["ctrl"], "t")?;
+        b.settle("Ctrl+T on a column header opens the pane's folder", |b| {
+            Ok(count(b)? == 2 && tab_path(b, 1)? == text(&other).as_str())
+        })?;
+        let clip = clipboard(b)?;
+        b.run
+            .record("tabs-region-clipboard", json!({"clipboard": clip}))
     });
 }

@@ -7134,9 +7134,14 @@ impl DrakeWindow {
             return;
         }
         self.announce_marked(paths.len(), strings::msg_copy_marked);
+        self.copy_paths(paths);
+    }
+
+    /// Puts `paths` on the clipboard for a copy.
+    pub(crate) fn copy_paths(&self, paths: Vec<PathBuf>) {
         tracing::debug!(
             window_id = self.window_id(),
-            "copy_selected: {} path(s): {:?}",
+            "copy: {} path(s): {:?}",
             paths.len(),
             paths
         );
@@ -7144,6 +7149,21 @@ impl DrakeWindow {
             window_id: self.window_id(),
             paths,
         });
+    }
+
+    /// Whether Ctrl+C, Ctrl+X or Ctrl+V (`action`) means something where
+    /// focus is: a pane's file list acts on its marks or folder; the strip
+    /// and the column headers own nothing to copy; the sidebar copies and
+    /// takes pastes on a folder place only and never cuts.
+    pub(crate) fn clipboard_key_applies(&self, action: &str) -> bool {
+        if self.focus_in_strip() || self.focus_is_in_headers() {
+            return false;
+        }
+        match self.focused_sidebar_place() {
+            Some(tabs::SidebarPlace::Folder(_)) => action != "cut",
+            Some(tabs::SidebarPlace::Other) => false,
+            None => true,
+        }
     }
 
     fn write_system_clipboard(&self, kind: crate::core::ClipKind, paths: Vec<std::path::PathBuf>) {

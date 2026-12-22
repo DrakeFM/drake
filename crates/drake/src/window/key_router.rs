@@ -371,10 +371,9 @@ impl DrakeWindow {
                     .is_some_and(|p| p.widget().is_visible() && p.can_find())),
             #[cfg(not(feature = "preview-rich"))]
             "find" | "preview.theater" => Unavailable,
-            "copy" => yes(not_text
-                && !self.focus_in_strip()
-                && self.focus_widget_class() != WidgetClass::Document),
-            "cut" | "paste" => yes(not_text && !self.focus_in_strip()),
+            "copy" | "cut" | "paste" => yes(not_text
+                && (name(hit) != "copy" || self.focus_widget_class() != WidgetClass::Document)
+                && self.clipboard_key_applies(name(hit))),
             "search.next" | "search.previous" => {
                 yes(DRAKE.scope_def(hit.scope).name == "search-line" || self.search_term_active())
             }
@@ -804,7 +803,21 @@ impl DrakeWindow {
                 self.trash_selected();
                 true
             }
-            // binding: copy / cut / paste (window) — files, not text
+            // binding: copy / cut / paste (window) — files, not text: a sidebar
+            // folder place copies or takes a paste itself
+            "copy" | "paste" if self.focused_sidebar_place().is_some() => {
+                match self.focused_sidebar_place() {
+                    Some(super::tabs::SidebarPlace::Folder(folder)) if action == "copy" => {
+                        self.copy_paths(vec![folder]);
+                        true
+                    }
+                    Some(super::tabs::SidebarPlace::Folder(folder)) => {
+                        self.paste_into(folder);
+                        true
+                    }
+                    _ => false,
+                }
+            }
             "copy" => {
                 self.copy_selected();
                 true
