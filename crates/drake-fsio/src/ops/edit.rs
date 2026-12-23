@@ -252,6 +252,30 @@ impl FileEdit {
         }
     }
 
+    /// The paths an undo or redo of this edit reads and writes. A copy's
+    /// reversal only reads its sources; an undo that moves copies to the
+    /// trash claims no trash path, as its trash entry's name is unique by
+    /// exclusive creation.
+    pub fn claims(&self) -> Vec<crate::write_lock::Claim> {
+        use crate::write_lock::Claim;
+        match self {
+            Self::Job {
+                kind: JobKind::Copy,
+                leaves,
+                staging,
+                ..
+            } => leaves
+                .iter()
+                .flat_map(|l| [Claim::read(&l.src), Claim::write(&l.dst)])
+                .chain(std::iter::once(Claim::write(staging)))
+                .collect(),
+            Self::Hardlink {
+                target, link_path, ..
+            } => vec![Claim::write(link_path), Claim::read(target)],
+            _ => self.lock_paths().into_iter().map(Claim::write).collect(),
+        }
+    }
+
     /// Replaces the link from `forward`'s old state to its new one, or back.
     fn replace_link(&self, forward: bool) -> io::Result<()> {
         let Self::LinkReplaced {
@@ -1717,6 +1741,78 @@ mod tests {
             FileEdit::MkDir { created, .. } => assert!(created.get()),
             other => panic!("expected MkDir, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn reversal_claims_follow_the_claims_table() {
+        use crate::write_lock::Claim;
+        let p = PathBuf::from;
+        let rename = FileEdit::Rename {
+            dir: p("/d"),
+            old: "a".into(),
+            new: "b".into(),
+        };
+        assert_eq!(
+            rename.claims(),
+            [Claim::write("/d/a"), Claim::write("/d/b")]
+        );
+        let copy = FileEdit::Job {
+            kind: JobKind::Copy,
+            leaves: vec![Leaf::created(p("/s/x"), p("/t/x"))],
+            staging: p("/j/1.staging"),
+            shelf: Vec::new(),
+        };
+        assert_eq!(
+            copy.claims(),
+            [
+                Claim::read("/s/x"),
+                Claim::write("/t/x"),
+                Claim::write("/j/1.staging")
+            ],
+            "a copy's reversal only reads its sources"
+        );
+        let moved = FileEdit::Job {
+            kind: JobKind::Move,
+            leaves: vec![Leaf::created(p("/s/x"), p("/t/x"))],
+            staging: p("/j/1.staging"),
+            shelf: Vec::new(),
+        };
+        assert_eq!(
+            moved.claims(),
+            [
+                Claim::write("/s/x"),
+                Claim::write("/t/x"),
+                Claim::write("/j/1.staging")
+            ]
+        );
+        let exact = FileEdit::TrashExact {
+            entries: vec![TrashRef {
+                src: p("/h/f"),
+                info: p("/T/info/f.trashinfo"),
+                payload: p("/T/files/f"),
+                dev: 1,
+                ino: 2,
+            }],
+        };
+        assert_eq!(
+            exact.claims(),
+            [
+                Claim::write("/h/f"),
+                Claim::write("/T/info/f.trashinfo"),
+                Claim::write("/T/files/f")
+            ]
+        );
+        let hardlink = FileEdit::Hardlink {
+            target: p("/h/t"),
+            link_path: p("/h/l"),
+            created: Cell::new(true),
+        };
+        assert_eq!(
+            hardlink.claims(),
+            [Claim::write("/h/l"), Claim::read("/h/t")]
+        );
+        let mkdir = mkdir_edit(p("/h/new"));
+        assert_eq!(mkdir.claims(), [Claim::write("/h/new")]);
     }
 
     #[test]

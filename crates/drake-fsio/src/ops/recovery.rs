@@ -76,6 +76,11 @@ pub(crate) fn jobs_dir() -> PathBuf {
     jobs_base().join("drake").join("jobs")
 }
 
+/// The staging folder of transfer job `id`.
+pub fn staging_dir_for(id: Uuid) -> PathBuf {
+    jobs_dir().join(format!("{id}.staging"))
+}
+
 pub struct RecoveryLog {
     file: Option<File>,
     path: PathBuf,
@@ -87,7 +92,7 @@ impl RecoveryLog {
     pub fn begin(id: Uuid, kind: JobKind) -> Self {
         let dir = jobs_dir();
         let path = dir.join(format!("{id}.journal"));
-        let staging = dir.join(format!("{id}.staging"));
+        let staging = staging_dir_for(id);
         let mut log = Self {
             file: None,
             path,

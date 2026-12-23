@@ -37,6 +37,6 @@ pub mod transfer_data;
 pub mod window;
 
 /// `/proc/self/exe` remains executable if installation replaces the on-disk binary.
-pub use drake_fsio::{helper_exe, WRITE_LOCK};
+pub use drake_fsio::{helper_exe, write_lock, WRITE_LOCK};
 
 pub static NEXT_WINDOW_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);

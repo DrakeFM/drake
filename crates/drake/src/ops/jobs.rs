@@ -303,6 +303,39 @@ impl JobPlan {
     }
 }
 
+impl JobPlan {
+    /// The paths job `id` reads and writes, for the conflict check of undo and
+    /// redo: its write lock, a transfer's staging folder, a copy's sources and
+    /// a hard link's target as reads.
+    pub fn claims(&self, id: Uuid) -> Vec<crate::write_lock::Claim> {
+        use crate::write_lock::Claim;
+        let mut claims: Vec<Claim> = self.lock_paths().into_iter().map(Claim::write).collect();
+        if let Some(crate::ops::mutate_helper::MutationReq::Hardlink { target, .. }) =
+            &self.mutation
+        {
+            claims.push(Claim::read(target));
+        }
+        if self.is_transfer() {
+            if self.kind == JobKind::Copy {
+                claims.extend(self.sources.iter().map(Claim::read));
+            }
+            if matches!(self.kind, JobKind::Copy | JobKind::Move) {
+                claims.push(Claim::write(crate::ops::recovery::staging_dir_for(id)));
+            }
+        }
+        claims
+    }
+
+    /// Whether the job runs in a transfer child.
+    pub fn is_transfer(&self) -> bool {
+        self.mutation.is_none()
+            && self.bytes.is_none()
+            && self.unique_bytes.is_none()
+            && self.trash.is_none()
+            && matches!(self.kind, JobKind::Copy | JobKind::Move | JobKind::Delete)
+    }
+}
+
 #[derive(Debug)]
 pub enum WorkerOutcome {
     WrittenBytes {
@@ -738,10 +771,7 @@ impl JobManager {
             tracing::info!(job_id = %id, kind = ?plan.kind, "job: submitted while stopping; not started");
             progress.request_cancel();
         }
-        let is_transfer = plan.mutation.is_none()
-            && plan.bytes.is_none()
-            && plan.unique_bytes.is_none()
-            && matches!(plan.kind, JobKind::Copy | JobKind::Move | JobKind::Delete);
+        let is_transfer = plan.is_transfer();
 
         let cohort = crate::ops::reversal_helper::client::current_cohort();
         let phase = Phase::default();
@@ -1271,5 +1301,68 @@ fn run_mutation(id: Uuid, req: crate::ops::mutate_helper::MutationReq) -> Worker
             no_trash,
         },
         MutationDone::Err { message, no_trash } => WorkerOutcome::Failed { message, no_trash },
+    }
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+    use crate::write_lock::Claim;
+
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    #[test]
+    fn job_claims_follow_the_claims_table() {
+        let id = Uuid::from_u128(5);
+        let staging = crate::ops::recovery::staging_dir_for(id);
+        let copy = JobPlan::copy(vec![p("/s/a")], p("/d"), ConflictPolicy::KeepBoth);
+        assert_eq!(
+            copy.claims(id),
+            [
+                Claim::write("/d/a"),
+                Claim::read("/s/a"),
+                Claim::write(&staging)
+            ]
+        );
+        let moved = JobPlan::move_(vec![p("/s/a")], p("/d"), ConflictPolicy::KeepBoth, false);
+        assert_eq!(
+            moved.claims(id),
+            [
+                Claim::write("/s/a"),
+                Claim::write("/d/a"),
+                Claim::write(&staging)
+            ]
+        );
+        assert_eq!(
+            JobPlan::delete(vec![p("/s/a")]).claims(id),
+            [Claim::write("/s/a")]
+        );
+        assert_eq!(
+            JobPlan::trash(vec![p("/s/a")]).claims(id),
+            [Claim::write("/s/a")]
+        );
+        assert_eq!(
+            JobPlan::rename(p("/s/a"), "b".into()).claims(id),
+            [Claim::write("/s/a"), Claim::write("/s/b")]
+        );
+        assert_eq!(
+            JobPlan::hardlink(p("/s/t"), p("/s/l")).claims(id),
+            [Claim::write("/s/l"), Claim::read("/s/t")]
+        );
+        assert_eq!(
+            JobPlan::paste_bytes(p("/s/n"), Vec::new()).claims(id),
+            [Claim::write("/s/n")]
+        );
+        assert_eq!(
+            JobPlan::create_unique(
+                p("/s"),
+                "n".into(),
+                crate::core::UniqueCreateKind::Bytes { bytes: Vec::new() }
+            )
+            .claims(id),
+            [Claim::write("/s")]
+        );
     }
 }

@@ -8,10 +8,82 @@ fn overlaps(a: &Path, b: &Path) -> bool {
     a == b || a.starts_with(b) || b.starts_with(a)
 }
 
+/// How an operation uses a path it claims.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+}
+
+/// An absolute path an operation reads or writes, captured when it starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Claim {
+    pub path: PathBuf,
+    pub access: Access,
+}
+
+impl Claim {
+    pub fn read(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            access: Access::Read,
+        }
+    }
+
+    pub fn write(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            access: Access::Write,
+        }
+    }
+
+    /// Two claims conflict when their paths are equal or one lies under the
+    /// other, unless both only read.
+    pub fn clashes(&self, other: &Claim) -> bool {
+        overlaps(&self.path, &other.path)
+            && !(self.access == Access::Read && other.access == Access::Read)
+    }
+}
+
+/// What a conflict names of the job holding the claims.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Holder {
+    pub kind: String,
+    pub label: String,
+}
+
+/// A running job's claim that an undo or redo would touch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Conflict {
+    pub job: Uuid,
+    pub kind: String,
+    pub label: String,
+    /// The path of the refused undo or redo.
+    pub path: PathBuf,
+    /// The running job's path it overlaps.
+    pub claimed: PathBuf,
+    pub claimed_access: Access,
+}
+
+#[derive(Default)]
+struct Claims {
+    holder: Holder,
+    claims: Vec<Claim>,
+}
+
+/// Write admission for every job of the process, and the read and write
+/// claims an undo or redo is checked against.
+///
+/// Admission (`try_register_job`, `try_register_claimed`, `try_guard`) checks
+/// write paths against write paths only. `try_register_reversal` checks every
+/// claim of the reversal against every claim of every other holder. Claims
+/// are lexical: aliases (symlinked folders, bind mounts, hard links) and
+/// other processes are not seen.
 #[derive(Default)]
 pub struct WriteLock {
     locked: Mutex<HashSet<PathBuf>>,
     by_job: Mutex<HashMap<Uuid, Vec<PathBuf>>>,
+    claims: Mutex<HashMap<Uuid, Claims>>,
 }
 
 impl WriteLock {
@@ -25,15 +97,88 @@ impl WriteLock {
     }
 
     pub fn try_register_job(&self, id: Uuid, paths: &[PathBuf]) -> bool {
+        self.try_register_claimed(id, paths, &[], Holder::default())
+    }
+
+    /// Admits job `id` when its `lock` paths overlap no locked path, as
+    /// `try_register_job` does, and keeps `claims` (with `lock` as write
+    /// claims) for the conflict check of undo and redo.
+    pub fn try_register_claimed(
+        &self,
+        id: Uuid,
+        lock: &[PathBuf],
+        claims: &[Claim],
+        holder: Holder,
+    ) -> bool {
         let mut locked = self.locked.lock().unwrap();
-        if paths.iter().any(|p| locked.iter().any(|q| overlaps(p, q))) {
+        if lock.iter().any(|p| locked.iter().any(|q| overlaps(p, q))) {
             return false;
         }
-        for p in paths {
+        for p in lock {
             locked.insert(p.clone());
         }
-        self.by_job.lock().unwrap().insert(id, paths.to_vec());
+        self.by_job.lock().unwrap().insert(id, lock.to_vec());
+        let mut all: Vec<Claim> = lock.iter().cloned().map(Claim::write).collect();
+        for claim in claims {
+            if !all.contains(claim) {
+                all.push(claim.clone());
+            }
+        }
+        self.store_claims(id, holder, all);
         true
+    }
+
+    /// Checks `claims` against every other holder's claims and, when none
+    /// conflicts, registers them and locks their write paths, under one
+    /// acquisition: no job can be admitted between the check and the
+    /// registration.
+    pub fn try_register_reversal(
+        &self,
+        id: Uuid,
+        claims: &[Claim],
+        holder: Holder,
+    ) -> Result<(), Conflict> {
+        let mut locked = self.locked.lock().unwrap();
+        let mut by_job = self.by_job.lock().unwrap();
+        let mut held = self.claims.lock().unwrap();
+        if let Some(conflict) = first_conflict(&held, claims, Some(id)) {
+            return Err(conflict);
+        }
+        let writes: Vec<PathBuf> = claims
+            .iter()
+            .filter(|c| c.access == Access::Write)
+            .map(|c| c.path.clone())
+            .collect();
+        for p in &writes {
+            locked.insert(p.clone());
+        }
+        by_job.insert(id, writes);
+        if held.contains_key(&id) {
+            tracing::warn!(%id, "write-lock: a reversal registers under an id that already holds claims");
+        }
+        held.insert(
+            id,
+            Claims {
+                holder,
+                claims: claims.to_vec(),
+            },
+        );
+        Ok(())
+    }
+
+    /// The first registered claim, other than `except`'s, that one of
+    /// `claims` conflicts with. Changes nothing: a later registration checks
+    /// again.
+    pub fn conflict(&self, claims: &[Claim], except: Option<Uuid>) -> Option<Conflict> {
+        first_conflict(&self.claims.lock().unwrap(), claims, except)
+    }
+
+    fn store_claims(&self, id: Uuid, holder: Holder, claims: Vec<Claim>) {
+        let mut held = self.claims.lock().unwrap();
+        if held.contains_key(&id) {
+            tracing::warn!(%id, "write-lock: a job registers under an id that already holds claims");
+        }
+        held.insert(id, Claims { holder, claims });
     }
 
     pub fn release_job(&self, id: Uuid) {
@@ -44,6 +189,7 @@ impl WriteLock {
                 locked.remove(p);
             }
         }
+        self.claims.lock().unwrap().remove(&id);
     }
 
     pub fn rekey(&self, from: Uuid, to: Uuid) {
@@ -53,8 +199,19 @@ impl WriteLock {
             // `locked`, where no release could reach them.
             by_job.entry(to).or_default().extend(paths);
         }
+        drop(by_job);
+        let mut held = self.claims.lock().unwrap();
+        if let Some(moved) = held.remove(&from) {
+            let entry = held.entry(to).or_insert_with(|| Claims {
+                holder: moved.holder.clone(),
+                claims: Vec::new(),
+            });
+            entry.claims.extend(moved.claims);
+        }
     }
 
+    /// Hands the paths of `keep` that `from` holds to `to`, with their claims
+    /// of either access.
     pub fn rekey_paths(&self, from: Uuid, to: Uuid, keep: &[PathBuf]) {
         let mut by_job = self.by_job.lock().unwrap();
         let Some(paths) = by_job.get_mut(&from) else {
@@ -70,6 +227,29 @@ impl WriteLock {
         });
         if !moved.is_empty() {
             by_job.entry(to).or_default().extend(moved);
+        }
+        drop(by_job);
+        let mut held = self.claims.lock().unwrap();
+        let Some(source) = held.get_mut(&from) else {
+            return;
+        };
+        let holder = source.holder.clone();
+        let mut taken = Vec::new();
+        source.claims.retain(|c| {
+            let hit = keep.contains(&c.path);
+            if hit {
+                taken.push(c.clone());
+            }
+            !hit
+        });
+        if !taken.is_empty() {
+            held.entry(to)
+                .or_insert_with(|| Claims {
+                    holder,
+                    claims: Vec::new(),
+                })
+                .claims
+                .extend(taken);
         }
     }
 
@@ -88,6 +268,30 @@ impl WriteLock {
             granted,
         }
     }
+}
+
+fn first_conflict(
+    held: &HashMap<Uuid, Claims>,
+    claims: &[Claim],
+    except: Option<Uuid>,
+) -> Option<Conflict> {
+    held.iter()
+        .filter(|(job, _)| Some(**job) != except)
+        .find_map(|(job, theirs)| {
+            theirs.claims.iter().find_map(|their| {
+                claims
+                    .iter()
+                    .find(|ours| ours.clashes(their))
+                    .map(|ours| Conflict {
+                        job: *job,
+                        kind: theirs.holder.kind.clone(),
+                        label: theirs.holder.label.clone(),
+                        path: ours.path.clone(),
+                        claimed: their.path.clone(),
+                        claimed_access: their.access,
+                    })
+            })
+        })
 }
 
 pub struct WriteGuard<'a> {
@@ -216,6 +420,194 @@ mod tests {
         wl.release_job(id);
         wl.release_job(id);
         assert!(!wl.is_blocked(&[p("/a")]));
+    }
+
+    fn job(lock: &WriteLock, id: u128, claims: &[Claim]) -> Uuid {
+        let id = Uuid::from_u128(id);
+        let writes: Vec<PathBuf> = claims
+            .iter()
+            .filter(|c| c.access == Access::Write)
+            .map(|c| c.path.clone())
+            .collect();
+        let holder = Holder {
+            kind: "copy".into(),
+            label: format!("job {id}"),
+        };
+        assert!(lock.try_register_claimed(id, &writes, claims, holder));
+        id
+    }
+
+    fn rename_undo(dir: &str, old: &str, new: &str) -> Vec<Claim> {
+        vec![
+            Claim::write(p(dir).join(old)),
+            Claim::write(p(dir).join(new)),
+        ]
+    }
+
+    #[test]
+    fn a_running_copy_reading_b_refuses_the_undo_of_a_rename_to_b() {
+        let lock = WriteLock::new();
+        let copy = job(&lock, 1, &[Claim::read("/d/B"), Claim::write("/dst/B")]);
+        let conflict = lock
+            .try_register_reversal(
+                Uuid::from_u128(9),
+                &rename_undo("/d", "A", "B"),
+                Holder::default(),
+            )
+            .expect_err("the copy reads B");
+        assert_eq!(conflict.job, copy);
+        assert_eq!(conflict.claimed, p("/d/B"));
+        assert_eq!(conflict.path, p("/d/B"));
+        assert_eq!(conflict.claimed_access, Access::Read);
+        assert_eq!(conflict.label, format!("job {copy}"));
+        assert!(
+            !lock.is_blocked(&[p("/d/A")]),
+            "a refusal registers nothing"
+        );
+    }
+
+    #[test]
+    fn disjoint_claims_register_and_lock_the_reversal_writes() {
+        let lock = WriteLock::new();
+        job(&lock, 1, &[Claim::read("/src/x"), Claim::write("/dst/x")]);
+        let undo = Uuid::from_u128(9);
+        assert!(lock
+            .try_register_reversal(undo, &rename_undo("/d", "a", "b"), Holder::default())
+            .is_ok());
+        assert!(
+            lock.is_blocked(&[p("/d/a")]),
+            "forward jobs stay out of the reversal's paths"
+        );
+        lock.release_job(undo);
+        assert!(!lock.is_blocked(&[p("/d/a")]));
+        assert!(lock.conflict(&rename_undo("/d", "a", "b"), None).is_none());
+    }
+
+    #[test]
+    fn ancestors_and_descendants_conflict_both_ways() {
+        let lock = WriteLock::new();
+        job(&lock, 1, &[Claim::write("/w/folder/inner/file")]);
+        assert!(
+            lock.conflict(&[Claim::write("/w/folder")], None).is_some(),
+            "ancestor"
+        );
+        let lock = WriteLock::new();
+        job(&lock, 1, &[Claim::write("/w/folder")]);
+        assert!(
+            lock.conflict(&[Claim::write("/w/folder/inner/file")], None)
+                .is_some(),
+            "descendant"
+        );
+        assert!(
+            lock.conflict(&[Claim::write("/w/folder2")], None).is_none(),
+            "component-wise"
+        );
+    }
+
+    #[test]
+    fn read_against_read_is_allowed() {
+        let lock = WriteLock::new();
+        job(&lock, 1, &[Claim::read("/src/a"), Claim::write("/dst/a")]);
+        assert!(lock.conflict(&[Claim::read("/src/a")], None).is_none());
+        assert!(lock.conflict(&[Claim::write("/src/a")], None).is_some());
+    }
+
+    #[test]
+    fn an_unrelated_trash_does_not_conflict() {
+        let lock = WriteLock::new();
+        job(&lock, 1, &[Claim::write("/home/u/old.txt")]);
+        assert!(lock
+            .try_register_reversal(
+                Uuid::from_u128(9),
+                &[Claim::write("/home/u/other.txt")],
+                Holder::default()
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn a_mkdir_undo_conflicts_with_a_copy_into_the_folder() {
+        let lock = WriteLock::new();
+        job(&lock, 1, &[Claim::read("/src/f"), Claim::write("/w/new/f")]);
+        assert!(lock.conflict(&[Claim::write("/w/new")], None).is_some());
+    }
+
+    #[test]
+    fn every_holder_counts_whatever_window_started_it() {
+        let lock = WriteLock::new();
+        let other_window = job(&lock, 7, &[Claim::write("/w/x")]);
+        let conflict = lock.conflict(&[Claim::write("/w/x")], None).unwrap();
+        assert_eq!(conflict.job, other_window);
+        assert!(
+            lock.conflict(&[Claim::write("/w/x")], Some(other_window))
+                .is_none(),
+            "except"
+        );
+    }
+
+    #[test]
+    fn non_utf8_paths_are_compared_by_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::OsStr::from_bytes(b"caf\xe9");
+        let lock = WriteLock::new();
+        job(&lock, 1, &[Claim::write(p("/w").join(name))]);
+        assert!(lock
+            .conflict(&[Claim::write(p("/w").join(name).join("x"))], None)
+            .is_some());
+        let other = std::ffi::OsStr::from_bytes(b"caf\xe8");
+        assert!(lock
+            .conflict(&[Claim::write(p("/w").join(other))], None)
+            .is_none());
+    }
+
+    #[test]
+    fn check_and_register_are_one_step() {
+        let lock = WriteLock::new();
+        let (first, second) = (Uuid::from_u128(8), Uuid::from_u128(9));
+        assert!(lock
+            .try_register_reversal(
+                first,
+                &[Claim::read("/w/a"), Claim::write("/w/b")],
+                Holder::default()
+            )
+            .is_ok());
+        let conflict = lock
+            .try_register_reversal(second, &[Claim::write("/w/a")], Holder::default())
+            .expect_err("the first reversal reads /w/a");
+        assert_eq!(conflict.job, first);
+        assert!(
+            !lock.try_register_job(Uuid::from_u128(3), &[p("/w/b")]),
+            "admission sees the reversal's writes"
+        );
+        assert!(
+            lock.try_register_job(Uuid::from_u128(4), &[p("/w/a")]),
+            "admission is write against write only"
+        );
+    }
+
+    #[test]
+    fn claims_follow_rekey_paths_and_rekey() {
+        let lock = WriteLock::new();
+        let (trash, reaper) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        assert!(lock.try_register_job(trash, &[p("/a/x"), p("/a/y")]));
+        lock.rekey_paths(trash, reaper, &[p("/a/y")]);
+        lock.release_job(trash);
+        assert!(lock.conflict(&[Claim::write("/a/x")], None).is_none());
+        assert_eq!(
+            lock.conflict(&[Claim::write("/a/y")], None).unwrap().job,
+            reaper
+        );
+        lock.release_job(reaper);
+        assert!(lock.conflict(&[Claim::write("/a/y")], None).is_none());
+
+        let (copy, reaper) = (Uuid::from_u128(3), Uuid::from_u128(4));
+        job(&lock, 3, &[Claim::read("/s/f"), Claim::write("/d/f")]);
+        lock.rekey(copy, reaper);
+        lock.release_job(copy);
+        let conflict = lock.conflict(&[Claim::write("/s/f")], None).unwrap();
+        assert_eq!(conflict.job, reaper, "the reaper owns the reads too");
+        lock.release_job(reaper);
+        assert!(lock.conflict(&[Claim::write("/s/f")], None).is_none());
     }
 
     #[test]
