@@ -1,9 +1,11 @@
-//! **Scope:** AI agents help the user *manoeuvre* within Drake and *find /
-//! highlight* files. MCP is **not** for manipulating the filesystem. The
-//! only mutating tools exposed are `undo` and `redo` — they walk the GUI's
-//! existing history; they don't author new history. File operations
-//! (trash/delete/copy/move/rename/mkdir/touch/symlink/hardlink) belong to
-//! the human via the GUI or bash — the AI already has shell access.
+//! **Scope:** MCP lets an AI agent act in Drake on the user's behalf, and
+//! its tools grow toward everything the user can do there. It moves within
+//! Drake (windows, tabs, navigation, views), finds and highlights files,
+//! walks the GUI's undo history (`undo`, `redo`) and stops running jobs,
+//! a window's or those draked holds (`cancel_job`). Starting file
+//! operations (trash/delete/copy/move/rename/mkdir/touch/symlink/hardlink)
+//! is not among its tools; the agent reaches the filesystem through the
+//! shell.
 //!
 //! This adapter is intentionally thin. It owns no file-system state, no
 //! undo history, no session cwd — everything user-visible lives in a
@@ -27,6 +29,14 @@ use drake_core::ipc::{
     request, DaemonReply, HeldJob, HeldState, RequestError, WindowInfo, WireCmd,
 };
 use drake_core::state::{PaneRole, StateView};
+use uuid::Uuid;
+
+/// One decision of a tool, on stderr: stdout carries the MCP session.
+macro_rules! decision {
+    ($($arg:tt)*) => {
+        eprintln!("[drake-mcp] {}", format_args!($($arg)*))
+    };
+}
 
 #[derive(Clone)]
 struct Manager;
@@ -72,6 +82,10 @@ impl Manager {
         }
     }
 
+    async fn cancel_held(&self, id: Uuid) -> Result<DaemonReply, RequestError> {
+        request(&WireCmd::CancelHeldJob { id }).await
+    }
+
     async fn dispatch(&self, command: Command) -> CommandResult {
         match request(&WireCmd::Cmd { command }).await {
             Ok(DaemonReply::Cmd { result }) => result,
@@ -96,6 +110,33 @@ fn pick_window(ids: &[u32]) -> Result<u32, String> {
                 list.join(", ")
             ))
         }
+    }
+}
+
+fn parse_job_id(input: &str) -> Result<Uuid, String> {
+    Uuid::parse_str(input.trim())
+        .map_err(|_| format!("{input:?} is not a job id; list_jobs shows the ids"))
+}
+
+/// draked's answer to `CancelHeldJob`: the confirmation, or why it was
+/// refused or failed.
+fn held_cancel_reply(id: Uuid, reply: Result<DaemonReply, RequestError>) -> Result<String, String> {
+    match reply {
+        Ok(DaemonReply::Ack) => Ok(format!("cancelling held job {id}")),
+        Ok(DaemonReply::Error { message }) => Err(message),
+        Ok(_) => Err("unexpected reply from draked".into()),
+        Err(e) => Err(request_failed(e)),
+    }
+}
+
+/// A refused held cancel, with a pointer to `window_id` when the held list
+/// read after the refusal confirms draked does not hold the job.
+fn held_refusal(id: Uuid, message: &str, held: &Result<Vec<HeldJob>, String>) -> String {
+    match held {
+        Ok(jobs) if !jobs.iter().any(|j| j.id == id) => {
+            format!("{message}; a window's job needs window_id (see list_jobs)")
+        }
+        _ => message.to_string(),
     }
 }
 
@@ -183,6 +224,15 @@ struct WindowIdParam {
 
 #[derive(Deserialize, JsonSchema)]
 struct OptWindowIdParam {
+    #[serde(default)]
+    window_id: Option<u32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct CancelJobParams {
+    /// The job's id, as `list_jobs` shows it.
+    id: String,
+    /// The window whose job to cancel; omitted: a job draked holds.
     #[serde(default)]
     window_id: Option<u32>,
 }
@@ -550,11 +600,55 @@ impl DrakeServer {
             }
         }
     }
+
+    /// Cancels a job: with `window_id` that window's job, without it a job
+    /// draked holds after a closing window handed it over. A job already
+    /// cancelling is asked again; an ended or unknown job is an error.
+    #[tool]
+    async fn cancel_job(&self, params: Parameters<CancelJobParams>) -> String {
+        let id = match parse_job_id(&params.0.id) {
+            Ok(id) => id,
+            Err(e) => {
+                decision!("cancel_job: refused: {e}");
+                return format!("error: {e}");
+            }
+        };
+        if let Some(window_id) = params.0.window_id {
+            decision!("cancel_job {id}: window {window_id}'s job, sent to the window");
+            return match self.run(Command::CancelJob { window_id, id }).await {
+                Ok(r) => {
+                    let text = format_result(&r);
+                    decision!("cancel_job {id}: window {window_id} answered: {text}");
+                    text
+                }
+                Err(e) => {
+                    decision!("cancel_job {id}: window {window_id} refused: {e}");
+                    format!("error: window {window_id}: {e}")
+                }
+            };
+        }
+        decision!("cancel_job {id}: no window given, sent to draked as a held job");
+        match held_cancel_reply(id, self.manager.cancel_held(id).await) {
+            Ok(text) => {
+                decision!("cancel_job {id}: draked accepted");
+                text
+            }
+            Err(message) => {
+                let held = self.manager.held_jobs().await;
+                let message = held_refusal(id, &message, &held);
+                decision!("cancel_job {id}: draked refused: {message}");
+                format!("error: {message}")
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{format_held_jobs, format_panes, format_state, pick_window};
+    use super::{
+        format_held_jobs, format_panes, format_state, held_cancel_reply, held_refusal,
+        parse_job_id, pick_window,
+    };
     use drake_core::state::{PaneRole, PaneView, StateView, TabInfo};
     use std::path::PathBuf;
 
@@ -670,5 +764,77 @@ mod tests {
         let message = pick_window(&[3, 9, 12]).unwrap_err();
         assert!(message.contains("ids 3, 9, 12"), "{message}");
         assert!(message.contains("pass window_id"), "{message}");
+    }
+
+    #[test]
+    fn a_job_id_must_be_a_uuid() {
+        let id = uuid::Uuid::from_u128(9);
+        assert_eq!(parse_job_id(&format!(" {id} ")), Ok(id));
+        let message = parse_job_id("7").unwrap_err();
+        assert!(message.contains("not a job id"), "{message}");
+    }
+
+    #[test]
+    fn a_held_cancel_reports_draked_s_answer() {
+        use drake_core::ipc::{DaemonReply, RequestError};
+        let id = uuid::Uuid::from_u128(9);
+        assert_eq!(
+            held_cancel_reply(id, Ok(DaemonReply::Ack)),
+            Ok(format!("cancelling held job {id}"))
+        );
+        assert_eq!(
+            held_cancel_reply(id, Ok(DaemonReply::err("held job x already ended: done"))),
+            Err("held job x already ended: done".to_string())
+        );
+        assert_eq!(
+            held_cancel_reply(id, Err(RequestError::NotRunning)),
+            Err("draked is not running".to_string())
+        );
+        assert!(held_cancel_reply(id, Ok(DaemonReply::HeldJobs { jobs: Vec::new() })).is_err());
+    }
+
+    #[test]
+    fn only_a_job_draked_does_not_hold_points_to_window_id() {
+        use drake_core::ipc::{HeldJob, HeldKind, HeldProgress, HeldState, JobOrigin};
+        let id = uuid::Uuid::from_u128(9);
+        let ended = HeldJob {
+            id,
+            kind: HeldKind::Trash,
+            label: "Trash a".into(),
+            paths: Vec::new(),
+            progress: HeldProgress {
+                bytes: 0,
+                items: 1,
+                total_bytes: 0,
+                total_items: 1,
+            },
+            state: HeldState::Ended {
+                outcome: "done".into(),
+                failed: false,
+                secs_ago: 1,
+            },
+            origin: JobOrigin {
+                pid: 1,
+                window: 1,
+                build: "b".into(),
+            },
+        };
+        let unknown = held_refusal(id, "draked holds no job", &Ok(Vec::new()));
+        assert!(
+            unknown.ends_with("needs window_id (see list_jobs)"),
+            "{unknown}"
+        );
+        assert_eq!(
+            held_refusal(id, "already ended", &Ok(vec![ended])),
+            "already ended"
+        );
+        assert_eq!(
+            held_refusal(
+                id,
+                "draked holds no job",
+                &Err("draked did not reply".into())
+            ),
+            "draked holds no job"
+        );
     }
 }
