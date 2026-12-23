@@ -749,28 +749,11 @@ impl DrakeWindow {
             tracing::debug!("tab drag: begins");
             TAB_DRAG.with(|d| d.set(true));
             let finished = Rc::new(std::cell::Cell::new(false));
+            drag.connect_drop_performed(|_| tracing::debug!("tab drag: drop performed"));
             drag.connect_cancel(|drag, reason| {
                 tracing::debug!(?reason, "tab drag: cancelled, its strip ends the drag");
                 drag.emit_by_name::<()>("dnd-finished", &[]);
             });
-            {
-                let finished = Rc::clone(&finished);
-                drag.connect_drop_performed(move |drag| {
-                    tracing::debug!("tab drag: drop performed");
-                    // A drop's move waits for the drag's end (see
-                    // `after_tab_drag`). Should the end never be reported,
-                    // the drag is ended here, so the move still runs and
-                    // the strip it came from leaves GTK's detach state.
-                    let drag = drag.clone();
-                    let finished = Rc::clone(&finished);
-                    glib::timeout_add_local_once(crate::tuning::tabs::DROP_FINISH, move || {
-                        if !finished.get() {
-                            tracing::debug!("tab drag: not finished after its drop, ending it");
-                            drag.emit_by_name::<()>("dnd-finished", &[]);
-                        }
-                    });
-                });
-            }
             let win = win.clone();
             drag.connect_dnd_finished(move |_| {
                 if finished.replace(true) {
