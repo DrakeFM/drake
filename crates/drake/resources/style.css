@@ -1350,10 +1350,46 @@ notebook.drake-tabs:focus:focus-visible > header > tabs > tab:checked {
     outline-offset: -3px;
 }
 
-notebook.drake-tabs > header > arrow {
+/* The strip's scroll arrows are buttons inside the tabs node; they carry
+   none of the base theme's button chrome in any state it styles. */
+notebook.drake-tabs > header > tabs > arrow,
+notebook.drake-tabs > header > tabs > arrow:hover,
+notebook.drake-tabs > header > tabs > arrow:active,
+notebook.drake-tabs > header > tabs > arrow:checked,
+notebook.drake-tabs > header > tabs > arrow:focus,
+notebook.drake-tabs > header > tabs > arrow:focus-visible,
+notebook.drake-tabs > header > tabs > arrow:disabled,
+notebook.drake-tabs > header > tabs > arrow:backdrop,
+notebook.drake-tabs > header > tabs > arrow:hover:not(:active):not(:backdrop) {
     min-width: 20px;
-    color: var(--fg-dim);
+    min-height: 32px;
+    margin: 0;
+    padding: 0;
+    border: none;
+    border-radius: 0;
+    outline: none;
+    background-color: var(--bg-raised);
+    background-image: none;
+    background-clip: border-box;
     box-shadow: inset 0 -1px var(--line);
+    color: var(--fg-dim);
+}
+
+notebook.drake-tabs > header > tabs > arrow:hover,
+notebook.drake-tabs > header > tabs > arrow:hover:not(:active):not(:backdrop) {
+    background-color: var(--bg-raised-hover);
+    color: var(--fg);
+}
+
+notebook.drake-tabs > header > tabs > arrow:active {
+    background-color: var(--bg-raised-hover);
+    color: var(--fg);
+}
+
+notebook.drake-tabs > header > tabs > arrow:disabled {
+    background-color: var(--bg-raised);
+    color: var(--fg-dim);
+    opacity: 0.4;
 }
 
 notebook.drake-tabs > header button.drake-tab-new {

@@ -1165,6 +1165,8 @@ impl DrakeWindow {
                 "page_labels": page_labels(pane, &all),
                 "drawn_labels": pane.notebook.borrow().as_ref().and_then(super::tabs::strip_drawn_labels),
                 "tab_widths": pane.notebook.borrow().as_ref().map(super::tabs::strip_tab_widths),
+                "arrows": pane.notebook.borrow().as_ref().map(super::tabs::strip_arrow_colors),
+                "strip_bg": pane.notebook.borrow().as_ref().and_then(super::tabs::strip_background),
                 "rect": rect,
             })
         };

@@ -348,6 +348,123 @@ pub(super) fn drawn_texts(header: &gtk4::Widget) -> usize {
     snapshot.to_node().map_or(0, |n| count(&n))
 }
 
+/// The background colours each scroll arrow of the strip paints, as
+/// `[r, g, b, a]`, for the Wayland suites.
+#[cfg(feature = "test-hooks")]
+pub(super) fn strip_arrow_colors(notebook: &gtk4::Notebook) -> Vec<serde_json::Value> {
+    use gtk4::gsk::{self, RenderNodeType};
+    fn colors(node: &gsk::RenderNode, out: &mut Vec<[f32; 4]>) {
+        let mut child = |n: gsk::RenderNode| colors(&n, out);
+        match node.node_type() {
+            RenderNodeType::ColorNode => {
+                if let Some(c) = node.downcast_ref::<gsk::ColorNode>() {
+                    let c = c.color();
+                    out.push([c.red(), c.green(), c.blue(), c.alpha()]);
+                }
+            }
+            RenderNodeType::ContainerNode => {
+                if let Some(c) = node.downcast_ref::<gsk::ContainerNode>() {
+                    for i in 0..c.n_children() {
+                        child(c.child(i));
+                    }
+                }
+            }
+            RenderNodeType::TransformNode => {
+                if let Some(n) = node.downcast_ref::<gsk::TransformNode>() {
+                    child(n.child());
+                }
+            }
+            RenderNodeType::ClipNode => {
+                if let Some(n) = node.downcast_ref::<gsk::ClipNode>() {
+                    child(n.child());
+                }
+            }
+            RenderNodeType::RoundedClipNode => {
+                if let Some(n) = node.downcast_ref::<gsk::RoundedClipNode>() {
+                    child(n.child());
+                }
+            }
+            RenderNodeType::OpacityNode => {
+                if let Some(n) = node.downcast_ref::<gsk::OpacityNode>() {
+                    child(n.child());
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(header) = std::iter::successors(notebook.first_child(), gtk4::Widget::next_sibling)
+        .find(|w| w.css_name() == "header")
+        .filter(gtk4::prelude::WidgetExt::is_mapped)
+    else {
+        return Vec::new();
+    };
+    let Some(tabs) = std::iter::successors(header.first_child(), gtk4::Widget::next_sibling)
+        .find(|w| w.css_name() == "tabs")
+    else {
+        return Vec::new();
+    };
+    std::iter::successors(tabs.first_child(), gtk4::Widget::next_sibling)
+        .filter(|w| w.css_name() == "arrow" && w.is_mapped())
+        .map(|arrow| {
+            let paintable = gtk4::WidgetPaintable::new(Some(&arrow));
+            let snapshot = gtk4::Snapshot::new();
+            paintable.snapshot(
+                &snapshot,
+                f64::from(arrow.width()),
+                f64::from(arrow.height()),
+            );
+            let mut out = Vec::new();
+            if let Some(node) = snapshot.to_node() {
+                colors(&node, &mut out);
+            }
+            let bounds = arrow
+                .compute_bounds(notebook)
+                .map(|b| [b.x(), b.y(), b.width(), b.height()]);
+            serde_json::json!({
+                "classes": arrow.css_classes().iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "flags": format!("{:?}", arrow.state_flags()),
+                "bounds": bounds,
+                "colors": out,
+            })
+        })
+        .collect()
+}
+
+/// The colour the strip's header paints behind its tabs, as `[r, g, b, a]`.
+#[cfg(feature = "test-hooks")]
+pub(super) fn strip_background(notebook: &gtk4::Notebook) -> Option<[f32; 4]> {
+    use gtk4::gsk::{self, RenderNodeType};
+    fn first(node: &gsk::RenderNode) -> Option<[f32; 4]> {
+        match node.node_type() {
+            RenderNodeType::ColorNode => node.downcast_ref::<gsk::ColorNode>().map(|c| {
+                let c = c.color();
+                [c.red(), c.green(), c.blue(), c.alpha()]
+            }),
+            RenderNodeType::ContainerNode => node
+                .downcast_ref::<gsk::ContainerNode>()
+                .and_then(|c| (0..c.n_children()).find_map(|i| first(&c.child(i)))),
+            RenderNodeType::TransformNode => node
+                .downcast_ref::<gsk::TransformNode>()
+                .and_then(|n| first(&n.child())),
+            RenderNodeType::ClipNode => node
+                .downcast_ref::<gsk::ClipNode>()
+                .and_then(|n| first(&n.child())),
+            _ => None,
+        }
+    }
+    let header = std::iter::successors(notebook.first_child(), gtk4::Widget::next_sibling)
+        .find(|w| w.css_name() == "header")
+        .filter(gtk4::prelude::WidgetExt::is_mapped)?;
+    let paintable = gtk4::WidgetPaintable::new(Some(&header));
+    let snapshot = gtk4::Snapshot::new();
+    paintable.snapshot(
+        &snapshot,
+        f64::from(header.width()),
+        f64::from(header.height()),
+    );
+    snapshot.to_node().and_then(|n| first(&n))
+}
+
 #[cfg(feature = "test-hooks")]
 fn record_strip_frame(notebook: &gtk4::Notebook) {
     let Some(header) = std::iter::successors(notebook.first_child(), gtk4::Widget::next_sibling)

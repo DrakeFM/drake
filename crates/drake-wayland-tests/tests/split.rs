@@ -1449,6 +1449,119 @@ fn split_folded_secondary_without_tabs_stays_hidden() {
     });
 }
 
+/// Puts the pointer on a window point without pressing a button.
+fn hover_window(run: &mut Run, at: (f64, f64)) -> Result<()> {
+    let pid = run.app_pid()?;
+    let tree = sway_tree()?;
+    let rect = window_rect(&tree, pid)
+        .ok_or_else(|| Error::Assertion("own window absent from compositor".into()))?;
+    #[allow(clippy::cast_possible_truncation)]
+    let px = |v: f64| (v.round() as i64).to_string();
+    let x = px(rect["x"].as_f64().unwrap_or(0.0) + at.0);
+    let y = px(rect["y"].as_f64().unwrap_or(0.0) + at.1);
+    swaymsg(&["seat", "-", "cursor", "set", &x, &y])
+}
+
+/// The strip's scroll arrows paint no background of the base theme in any
+/// preset: at rest they paint the strip's own background, and hovered the
+/// theme's raised hover colour, never the base theme's translucent white.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_strip_arrows_follow_the_theme() {
+    session("split_strip_arrows", "shallow", |b| {
+        let a = b.run.a.clone();
+        b.run.set_window_size(1600, 800)?;
+        b.run.goto(&a)?;
+        b.focus_file_view()?;
+        for _ in 0..29 {
+            chord(&["ctrl"], "t")?;
+        }
+        b.settle(
+            "thirty tabs",
+            |b| Ok(ids(&panes(b)?, "primary").len() == 30),
+        )?;
+        let themes = b
+            .config
+            .parent()
+            .map(|p| p.join("themes"))
+            .ok_or_else(|| Error::Assertion("no config folder".into()))?;
+        std::fs::create_dir_all(&themes)?;
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../drake/themes");
+        let _pointer = HeldPointer::hold()?;
+        for preset in ["dark", "light", "nord"] {
+            std::fs::copy(
+                source.join(format!("{preset}.toml")),
+                themes.join(format!("{preset}.toml")),
+            )?;
+            b.write_config(&format!("[theme]\npreset = \"{preset}\"\n"))?;
+            pause(1.5);
+            hover_window(&mut b.run, (5.0, 400.0))?;
+            pause(0.5);
+            let p = panes(b)?;
+            let arrows = p["primary"]["arrows"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            require(
+                arrows.len() == 2,
+                format!("{preset}: two scroll arrows: {arrows:?}"),
+            )?;
+            let strip = p["primary"]["strip_bg"].clone();
+            for arrow in &arrows {
+                // The first colour is the arrow's background; the strip's
+                // bottom line follows it.
+                let same = arrow["colors"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(1)
+                    .all(|c| {
+                        (0..4).all(|i| {
+                            (c[i].as_f64().unwrap_or(-1.0) - strip[i].as_f64().unwrap_or(-2.0))
+                                .abs()
+                                < 0.01
+                        })
+                    });
+                require(
+                    same,
+                    format!(
+                        "{preset}: an arrow at rest paints the strip's background {strip}: {arrow}"
+                    ),
+                )?;
+            }
+            for arrow in &arrows {
+                let r = &arrow["bounds"];
+                let rect = &p["primary"]["rect"];
+                let at = |v: &Value, i: usize| v[i].as_f64().unwrap_or(0.0);
+                let x = at(rect, 0) + at(r, 0) + at(r, 2) / 2.0;
+                let y = at(rect, 1) + at(r, 1) + at(r, 3) / 2.0;
+                hover_window(&mut b.run, (x, y))?;
+                pause(0.5);
+                let p = panes(b)?;
+                let hovered: Vec<Value> = p["primary"]["arrows"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                b.run
+                    .record(&format!("arrows-{preset}"), json!({"arrows": hovered}))?;
+                let white = hovered.iter().any(|a| {
+                    a["colors"].as_array().into_iter().flatten().any(|c| {
+                        let v = |i: usize| c[i].as_f64().unwrap_or(0.0);
+                        v(0) > 0.95 && v(1) > 0.95 && v(2) > 0.95 && v(3) < 0.99
+                    })
+                });
+                require(
+                    !white,
+                    format!("{preset}: a hovered arrow paints no translucent white: {hovered:?}"),
+                )?;
+            }
+            b.run.screenshot(&format!("strip-arrows-{preset}"))?;
+            hover_window(&mut b.run, (5.0, 400.0))?;
+        }
+        Ok(())
+    });
+}
+
 /// The panes' fold state: whether split, the secondary folded, the fold
 /// steps so far, and the widths the decision reads.
 fn fold_state(b: &mut Bindings) -> Result<(bool, bool, Vec<String>, i64, i64)> {
