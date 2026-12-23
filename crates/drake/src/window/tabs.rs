@@ -1128,15 +1128,29 @@ impl DrakeWindow {
             .present(anchor, x, y);
     }
 
-    /// The strip shows from the second tab on, or always with
-    /// `tabs.always_show_strip`. Focus on a strip that goes away lands in the
-    /// file list.
+    /// Shows or hides the strips: a pane shows its strip from its second
+    /// tab on, or always with `tabs.always_show_strip`; while split, both
+    /// panes show theirs when either has two tabs or more. Focus on a strip
+    /// that goes away lands in the file list. `pane` is the pane that
+    /// changed; the other pane follows it.
     pub(super) fn sync_strip(&self, pane: &Rc<Pane>) {
+        size_strip(pane);
+        let panes: Vec<Rc<Pane>> = self.imp().panes.borrow().all();
+        let always = crate::config::get().tabs.always_show_strip;
+        for p in &panes {
+            let other = panes.iter().find(|o| !Rc::ptr_eq(o, p)).map(|o| o.len());
+            let show = super::pane::strip_shown(p.len(), other, always);
+            self.show_strip(p, show);
+        }
+        if !panes.iter().any(|p| Rc::ptr_eq(p, pane)) {
+            self.show_strip(pane, super::pane::strip_shown(pane.len(), None, always));
+        }
+    }
+
+    fn show_strip(&self, pane: &Rc<Pane>, show: bool) {
         let Some(notebook) = pane.notebook.borrow().clone() else {
             return;
         };
-        size_strip(pane);
-        let show = pane.len() > 1 || crate::config::get().tabs.always_show_strip;
         if notebook.shows_tabs() == show {
             return;
         }

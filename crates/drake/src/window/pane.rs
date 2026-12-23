@@ -408,6 +408,14 @@ impl Pane {
     }
 }
 
+/// Whether a pane of `len` tabs shows its strip: from its second tab on,
+/// or always with `always`; while split (`other` is the other pane's tab
+/// count) also when the other pane has two tabs or more, so both panes show
+/// a strip or neither does.
+pub(crate) fn strip_shown(len: usize, other: Option<usize>, always: bool) -> bool {
+    always || len > 1 || other.is_some_and(|o| o > 1)
+}
+
 /// A closed tab on the window's stack: its id, the state a reopen rebuilds
 /// it from, its home pane, and the pane it stood in and where. The tab
 /// itself, its widgets and its listing are gone.
@@ -903,6 +911,17 @@ mod tests {
             Rc::ptr_eq(&panes.primary().active(), &tabs[1]),
             "the primary shows what it showed before the unsplit"
         );
+    }
+
+    #[test]
+    fn both_panes_show_a_strip_or_neither_does() {
+        use super::strip_shown;
+        assert!(!strip_shown(1, None, false), "one tab, unsplit: no strip");
+        assert!(strip_shown(2, None, false));
+        assert!(strip_shown(1, None, true), "always_show_strip");
+        assert!(!strip_shown(1, Some(1), false), "two one-tab panes: none");
+        assert!(strip_shown(1, Some(2), false), "next to a strip: one too");
+        assert!(strip_shown(3, Some(1), false));
     }
 
     #[test]

@@ -575,10 +575,9 @@ fn split_tab_drag_onto_strip_keeps_widgets_and_model_together() {
     });
 }
 
-/// A drag that takes a pane down to one tab hides its strip; when a
-/// dragged tab brings it back to two, the strip shows both tabs with their
-/// own entries, visible, named and capped, and matches the model; the same
-/// holds the other way round.
+/// Drags take each pane down to one tab and back to two: every strip shows
+/// all its tabs with their own entries, visible, named and capped, and
+/// matches the model.
 #[test]
 #[ignore = "needs the private compositor of cargo xtask test-wayland"]
 fn split_strip_hidden_by_a_drag_shows_every_tab_again() {
@@ -660,9 +659,9 @@ fn split_strip_hidden_by_a_drag_shows_every_tab_again() {
 }
 
 /// The hand-test sequence: the primary's active tab dragged onto the
-/// single-tab secondary leaves the primary one tab and hides its strip;
-/// the secondary's other tab, clicked and then dragged back, shows the
-/// primary's strip again with both tabs' entries.
+/// single-tab secondary leaves the primary one tab, its strip kept beside
+/// the secondary's; the secondary's other tab, clicked and then dragged
+/// back, shows in the primary's strip next to the first.
 #[test]
 #[ignore = "needs the private compositor of cargo xtask test-wayland"]
 fn split_drag_back_into_a_single_tab_pane_shows_both_entries() {
@@ -692,8 +691,10 @@ fn split_drag_back_into_a_single_tab_pane_shows_both_entries() {
         let p = settle_widgets(b, "after the first drag")?;
         b.run.record("first-drag", json!({"panes": p}))?;
         require(
-            ids(&p, "primary") == [first] && !truthy(&p["primary"]["strip_shown"]),
-            format!("the primary is down to one tab without a strip: {p}"),
+            ids(&p, "primary") == [first] && truthy(&p["primary"]["strip_shown"]),
+            format!(
+                "the primary is down to one tab and keeps its strip beside the secondary's: {p}"
+            ),
         )?;
 
         // Click the secondary's other tab, then drag it to the primary.
@@ -879,6 +880,78 @@ fn split_ctrl_p_takes_the_active_tab_along() {
                     .map(|t| t["home"].clone())
                     == Some(json!("Secondary")),
             format!("focus and home follow the tab: {p}"),
+        )
+    });
+}
+
+/// While split, both panes show a strip or neither does: two one-tab panes
+/// show none; a second tab in one pane shows both strips, the one-tab pane's
+/// with its single tab and the accent line only on the focused pane; closing
+/// that tab hides both again; unsplit, the single pane follows the one-tab
+/// rule.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_strips_show_together() {
+    session("split_strips_together", "shallow", |b| {
+        let a = b.run.a.clone();
+        b.run.goto(&a)?;
+        b.focus_file_view()?;
+        chord(&["ctrl"], "p")?;
+        b.settle("two one-tab panes", |b| {
+            let p = panes(b)?;
+            Ok(truthy(&p["split"]) && ids(&p, "secondary").len() == 1)
+        })?;
+        pause(0.4);
+        let p = settle_widgets(b, "two one-tab panes")?;
+        require(
+            !truthy(&p["primary"]["strip_shown"]) && !truthy(&p["secondary"]["strip_shown"]),
+            format!("two one-tab panes show no strip: {p}"),
+        )?;
+        chord(&["ctrl"], "t")?;
+        b.settle("a second tab in the secondary shows both strips", |b| {
+            let p = panes(b)?;
+            Ok(ids(&p, "secondary").len() == 2
+                && truthy(&p["primary"]["strip_shown"])
+                && truthy(&p["secondary"]["strip_shown"]))
+        })?;
+        let p = settle_widgets(b, "both strips")?;
+        b.run.screenshot("split-strips-together")?;
+        b.run.record("both-strips", json!({"panes": p}))?;
+        require(
+            p["primary"]["drawn_labels"] == 1
+                && truthy(&p["secondary"]["accent"])
+                && !truthy(&p["primary"]["accent"]),
+            format!("the primary's strip draws its one tab, the accent marks the secondary: {p}"),
+        )?;
+        chord(&["shift"], "F6")?;
+        b.settle("focus in the primary", |b| Ok(focused(b)? == "Primary"))?;
+        let p = settle_widgets(b, "focus in the one-tab pane")?;
+        require(
+            truthy(&p["primary"]["accent"]),
+            format!("the one-tab pane's strip carries the accent when focused: {p}"),
+        )?;
+        tap("F6")?;
+        b.settle("focus back in the secondary", |b| {
+            Ok(focused(b)? == "Secondary")
+        })?;
+        chord(&["ctrl"], "w")?;
+        b.settle("closing that tab hides both strips", |b| {
+            let p = panes(b)?;
+            Ok(ids(&p, "secondary").len() == 1
+                && !truthy(&p["primary"]["strip_shown"])
+                && !truthy(&p["secondary"]["strip_shown"]))
+        })?;
+        chord(&["ctrl"], "t")?;
+        b.settle("both strips again", |b| {
+            Ok(truthy(&panes(b)?["primary"]["strip_shown"]))
+        })?;
+        chord(&["ctrl"], "w")?;
+        chord(&["ctrl"], "p")?;
+        b.settle("unsplit", |b| Ok(!split(b)?))?;
+        let p = settle_widgets(b, "unsplit")?;
+        require(
+            truthy(&p["primary"]["strip_shown"]) == (ids(&p, "primary").len() > 1),
+            format!("unsplit, the one-tab rule holds: {p}"),
         )
     });
 }
