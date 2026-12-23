@@ -60,7 +60,11 @@ pub struct WindowCore {
     pub shelf: Vec<PathBuf>,
     pub shelf_jobs: std::collections::HashMap<Uuid, crate::core::ShelfAfter>,
     pub undo: crate::ops::history::History<FileEdit>,
-    pending_reversal: Option<(Direction, Uuid)>,
+    /// A reversal that failed transiently with its recovery data kept: its
+    /// pinned target and its journal.
+    pending_reversal: Option<(crate::ops::history::Pin, Uuid)>,
+    /// The running reversal's job and the target pinned when it started.
+    reversal_pin: Option<(Uuid, crate::ops::history::Pin)>,
     pub trash_reports:
         std::collections::VecDeque<(Uuid, crate::ops::trash_batch::report::TrashReport)>,
     pub jobs: JobManager,
@@ -87,6 +91,7 @@ impl WindowCore {
             shelf_jobs: std::collections::HashMap::new(),
             undo: crate::ops::history::History::new(),
             pending_reversal: None,
+            reversal_pin: None,
             trash_reports: std::collections::VecDeque::new(),
             jobs: JobManager::new(),
             mode: start_mode(),
@@ -440,12 +445,12 @@ pub fn handle_job_finished(
 
     match outcome {
         WorkerOutcome::WrittenBytes { path, data } => {
-            let node = c.undo.record(FileEdit::PastedBytes {
+            let seq = c.undo.record(FileEdit::PastedBytes {
                 path: path.clone(),
                 data,
                 created: std::cell::Cell::new(true),
             });
-            let edit = edit_ref(&c, Some(node));
+            let edit = edit_ref(&c, Some(seq));
             let changes = vec![PathChange::Created { path: path.clone() }];
             c.emit(Event::FileOpDone {
                 window_id,
@@ -560,8 +565,8 @@ pub fn handle_job_finished(
             let op = mutation_file_op(&commit);
             let edit = ops_edit::committed_mutation_edit(commit);
             shelf_follow_edit(&mut c, &edit, true);
-            let node = c.undo.record(edit);
-            let edit = edit_ref(&c, Some(node));
+            let seq = c.undo.record(edit);
+            let edit = edit_ref(&c, Some(seq));
             let depth = c.undo.len();
             tracing::info!("job {id}: {op:?} done, {n} path(s) → depth {depth}");
             c.emit(Event::FileOpDone {
@@ -652,15 +657,11 @@ fn handed_over(c: &mut WindowCore, window_id: u32, id: Uuid) -> JobResult {
     JobResult::HandedOver
 }
 
-fn edit_ref(
-    c: &WindowCore,
-    node: Option<crate::ops::history::NodeId>,
-) -> Option<crate::core::event::EditRef> {
-    node.and_then(|n| c.undo.seq_of(n))
-        .map(|seq| crate::core::event::EditRef {
-            window_id: c.window_id,
-            seq,
-        })
+fn edit_ref(c: &WindowCore, seq: Option<u64>) -> Option<crate::core::event::EditRef> {
+    seq.map(|seq| crate::core::event::EditRef {
+        window_id: c.window_id,
+        seq,
+    })
 }
 
 const TRASH_REPORTS: usize = 16;
@@ -683,8 +684,8 @@ fn finish_trash(
         let changes = mutation_changes(&commit);
         let edit = ops_edit::committed_mutation_edit(commit);
         shelf_follow_edit(c, &edit, true);
-        let node = c.undo.record(edit);
-        (edit_ref(c, Some(node)), changes)
+        let seq = c.undo.record(edit);
+        (edit_ref(c, Some(seq)), changes)
     };
     let depth = c.undo.len();
     tracing::info!(
@@ -941,6 +942,14 @@ fn finalize_reversal(
 ) -> JobResult {
     use crate::ops::history::Breakage;
     let window_id = c.window_id;
+    let pin = match c.reversal_pin.take() {
+        Some((job, pin)) if job == id => Some(pin),
+        other => {
+            tracing::warn!(target: "drake::undo", %id, ?direction, "reversal finished without its pinned target");
+            c.reversal_pin = other;
+            None
+        }
+    };
     let (breakage, message, ack) = match outcome {
         WorkerOutcome::Reverted {
             breakage,
@@ -949,14 +958,16 @@ fn finalize_reversal(
             retry,
             ack,
         } => {
-            if let Some(edit) = edit {
-                c.undo.replace_prepared(direction == Direction::Undo, edit);
+            if let (Some(edit), Some(pin)) = (edit, &pin) {
+                c.undo.replace_prepared_at(pin.target, edit);
             }
-            c.pending_reversal = retry.map(|id| (direction, id));
+            c.pending_reversal = retry.and_then(|id| pin.clone().map(|pin| (pin, id)));
             (breakage, message, ack)
         }
         WorkerOutcome::ReversalCancelled { edit, ack } => {
-            c.undo.replace_prepared(direction == Direction::Undo, edit);
+            if let Some(pin) = &pin {
+                c.undo.replace_prepared_at(pin.target, edit);
+            }
             c.pending_reversal = None;
             if let Some(ack) = ack {
                 ack.ack();
@@ -992,18 +1003,12 @@ fn finalize_reversal(
         }
     };
 
-    let edit = match direction {
-        Direction::Undo => c.undo.peek_undo().cloned(),
-        Direction::Redo => c.undo.peek_redo().cloned(),
-    };
-    let node = match direction {
-        Direction::Undo => c.undo.undo_target(),
-        Direction::Redo => c.undo.redo_target(),
-    };
-    let edit_id = edit_ref(c, node);
-    let committed = match direction {
-        Direction::Undo => c.undo.commit_undo(breakage),
-        Direction::Redo => c.undo.commit_redo(breakage),
+    let edit = pin.as_ref().and_then(|p| c.undo.edit_at(p.target).cloned());
+    let edit_id = edit_ref(c, pin.as_ref().map(|p| p.target));
+    let committed = match (&pin, direction) {
+        (Some(pin), Direction::Undo) => c.undo.commit_undo_at(pin.target, &pin.skipped, breakage),
+        (Some(pin), Direction::Redo) => c.undo.commit_redo_at(pin.target, breakage),
+        (None, _) => None,
     };
     if let Some(ack) = ack {
         ack.ack();
@@ -1437,40 +1442,79 @@ fn mode_transition(core: &Rc<RefCell<WindowCore>>, action: &str) -> CommandResul
     CommandResult::Ok
 }
 
-fn undo(core: &Rc<RefCell<WindowCore>>) -> CommandResult {
-    let edit = core.borrow().undo.peek_undo().cloned();
-    match edit {
-        Some(edit) => start_reversal(core, Direction::Undo, edit),
-        None => CommandResult::Text {
-            text: crate::strings::MSG_NOTHING_LEFT_TO_UNDO.into(),
-        },
+impl WindowCore {
+    fn fence(&self) -> crate::ops::history::Fence {
+        crate::ops::history::Fence {
+            reversal_running: self.jobs.reversal_active(),
+            pending: self.pending_reversal.as_ref().map(|(pin, _)| pin.clone()),
+        }
     }
 }
 
+fn undo(core: &Rc<RefCell<WindowCore>>) -> CommandResult {
+    let plan = {
+        let c = core.borrow();
+        crate::ops::history::plan_undo(
+            &c.undo,
+            &c.fence(),
+            &|_| None,
+            std::time::Instant::now(),
+            std::time::Duration::ZERO,
+        )
+    };
+    reversal_from_plan(core, Direction::Undo, plan)
+}
+
 fn redo(core: &Rc<RefCell<WindowCore>>) -> CommandResult {
-    let edit = core.borrow().undo.peek_redo().cloned();
-    match edit {
-        Some(edit) => start_reversal(core, Direction::Redo, edit),
-        None => CommandResult::Text {
-            text: crate::strings::MSG_NOTHING_LEFT_TO_REDO.into(),
+    let plan = {
+        let c = core.borrow();
+        crate::ops::history::plan_redo(&c.undo, &c.fence(), &|_| None)
+    };
+    reversal_from_plan(core, Direction::Redo, plan)
+}
+
+fn reversal_from_plan(
+    core: &Rc<RefCell<WindowCore>>,
+    direction: Direction,
+    plan: crate::ops::history::Plan,
+) -> CommandResult {
+    use crate::ops::history::{Fenced, Plan};
+    match plan {
+        Plan::Target { seq, skipped } => start_reversal(core, direction, seq, skipped),
+        Plan::Nothing { .. } | Plan::Wait { .. } => CommandResult::Text {
+            text: match direction {
+                Direction::Undo => crate::strings::MSG_NOTHING_LEFT_TO_UNDO,
+                Direction::Redo => crate::strings::MSG_NOTHING_LEFT_TO_REDO,
+            }
+            .into(),
         },
+        Plan::Refuse { conflict, .. } => {
+            CommandResult::error(crate::strings::msg_scope_busy(&[conflict.claimed]))
+        }
+        Plan::Fenced(Fenced::ReversalRunning) => {
+            CommandResult::error(crate::strings::MSG_UNDO_REDO_IN_PROGRESS)
+        }
+        Plan::Fenced(Fenced::PendingOtherDirection) => {
+            CommandResult::error("Resolve the pending reversal before changing direction")
+        }
     }
 }
 
 fn start_reversal(
     core: &Rc<RefCell<WindowCore>>,
     direction: Direction,
-    edit: FileEdit,
+    target: u64,
+    skipped: Vec<u64>,
 ) -> CommandResult {
     if !core.borrow().jobs.is_empty() {
         return CommandResult::error(crate::strings::MSG_OP_STILL_RUNNING);
     }
-    let retry = match core.borrow().pending_reversal {
-        Some((pending_direction, id)) if pending_direction == direction => Some(id),
-        Some(_) => {
-            return CommandResult::error("Resolve the pending reversal before changing direction")
-        }
-        None => None,
+    let retry = core.borrow().pending_reversal.as_ref().map(|(_, id)| *id);
+    let Some(edit) = core.borrow().undo.edit_at(target).cloned() else {
+        return CommandResult::error(match direction {
+            Direction::Undo => crate::strings::MSG_NOTHING_LEFT_TO_UNDO,
+            Direction::Redo => crate::strings::MSG_NOTHING_LEFT_TO_REDO,
+        });
     };
     let paths = edit.lock_paths();
     let id = next_job_id();
@@ -1493,6 +1537,14 @@ fn start_reversal(
     };
     let mut c = core.borrow_mut();
     c.jobs.spawn_reversal(id, direction, kind, edit, retry);
+    c.reversal_pin = Some((
+        id,
+        crate::ops::history::Pin {
+            direction,
+            target,
+            skipped,
+        },
+    ));
     let window_id = c.window_id;
     c.emit(Event::JobStarted {
         window_id,
