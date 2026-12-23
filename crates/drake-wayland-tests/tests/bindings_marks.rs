@@ -3647,7 +3647,7 @@ fn click_rendered_link(b: &mut Bindings, name: &str) -> Result<()> {
         tap("F3")?;
         b.settle("preview shown", |b| Ok(truthy(&b.key("preview_visible")?)))?;
     }
-    let web = b.settle_value(&format!("{name} rendered"), |b| {
+    let web_first = b.settle_value(&format!("{name} rendered"), |b| {
         let keys = b.state()?;
         Ok(
             (name_of(&keys["preview_path"]) == name && !keys["preview_web"].is_null())
@@ -3655,6 +3655,10 @@ fn click_rendered_link(b: &mut Bindings, name: &str) -> Result<()> {
         )
     })?;
     pause(1.0); // WebKit lays the page out after the load starts
+                // The page's place as it is now: the window and the preview may have
+                // been laid out again since it was first rendered.
+    let web = b.state()?["preview_web"].clone();
+    let web = if web.is_null() { web_first } else { web };
     let coordinate = |v: &Value| v.as_f64().unwrap_or(0.0);
     let x = coordinate(&web["x"]) + coordinate(&web["width"]) / 2.0;
     let y = coordinate(&web["y"]) + 60.0_f64.min(coordinate(&web["height"]) / 2.0);
