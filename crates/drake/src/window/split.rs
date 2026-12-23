@@ -266,7 +266,7 @@ impl DrakeWindow {
                 gtk4::gdk::DragAction::MOVE,
             );
             let win = self.downgrade();
-            drop.connect_drop(move |_, value, x, y| {
+            drop.connect_drop(move |target, value, x, y| {
                 let Some(win) = win.upgrade() else {
                     return false;
                 };
@@ -284,10 +284,9 @@ impl DrakeWindow {
                     .find(|t| t.page.borrow().as_ref() == Some(&child));
                 tracing::debug!(pane = ?role, x, y, tab = tab.as_ref().map(|t| t.id.raw()), "tab drag: drop on the pane's list");
                 if let Some(tab) = tab {
-                    // The move waits until the drag has finished with the page.
                     let win = win.downgrade();
                     let tab_ref = super::tabs::TabRef::of(&tab);
-                    glib::idle_add_local_once(move || {
+                    super::tabs::after_tab_drag(target, move || {
                         if let (Some(win), Some(tab)) = (win.upgrade(), tab_ref.open()) {
                             tracing::debug!(tab = tab.id.raw(), to = ?role, "tab drag: queued list drop runs");
                             win.move_tab_to(&tab, role, Place::End);

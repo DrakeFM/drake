@@ -446,6 +446,32 @@ fn strip_spot(notebook: &gtk4::Notebook, x: f64, y: f64) -> String {
     "strip end".to_owned()
 }
 
+/// Runs `apply`, a dropped tab's move, once the drag behind `target`'s
+/// drop has ended in the strip it came from (`dnd-finished` or cancel). The
+/// page must stay in its notebook until then: a page taken out before the
+/// drag's end leaves that notebook in GTK's detach state, where it does not
+/// draw its shown tab. A drop without a drag of this process runs `apply`
+/// once the main loop is idle.
+pub(super) fn after_tab_drag(target: &gtk4::DropTarget, apply: impl FnOnce() + 'static) {
+    let Some(drag) = target.current_drop().and_then(|d| d.drag()) else {
+        glib::idle_add_local_once(apply);
+        return;
+    };
+    type Apply = Rc<std::cell::RefCell<Option<Box<dyn FnOnce()>>>>;
+    let slot: Apply = Rc::new(std::cell::RefCell::new(Some(Box::new(apply))));
+    let run = |slot: &Apply, how: &'static str| {
+        if let Some(apply) = slot.borrow_mut().take() {
+            tracing::debug!(how, "tab drag: ended, the drop's move runs");
+            glib::idle_add_local_once(apply);
+        }
+    };
+    {
+        let slot = Rc::clone(&slot);
+        drag.connect_dnd_finished(move |_| run(&slot, "finished"));
+    }
+    drag.connect_cancel(move |_, _| run(&slot, "cancelled"));
+}
+
 /// Where a tab dropped at `x` of `header` goes among `pane`'s tabs other
 /// than `dragged`: after every tab whose middle lies left of `x`.
 fn strip_drop_index(pane: &Pane, dragged: &Rc<Tab>, header: &gtk4::Widget, x: f64) -> usize {
@@ -492,7 +518,7 @@ impl DrakeWindow {
         let win = self.downgrade();
         let weak_pane = Rc::downgrade(pane);
         let weak_header = header.downgrade();
-        drop.connect_drop(move |_, value, x, y| {
+        drop.connect_drop(move |target, value, x, y| {
             let (Some(win), Some(pane), Some(header)) =
                 (win.upgrade(), weak_pane.upgrade(), weak_header.upgrade())
             else {
@@ -514,11 +540,10 @@ impl DrakeWindow {
             };
             let index = strip_drop_index(&pane, &tab, &header, x);
             tracing::debug!(tab = tab.id.raw(), pane = ?pane.role, x, y, index, "tab drag: drop on the strip");
-            // The move waits until the drag has finished with the page.
             let win = win.downgrade();
             let role = pane.role;
             let tab_ref = TabRef::of(&tab);
-            glib::idle_add_local_once(move || {
+            after_tab_drag(target, move || {
                 let (Some(win), Some(tab)) = (win.upgrade(), tab_ref.open()) else {
                     return;
                 };
@@ -588,11 +613,10 @@ impl DrakeWindow {
                 let finished = Rc::clone(&finished);
                 drag.connect_drop_performed(move |drag| {
                     tracing::debug!("tab drag: drop performed");
-                    // The compositor does not always report the drop as
-                    // finished; without that the strip the tab came from
-                    // stays in GTK's detach state and does not draw its
-                    // shown tab. Once the drop's move has run, the drag is
-                    // finished here unless it finished by itself.
+                    // A drop's move waits for the drag's end (see
+                    // `after_tab_drag`). Should the end never be reported,
+                    // the drag is ended here, so the move still runs and
+                    // the strip it came from leaves GTK's detach state.
                     let drag = drag.clone();
                     let finished = Rc::clone(&finished);
                     glib::timeout_add_local_once(crate::tuning::tabs::DROP_FINISH, move || {
@@ -725,6 +749,9 @@ impl DrakeWindow {
         let win = self.downgrade();
         notebook.connect_page_removed(move |nb, child, index| {
             let Some(win) = win.upgrade() else { return };
+            if tab_drag_running() {
+                tracing::warn!(pane = ?role, tab = page_tab(&win, child), "notebook: page removed while a tab drag runs");
+            }
             tracing::debug!(
                 pane = ?role,
                 tab = page_tab(&win, child),

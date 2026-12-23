@@ -83,7 +83,7 @@ closed_max = { type = "usize", value = 20, doc = "Closed tabs a window keeps for
 retired_ids_max = { type = "usize", value = 4096, doc = "Closed tab ids a window remembers so that a command naming one fails with \"tab closed\"; an older id fails as no tab of the window." }
 unfold_slack_px = { type = "i32", value = 64, doc = "How much wider than two panes need the row must be before a folded secondary pane comes back." }
 fold_stable_frames = { type = "u32", value = 3, doc = "Frames the widths must stay unchanged before a pane or the preview folds or comes back." }
-drop_finish = { type = "ms", value = 300, doc = "How long after a tab drag's drop Drake waits for the compositor to report the drag finished before it ends the drag itself." }
+drop_finish = { type = "ms", value = 300, doc = "How long after a tab drag's drop Drake waits for the drag's end to be reported before it ends the drag itself; the drop's move waits for that end." }
 
 [preview]
 office_timeout = { type = "ms", value = 60000, doc = "LibreOffice conversion of one document." }
