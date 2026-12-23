@@ -473,8 +473,10 @@ dependencies = [
 name = "drake-daemon"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "drake-core",
  "drake-fsio",
+ "gio",
  "rustix",
  "serde",
  "serde_json",

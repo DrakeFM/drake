@@ -1,3 +1,6 @@
+pub mod jobs;
+mod notify;
+
 use std::{path::PathBuf, sync::Arc};
 
 use tokio::sync::Mutex;
@@ -25,6 +28,7 @@ fn fresh_window_id(live: &[WindowEntry]) -> u32 {
 }
 
 pub struct DaemonState {
+    pub jobs: Arc<jobs::Jobs>,
     windows: Mutex<Vec<WindowEntry>>,
     /// The open tokens being waited for, with the window each one registered.
     /// Only a waiter adds a token and it removes it when its wait ends, so a
@@ -41,11 +45,16 @@ impl Default for DaemonState {
 
 impl DaemonState {
     pub fn stopping(&self) -> bool {
-        false
+        self.jobs.stopping()
     }
 
     pub fn new() -> Self {
+        Self::with_jobs(Arc::new(jobs::Jobs::default()))
+    }
+
+    pub fn with_jobs(jobs: Arc<jobs::Jobs>) -> Self {
         Self {
+            jobs,
             windows: Mutex::new(vec![]),
             opened: Mutex::new(std::collections::HashMap::new()),
             window_registered: tokio::sync::Notify::new(),
@@ -418,13 +427,47 @@ async fn dispatch(
             stopping: state.stopping(),
         },
 
-        WireCmd::AdoptJob { job, .. } => {
-            drop(fds);
-            tracing::warn!(target: "draked::jobs", %job, "hand-over refused: draked holds no jobs yet; descriptors closed");
-            DaemonReply::err("draked does not adopt jobs")
+        WireCmd::AdoptJob {
+            job,
+            kind,
+            label,
+            paths,
+            journal,
+            helper_pid,
+            helper_abi,
+            stderr,
+            state: job_state,
+            tail,
+            claims: _,
+            origin,
+            stop_grace_secs,
+        } => {
+            let adoption = jobs::Adoption {
+                job,
+                kind,
+                label,
+                paths,
+                journal,
+                helper_pid,
+                helper_abi,
+                stderr,
+                state: job_state,
+                tail,
+                origin,
+                stop_grace: std::time::Duration::from_secs(stop_grace_secs.min(3600)),
+            };
+            match state.jobs.adopt(adoption, fds) {
+                Ok(job) => DaemonReply::Adopted { job },
+                Err(jobs::Refused(why)) => DaemonReply::err(format!("hand-over refused: {why}")),
+            }
         }
-        WireCmd::ListHeldJobs => DaemonReply::HeldJobs { jobs: Vec::new() },
-        WireCmd::CancelHeldJob { id } => DaemonReply::err(format!("draked holds no job {id}")),
+        WireCmd::ListHeldJobs => DaemonReply::HeldJobs {
+            jobs: state.jobs.list(),
+        },
+        WireCmd::CancelHeldJob { id } => match state.jobs.cancel(id) {
+            Ok(()) => DaemonReply::Ack,
+            Err(message) => DaemonReply::err(message),
+        },
 
         WireCmd::ListWindows => DaemonReply::Windows {
             windows: state.list().await,

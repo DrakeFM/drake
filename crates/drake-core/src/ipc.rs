@@ -172,6 +172,9 @@ pub enum WireCmd {
         #[serde(default)]
         claims: Option<serde_json::Value>,
         origin: JobOrigin,
+        /// `jobs.shutdown_grace_secs` of the window's drake.toml: how long
+        /// a stopping draked lets this job cancel before it kills the helper.
+        stop_grace_secs: u64,
     },
     ListHeldJobs,
     CancelHeldJob {
@@ -557,6 +560,7 @@ mod tests {
                 window: 1,
                 build: "test".into(),
             },
+            stop_grace_secs: 30,
         }
     }
 

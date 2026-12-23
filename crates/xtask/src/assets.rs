@@ -52,6 +52,9 @@ Type=simple
 ExecStart=%h/.local/bin/draked
 Restart=on-failure
 RestartSec=2
+# A stop cancels the jobs draked holds: up to their grace (jobs.shutdown_grace_secs,
+# 30 s by default), then a kill and a second for the helpers to exit.
+TimeoutStopSec=60
 
 [Install]
 WantedBy=graphical-session.target
