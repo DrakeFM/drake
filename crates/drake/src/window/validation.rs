@@ -259,6 +259,7 @@ impl DrakeWindow {
                 state["tabs"] = self.validation_tabs();
                 state["listings_held"] = json!(crate::ops::wayland_test::held_listings());
                 state["marks_gen"] = json!(self.imp().tab().marks_gen.get());
+                state["marked"] = json!(self.selected_paths());
                 state["keys"]["preview_handle"] = json!(preview_handle);
                 state["keys"]["file_list_mapped"] = json!(file_list_mapped);
                 state["keys"]["headers_focusable"] =

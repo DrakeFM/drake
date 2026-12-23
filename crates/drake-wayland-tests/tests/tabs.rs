@@ -1,11 +1,12 @@
 //! Tabs in one pane with real keys and clicks: opening, switching, closing,
 //! reopening, the strip as a focus stop, both modes' default keys, and late
-//! results that belong to a tab other than the shown one. Run them with
+//! results that belong to a tab other than the shown one, and the cursor and
+//! marks set over the window socket. Run them with
 //! `cargo xtask test-wayland tabs`. Evidence is kept at the printed path.
 
 mod bindings_support;
 
-use bindings_support::{chord, pause, search_jump, session, tap, Bindings};
+use bindings_support::{chord, name_of, pause, search_jump, selected, session, tap, Bindings};
 use harness::{json, require, truthy, Result};
 use serde_json::Value;
 
@@ -602,5 +603,179 @@ fn tabs_keep_their_share_in_every_frame_when_the_preview_toggles() {
             seen.len() > 5 && wrong.is_empty(),
             format!("frames showed tabs off their share: {wrong:?}"),
         )
+    });
+}
+
+/// The window's marks in the shown tab, by name.
+fn marked(b: &mut Bindings) -> Result<Vec<String>> {
+    let mut names: Vec<String> = harness::array(&b.run.inspect()?["marked"], "marked")?
+        .iter()
+        .map(name_of)
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+/// The core's mirror of the shown tab's marks, by name.
+fn mirrored(b: &mut Bindings) -> Result<Vec<String>> {
+    let mut names = selected(&mut b.run)?;
+    names.sort();
+    Ok(names)
+}
+
+fn refused(reply: &Value, message: &str) -> Result<()> {
+    require(
+        reply["result"] == "error" && reply["message"] == message,
+        format!("refused with {message:?}: {reply}"),
+    )
+}
+
+/// `focus_file` and `set_selection` over the window socket change what the
+/// window shows, not only the core's mirror: the cursor moves to the file
+/// (with marks as targets the marks follow), the marks become exactly the
+/// paths and the cursor stays; a path the tab does not list changes nothing;
+/// with focus in the path bar the cursor moves and focus stays; a command
+/// naming a background tab changes that tab and leaves the shown one; a
+/// closed tab's id fails.
+fn cursor_and_marks_over_the_window_socket(b: &mut Bindings, shallow: bool) -> Result<()> {
+    let a = b.run.a.clone();
+    let plain = a.join("plain.txt");
+    let cafe = a.join("café.txt");
+    let spaces = a.join("file with spaces.txt");
+    let unlisted = b.run.b.join("B-only.txt");
+    b.run.goto(&a)?;
+    b.focus_file_view()?;
+    let window = b.run.window_id()?;
+    let focus_file = |b: &mut Bindings, path: &std::path::Path, tab: Option<u64>| {
+        let mut values = json!({"window_id": window, "path": text(path)});
+        if let Some(tab) = tab {
+            values["tab"] = tab.into();
+        }
+        b.run.command("focus_file", values)
+    };
+    let set_selection = |b: &mut Bindings, paths: &[&std::path::Path], tab: Option<u64>| {
+        let paths: Vec<String> = paths.iter().map(|p| text(p)).collect();
+        let mut values = json!({"window_id": window, "paths": paths});
+        if let Some(tab) = tab {
+            values["tab"] = tab.into();
+        }
+        b.run.command("set_selection", values)
+    };
+
+    let reply = focus_file(b, &plain, None)?;
+    require(reply["result"] == "ok", format!("focus_file: {reply}"))?;
+    b.settle("focus_file puts the window's cursor on the file", |b| {
+        b.cursor_on("plain.txt")
+    })?;
+    if shallow {
+        require(
+            marked(b)? == ["plain.txt"],
+            "with marks as targets the marks follow the cursor",
+        )?;
+    }
+    let reply = focus_file(b, &cafe, None)?;
+    require(reply["result"] == "ok", format!("focus_file: {reply}"))?;
+    b.settle("a second focus_file moves the cursor on", |b| {
+        b.cursor_on("café.txt")
+    })?;
+
+    let reply = set_selection(b, &[&spaces, &plain], None)?;
+    require(reply["result"] == "ok", format!("set_selection: {reply}"))?;
+    let both = ["file with spaces.txt", "plain.txt"];
+    b.settle("set_selection marks exactly the files in the window", |b| {
+        Ok(marked(b)? == both && mirrored(b)? == both)
+    })?;
+    require(b.cursor_on("café.txt")?, "set_selection leaves the cursor")?;
+
+    let not_listed = format!(
+        "{} is not listed in this tab; nothing changed",
+        text(&unlisted)
+    );
+    refused(&focus_file(b, &unlisted, None)?, &not_listed)?;
+    refused(&set_selection(b, &[&plain, &unlisted], None)?, &not_listed)?;
+    pause(0.3);
+    require(
+        b.cursor_on("café.txt")? && marked(b)? == both && mirrored(b)? == both,
+        "a refused request changes neither the cursor nor the marks",
+    )?;
+
+    chord(&["ctrl"], "l")?;
+    b.settle("the path bar has focus", |b| {
+        Ok(b.key("scope")? == "path-bar")
+    })?;
+    let reply = focus_file(b, &spaces, None)?;
+    require(reply["result"] == "ok", format!("focus_file: {reply}"))?;
+    pause(0.5);
+    let keys = b.state()?;
+    b.run
+        .record("socket-cursor-path-bar", json!({"keys": keys}))?;
+    require(
+        keys["scope"] == "path-bar",
+        format!("focus_file leaves focus in the path bar: {keys}"),
+    )?;
+    b.focus_file_view()?;
+    b.settle(
+        "back in the list, the cursor is on the requested file",
+        |b| b.cursor_on("file with spaces.txt"),
+    )?;
+
+    chord(&["ctrl"], "t")?;
+    b.settle("a second tab, listed", |b| {
+        Ok(count(b)? == 2 && active(b)? == 1 && tab_path(b, 1)? == text(&a).as_str())
+    })?;
+    b.focus_file_view()?;
+    b.settle("the new tab loaded, its cursor on a row", |b| {
+        Ok(truthy(&b.run.inspect()?["model_loaded"]) && b.cursor()?.is_some())
+    })?;
+    let background = tabs(b)?["tabs"][0]["id"].as_u64().unwrap_or_default();
+    let shown_cursor = b.cursor()?;
+    let shown_marks = marked(b)?;
+    let reply = focus_file(b, &plain, Some(background))?;
+    require(
+        reply["result"] == "ok",
+        format!("focus_file by tab: {reply}"),
+    )?;
+    let reply = set_selection(b, &[&cafe], Some(background))?;
+    require(
+        reply["result"] == "ok",
+        format!("set_selection by tab: {reply}"),
+    )?;
+    pause(0.3);
+    require(
+        active(b)? == 1 && b.cursor()? == shown_cursor && marked(b)? == shown_marks,
+        "a request naming the background tab leaves the shown tab",
+    )?;
+    chord(&["alt"], "1")?;
+    b.settle("the first tab shown", |b| Ok(active(b)? == 0))?;
+    b.focus_file_view()?;
+    b.settle("the named tab took the cursor and the marks", |b| {
+        Ok(b.cursor_on("plain.txt")? && marked(b)? == ["café.txt"])
+    })?;
+
+    chord(&["ctrl"], "w")?;
+    b.settle("the first tab closed", |b| Ok(count(b)? == 1))?;
+    let closed = format!("tab {background} is closed");
+    refused(&focus_file(b, &plain, Some(background))?, &closed)?;
+    refused(&set_selection(b, &[&plain], Some(background))?, &closed)?;
+    let state = b.run.inspect()?.clone();
+    b.run.record(
+        "socket-cursor",
+        json!({"keys": state["keys"], "marked": state["marked"], "snapshot": state["snapshot"]}),
+    )
+}
+
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn tabs_cursor_and_marks_over_the_window_socket() {
+    session("tabs_socket_cursor", "normal", |b| {
+        cursor_and_marks_over_the_window_socket(b, false)
+    });
+}
+
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn tabs_cursor_and_marks_over_the_window_socket_shallow() {
+    session("tabs_socket_cursor_shallow", "shallow", |b| {
+        cursor_and_marks_over_the_window_socket(b, true)
     });
 }

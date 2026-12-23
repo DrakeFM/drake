@@ -35,6 +35,13 @@ pub fn msg_tab_unknown(id: u64) -> String {
     format!("this window has no tab {id}")
 }
 
+pub fn msg_not_listed(path: &std::path::Path) -> String {
+    format!(
+        "{} is not listed in this tab; nothing changed",
+        path.display()
+    )
+}
+
 pub fn msg_action_takes_no_tab(action: &str) -> String {
     format!("'{action}' acts where focus is and takes no tab; nothing was run")
 }

@@ -1036,6 +1036,10 @@ impl DrakeWindow {
             Event::FolderRefreshed { path, .. } => self.on_folder_refreshed(&path),
             Event::ViewChanged { kind, .. } => self.apply_view(from_core_view(kind)),
             Event::FlatViewChanged { on, .. } => self.set_flat_view(on, "adapter"),
+            // SelectionChanged falls here: the window shows marks and cursor
+            // before the core mirrors them, an outside focus_file or
+            // set_selection too (`adapter_focus_file`), so the echo changes
+            // nothing; applied late, it would undo newer moves.
             _ => {}
         });
     }
@@ -1212,6 +1216,12 @@ impl DrakeWindow {
                             }
                         }
                         continue;
+                    }
+                    Command::FocusFile { path, tab, .. } => {
+                        win.on_addressed_tab(tab, || win.adapter_focus_file(&path))
+                    }
+                    Command::SetSelection { paths, tab, .. } => {
+                        win.on_addressed_tab(tab, || win.adapter_set_selection(&paths))
                     }
                     Command::CloseWindow { .. } => {
                         win.close();
