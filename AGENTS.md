@@ -48,7 +48,8 @@ suites and `xtask` the repository tasks (see "Build, run, and validate"):
   matching one, `drake` runs those children from itself. The build fails if it
   links a GUI library.
 - `draked` (`crates/drake-daemon`): optional window coordinator and automation
-  service.
+  service; it finishes the operations a closing last window hands over, so it
+  links `drake-fsio` and is installed together with `drake`.
 - `drake-mcp` (`crates/drake-mcp`): MCP server on stdio, a client of the daemon
   protocol.
 
@@ -59,11 +60,12 @@ The desktop app works without the daemon.
 | `drake-core` | Commands, events, state snapshots, effects, scheduler, daemon protocol and client, logging |
 | `drake-fsio` | File engine: transfers, mutations, reversal, crash recovery, helper modes |
 | `drake` | Window dispatcher, bindings, undo history, jobs, views, focus, popups, previews, configuration, themes |
-| `drake-daemon` | Window registry and command routing |
+| `drake-daemon` | Window registry, command routing, jobs handed over by a closing window |
 | `drake-mcp` | MCP tools over the daemon protocol |
 
-Dependencies point one way: `drake-core` ← `drake-fsio` ← `drake`, and
-`drake-core` ← `drake-daemon`, `drake-mcp`. Nothing below `drake` links GTK.
+Dependencies point one way: `drake-core` ← `drake-fsio` ← `drake`,
+`drake-fsio` ← `drake-daemon`, and `drake-core` ← `drake-mcp`. Nothing below
+`drake` links GTK.
 
 Adapters express actions as `Command`s through the shared dispatcher. `Event`s
 report changes and `StateView` exposes state. Keep shared behavior behind this

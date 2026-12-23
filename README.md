@@ -33,8 +33,9 @@ drake ~/Documents/notes.md  # opens its folder with the file selected
 mirrors the log to the terminal.
 
 The optional `draked` service coordinates windows and lets other programs drive
-them. `drake-mcp` is an MCP server on stdio for AI assistants; it needs
-`draked` running.
+them; closing the last window while operations run hands them to it to finish
+in the background. `drake-mcp` is an MCP server on stdio for AI assistants; it
+needs `draked` running.
 
 ## Install
 
@@ -47,6 +48,10 @@ sudo pacman -S --needed gtk4 glib2 wayland gstreamer gst-plugins-base dav1d \
 cargo xtask install          # drake, drake-fsio, desktop file and themes into ~/.local
 cargo xtask install-daemon   # optional: draked, drake-mcp and the user service
 ```
+
+`install-daemon` installs `drake` and `draked` together: a window hands its
+running operations only to a `draked` of the same build. `draked` reports a
+handed-over operation that fails through the desktop's notification service.
 
 The rest of the previews and integrations use these, each detected at runtime:
 
