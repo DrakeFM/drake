@@ -1195,6 +1195,8 @@ impl DrakeWindow {
             "secondary": panes.secondary().as_ref().map(pane_json),
             "folded": self.imp().secondary_folded.get(),
             "preview_folded": self.imp().preview_folded.get(),
+            "preview_divider_held": self.imp().preview_divider_held.get(),
+            "sidebar_hidden": self.imp().sidebar_hidden.get(),
             "folds": self.imp().folds.borrow().clone(),
             "need": self.fold_widths().map(|w| w.need),
             "avail": self.fold_widths().map(|w| w.avail),
@@ -1232,12 +1234,14 @@ impl DrakeWindow {
         }
     }
 
-    /// Something is still moving: a divider is held, the sidebar slides or
-    /// has not taken its first decision, or a preview drag is pending.
+    /// Something is still moving: the pane divider is held, the sidebar
+    /// slides or has not taken its first decision, or the preview's divider
+    /// has moved within the last `[layout] save_debounce`. A preview divider
+    /// held still is a width the user chose: the panes are decided on it
+    /// while the button is down, at the moment the sidebar is.
     fn fold_holds(&self) -> bool {
         let imp = self.imp();
-        imp.preview_divider_held.get()
-            || imp.pane_divider_held.get()
+        imp.pane_divider_held.get()
             || imp.sidebar_dragging.get()
             || imp.sidebar_slide.borrow().is_some()
             || !imp.sidebar_slide_ready.get()
@@ -1388,7 +1392,14 @@ impl DrakeWindow {
             super::fold::Cause::Window
         };
         let step = super::fold::decide(w, cause);
-        tracing::debug!(?w, ?cause, ?step, "pane: fold decision");
+        tracing::debug!(
+            ?w,
+            ?cause,
+            ?step,
+            preview_divider_held = self.imp().preview_divider_held.get(),
+            sidebar_hidden = self.imp().sidebar_hidden.get(),
+            "pane: fold decision"
+        );
         match step {
             super::fold::Step::Stay => self.apply_split_ratio("fold decision: stay"),
             super::fold::Step::FoldPreview => {

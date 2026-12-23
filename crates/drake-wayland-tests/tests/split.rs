@@ -61,35 +61,40 @@ fn drag_window(run: &mut Run, from: (f64, f64), to: (f64, f64)) -> Result<()> {
     drag_window_in(run, from, to, 16)
 }
 
-/// [`drag_window`] in `steps` moves: one step jumps to the target, so a
-/// drag can begin with the pointer already there.
+/// [`drag_window`] in `steps` moves: one step jumps to the target.
 fn drag_window_in(run: &mut Run, from: (f64, f64), to: (f64, f64), steps: u32) -> Result<()> {
-    let pid = run.app_pid()?;
-    let tree = sway_tree()?;
-    let rect = window_rect(&tree, pid)
-        .ok_or_else(|| Error::Assertion("own window absent from compositor".into()))?;
-    let ox = rect["x"].as_f64().unwrap_or(0.0);
-    let oy = rect["y"].as_f64().unwrap_or(0.0);
-    let seat = |args: &str| -> Result<()> {
-        let mut all = vec!["seat", "-"];
-        all.extend(args.split(' '));
-        swaymsg(&all)
-    };
+    press_window(run, from)?;
+    move_pointer((to.0 - from.0, to.1 - from.1), steps, 0.06)?;
+    pause(0.5);
+    release_pointer()?;
+    pause(0.3);
+    Ok(())
+}
+
+fn seat_cursor(args: &str) -> Result<()> {
+    let mut all = vec!["seat", "-", "cursor"];
+    all.extend(args.split(' '));
+    swaymsg(&all)
+}
+
+/// Sets the seat's pointer on a window point and presses the left button.
+fn press_window(run: &mut Run, at: (f64, f64)) -> Result<()> {
+    hover_window(run, at)?;
+    pause(0.2);
+    seat_cursor("press button1")?;
+    pause(0.2);
+    Ok(())
+}
+
+/// Moves the pointer by `by` in `steps` virtual-pointer moves `gap` s
+/// apart; a held button stays held.
+fn move_pointer(by: (f64, f64), steps: u32, gap: f64) -> Result<()> {
     #[allow(clippy::cast_possible_truncation)]
     let px = |v: f64| v.round() as i64;
-    seat(&format!(
-        "cursor set {} {}",
-        px(ox + from.0),
-        px(oy + from.1)
-    ))?;
-    pause(0.2);
-    seat("cursor press button1")?;
-    pause(0.2);
-    let (mut x, mut y) = (px(from.0), px(from.1));
+    let (mut x, mut y) = (0, 0);
     for i in 1..=steps {
         let t = f64::from(i) / f64::from(steps);
-        let nx = px(from.0 + (to.0 - from.0) * t);
-        let ny = px(from.1 + (to.1 - from.1) * t);
+        let (nx, ny) = (px(by.0 * t), px(by.1 * t));
         let status = std::process::Command::new("wlrctl")
             .args([
                 "pointer",
@@ -100,12 +105,13 @@ fn drag_window_in(run: &mut Run, from: (f64, f64), to: (f64, f64), steps: u32) -
             .status()?;
         require(status.success(), "wlrctl pointer move")?;
         (x, y) = (nx, ny);
-        pause(0.06);
+        pause(gap);
     }
-    pause(0.5);
-    seat("cursor release button1")?;
-    pause(0.3);
     Ok(())
+}
+
+fn release_pointer() -> Result<()> {
+    seat_cursor("release button1")
 }
 
 /// `Ctrl+P` on a single tab shows the secondary with a new tab on the
@@ -1789,6 +1795,86 @@ fn split_wider_preview_folds_the_secondary() {
         require(truthy(&b.key("preview_visible")?), "the preview stays")?;
         let p = panes(b)?;
         b.run.record("split-preview-wins", json!({"panes": p}))
+    });
+}
+
+/// A preview divider dragged by the user folds and unfolds the secondary
+/// while the button is still down, once the divider rests for the time the
+/// sidebar waits too: the panes give way when the preview leaves them too
+/// little room, and come back with the slack once it is dragged back. The
+/// layout frames of the whole drag are kept as evidence.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_preview_divider_drag_folds_and_unfolds_the_secondary_live() {
+    session("split_divider_live", "shallow", |b| {
+        b.write_config(
+            "[columns]\norder = [\"name\", \"size\"]\n[sidebar]\nmin_file_view_px = 300\n",
+        )?;
+        pause(1.0);
+        wide_split(b)?;
+        tap("F3")?;
+        b.settle("the preview shows", |b| {
+            Ok(truthy(&b.key("preview_visible")?))
+        })?;
+        pause(1.5);
+        let (split, _, steps, need, avail) = fold_state(b)?;
+        require(
+            split && steps.is_empty(),
+            format!("the preview opens beside both panes: {steps:?}"),
+        )?;
+        let handle = b.key("preview_handle")?;
+        let at = (
+            handle["x"].as_f64().unwrap_or(0.0),
+            handle["y"].as_f64().unwrap_or(0.0),
+        );
+        let frames_before = panes(b)?["layout_frame_count"].as_u64().unwrap_or(0);
+        let _pointer = HeldPointer::hold()?;
+        press_window(&mut b.run, at)?;
+        // Moves closer together than the divider's settle time: one drag.
+        #[allow(clippy::cast_precision_loss)]
+        let squeeze = (avail - need + 80) as f64;
+        move_pointer((-squeeze, 0.0), 12, 0.03)?;
+        b.settle_for(
+            "the secondary folds while the divider is held",
+            std::time::Duration::from_secs(4),
+            |b| {
+                let p = panes(b)?;
+                Ok(!truthy(&p["split"]) && truthy(&p["folded"]))
+            },
+        )?;
+        let p = panes(b)?;
+        b.run.record("folded-held", json!({"panes": p}))?;
+        require(
+            truthy(&p["preview_divider_held"]),
+            format!("the fold came while the divider was held: {p}"),
+        )?;
+        move_pointer((squeeze + 140.0, 0.0), 12, 0.03)?;
+        b.settle_for(
+            "the secondary comes back while the divider is held",
+            std::time::Duration::from_secs(4),
+            |b| {
+                let p = panes(b)?;
+                Ok(truthy(&p["split"]) && !truthy(&p["folded"]))
+            },
+        )?;
+        let p = panes(b)?;
+        b.run.record("unfolded-held", json!({"panes": p}))?;
+        require(
+            truthy(&p["preview_divider_held"]),
+            format!("the return came while the divider was held: {p}"),
+        )?;
+        release_pointer()?;
+        pause(1.0);
+        let p = panes(b)?;
+        let (split, _, steps, ..) = fold_state(b)?;
+        require(
+            split && steps == ["fold-secondary", "unfold-secondary"],
+            format!("one fold and one return during the drag: {steps:?}"),
+        )?;
+        b.run.record(
+            "drag-frames",
+            json!({"from_frame": frames_before, "frames": p["layout_frames"]}),
+        )
     });
 }
 
