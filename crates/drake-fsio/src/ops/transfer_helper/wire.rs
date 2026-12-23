@@ -259,6 +259,10 @@ impl Command {
 }
 
 impl Event {
+    pub(crate) fn from_frame(tag: u8, payload: &[u8]) -> io::Result<Event> {
+        Event::decode(tag, payload)
+    }
+
     pub async fn read_async(r: &mut (impl AsyncReadExt + Unpin)) -> io::Result<Option<Event>> {
         let Some((tag, payload)) = read_msg_async(r).await? else {
             return Ok(None);

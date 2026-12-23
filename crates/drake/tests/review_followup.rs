@@ -454,6 +454,7 @@ mod transfer_child {
             TransferResult::Cancelled => assert!(!dest.join("a.txt").exists()),
             TransferResult::Ok { .. } => assert!(dest.join("a.txt").exists()),
             TransferResult::Failed { message } => panic!("unexpected failure: {message}"),
+            TransferResult::Detached(_) => panic!("detached without a request"),
         }
         // The source is never touched by a copy regardless.
         assert_eq!(std::fs::read(&src).unwrap(), b"hello");

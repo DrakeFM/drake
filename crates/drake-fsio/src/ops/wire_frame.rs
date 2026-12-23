@@ -78,9 +78,104 @@ pub(crate) async fn read_msg_async(
     Ok(Some((tag[0], checked_payload(payload, len as usize)?)))
 }
 
+/// Splits `[tag][u32 le length][payload]` frames off a byte stream fed in
+/// arbitrary chunks. Feeding it from plain reads keeps a reader cancel-safe:
+/// the bytes of a partly received frame stay here, so a pump can stop reading
+/// at any point and hand them on as its tail.
+#[derive(Debug, Default)]
+pub(crate) struct FrameDecoder {
+    buf: Vec<u8>,
+}
+
+impl FrameDecoder {
+    pub(crate) fn with_tail(tail: Vec<u8>) -> Self {
+        Self { buf: tail }
+    }
+
+    pub(crate) fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// The next whole frame, if one has arrived.
+    pub(crate) fn next(&mut self) -> io::Result<Option<(u8, Vec<u8>)>> {
+        let Some(header) = self.buf.get(..5) else {
+            return Ok(None);
+        };
+        let tag = header[0];
+        let len = u32::from_le_bytes([header[1], header[2], header[3], header[4]]);
+        let len = usize::try_from(len)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "frame length overflows"))?;
+        let end = len
+            .checked_add(5)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame length overflows"))?;
+        if self.buf.len() < end {
+            return Ok(None);
+        }
+        let payload = self.buf[5..end].to_vec();
+        self.buf.drain(..end);
+        Ok(Some((tag, payload)))
+    }
+
+    /// Bytes of a frame not yet complete.
+    pub(crate) fn tail(&self) -> &[u8] {
+        &self.buf
+    }
+
+    /// End of stream: an error if it cut a frame short.
+    pub(crate) fn finish(&self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("message cut short: {} bytes of a frame", self.buf.len()),
+            ))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_decoder_resumes_from_any_split_and_hands_on_its_tail() {
+        let mut stream = Vec::new();
+        write_msg(&mut stream, 7, b"payload").unwrap();
+        write_msg(&mut stream, 8, b"").unwrap();
+        write_msg(&mut stream, 9, &[0xA5; 300]).unwrap();
+        for split in 0..stream.len() {
+            let mut first = FrameDecoder::default();
+            first.push(&stream[..split]);
+            let mut got = Vec::new();
+            while let Some(frame) = first.next().unwrap() {
+                got.push(frame);
+            }
+            // The tail resumes the decode in a fresh decoder, as a hand-over does.
+            let mut second = FrameDecoder::with_tail(first.tail().to_vec());
+            second.push(&stream[split..]);
+            while let Some(frame) = second.next().unwrap() {
+                got.push(frame);
+            }
+            second.finish().unwrap();
+            assert_eq!(
+                got,
+                vec![
+                    (7, b"payload".to_vec()),
+                    (8, Vec::new()),
+                    (9, vec![0xA5; 300])
+                ],
+                "split at {split}"
+            );
+        }
+        let mut cut = FrameDecoder::default();
+        cut.push(&stream[..3]);
+        assert_eq!(cut.next().unwrap(), None);
+        assert_eq!(
+            cut.finish().unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
 
     #[test]
     fn interrupted_tag_read_is_retried() {

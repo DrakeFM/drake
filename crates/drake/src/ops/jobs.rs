@@ -708,6 +708,11 @@ impl JobManager {
                 }
                 TransferResult::Cancelled => WorkerOutcome::Cancelled,
                 TransferResult::Failed { message } => WorkerOutcome::failed(message),
+                TransferResult::Detached(detached) => {
+                    tracing::warn!(job_id = %id, "job: transfer detached without a hand-over; its helper is stopped");
+                    drop(detached);
+                    WorkerOutcome::failed("transfer stopped: detached without a hand-over; check recovery data")
+                }
             };
             #[cfg(feature = "test-hooks")]
             if matches!(outcome, WorkerOutcome::Ok { .. }) {
@@ -896,6 +901,15 @@ impl JobManager {
                     breakage: Breakage::Permanent, message: Some(message),
                     edit: None, retry: None, ack: None,
                 },
+                ReversalResult::Detached(detached) => {
+                    tracing::warn!(job_id = %id, "job: undo/redo detached without a hand-over; its helper is stopped");
+                    drop(detached);
+                    WorkerOutcome::Reverted {
+                        breakage: Breakage::Transient,
+                        message: Some("undo/redo stopped: detached without a hand-over".into()),
+                        edit: None, retry: Some(journal_id), ack: None,
+                    }
+                }
                 ReversalResult::NotStarted { edit } => match retry {
                     None => WorkerOutcome::ReversalCancelled { edit, ack: None },
                     Some(journal) => WorkerOutcome::Reverted {

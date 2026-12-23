@@ -8,6 +8,8 @@ use drake_core::command::{ConflictPolicy, JobKind};
 
 use super::wire::{Command, Event};
 use crate::ops::child_control::Exit;
+use crate::ops::handover::{pipe, Parts, StderrLog};
+use crate::ops::wire_frame::FrameDecoder;
 
 const CANCEL_GRACE: Duration = crate::tuning::jobs::CANCEL_GRACE;
 
@@ -22,6 +24,102 @@ pub enum TransferResult {
     Failed {
         message: String,
     },
+    /// The helper was detached at a frame boundary for a hand-over; it keeps
+    /// running and this process still owns it until [`Detached::release`].
+    Detached(Box<Detached>),
+}
+
+/// The pump's state at the frame boundary where it detached.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TransferState {
+    pub progress: crate::ops::transfer::ProgressSnapshot,
+    /// What was left of the cancel grace when a cancel had been sent.
+    pub cancel_left_ms: Option<u64>,
+}
+
+/// Asks a running pump to detach its helper at the next frame boundary.
+pub type DetachRx = tokio::sync::oneshot::Receiver<()>;
+pub type DetachTx = tokio::sync::oneshot::Sender<()>;
+
+/// A transfer detached from its pump: handed over by [`Detached::release`]
+/// once the receiver holds its descriptors, or resumed here.
+pub struct Detached {
+    pub parts: Parts<TransferState>,
+    progress: Arc<Progress>,
+    cancel_rx: CancelRx,
+    born: Option<u64>,
+    id: uuid::Uuid,
+    #[cfg(feature = "test-hooks")]
+    observation: Observation,
+}
+
+impl std::fmt::Debug for Detached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Detached")
+            .field("id", &self.id)
+            .field("parts", &self.parts)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Detached {
+    pub fn id(&self) -> uuid::Uuid {
+        self.id
+    }
+
+    /// The point of no return has passed: this process never writes to the
+    /// helper again and gives it up without a kill.
+    pub fn release(self) {
+        tracing::info!(target: "drake::handover", job_id = %self.id, pid = ?self.parts.pid(),
+            "transfer helper released: handed over");
+        self.parts.release();
+    }
+
+    /// Takes the helper back, cancelling it when `cancel` is set.
+    pub async fn resume(self, cancel: bool) -> (TransferResult, TransferChild) {
+        let Detached {
+            parts,
+            progress,
+            cancel_rx,
+            born,
+            id,
+            #[cfg(feature = "test-hooks")]
+            observation,
+        } = self;
+        tracing::info!(target: "drake::handover", job_id = %id, cancel, "transfer helper taken back");
+        resume_parts(
+            id,
+            parts,
+            progress,
+            cancel_rx,
+            born,
+            #[cfg(feature = "test-hooks")]
+            observation,
+            cancel,
+        )
+        .await
+    }
+}
+
+/// Runs the pump of a helper handed over by another process.
+pub async fn adopt(
+    id: uuid::Uuid,
+    parts: Parts<TransferState>,
+    progress: Arc<Progress>,
+    cancel_rx: CancelRx,
+) -> (TransferResult, TransferChild) {
+    progress.restore(&parts.state.progress);
+    resume_parts(
+        id,
+        parts,
+        progress,
+        cancel_rx,
+        None,
+        #[cfg(feature = "test-hooks")]
+        Observation::default(),
+        false,
+    )
+    .await
 }
 
 #[derive(Debug)]
@@ -60,6 +158,27 @@ pub async fn run(
         request,
         progress,
         cancel_rx,
+        None,
+        #[cfg(feature = "test-hooks")]
+        None,
+    )
+    .await
+}
+
+/// [`run`], detaching the helper when `detach` fires while it runs.
+pub async fn run_detachable(
+    request: TransferRequest,
+    progress: Arc<Progress>,
+    cancel_rx: CancelRx,
+    detach: DetachRx,
+) -> (TransferResult, TransferChild) {
+    pump(
+        crate::headless::headless_exe(),
+        Vec::new(),
+        request,
+        progress,
+        cancel_rx,
+        Some(detach),
         #[cfg(feature = "test-hooks")]
         None,
     )
@@ -79,6 +198,29 @@ pub async fn run_with_exe(
         request,
         progress,
         cancel_rx,
+        None,
+        #[cfg(feature = "test-hooks")]
+        None,
+    )
+    .await
+}
+
+/// [`run_with_exe`], detaching the helper when `detach` fires while it runs.
+pub async fn run_with_exe_detachable(
+    exe: std::path::PathBuf,
+    env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    request: TransferRequest,
+    progress: Arc<Progress>,
+    cancel_rx: CancelRx,
+    detach: DetachRx,
+) -> (TransferResult, TransferChild) {
+    pump(
+        exe,
+        env,
+        request,
+        progress,
+        cancel_rx,
+        Some(detach),
         #[cfg(feature = "test-hooks")]
         None,
     )
@@ -101,7 +243,7 @@ pub async fn run_with_exe_observed(
     cancel_rx: CancelRx,
     spawned: ChildObservation,
 ) -> (TransferResult, TransferChild) {
-    pump(exe, env, request, progress, cancel_rx, Some(spawned)).await
+    pump(exe, env, request, progress, cancel_rx, None, Some(spawned)).await
 }
 
 struct Owner {
@@ -367,12 +509,67 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ObservedReader<R>
     }
 }
 
+#[cfg(feature = "test-hooks")]
+type Stdout = ObservedReader<pipe::Receiver>;
+#[cfg(not(feature = "test-hooks"))]
+type Stdout = pipe::Receiver;
+
+fn observed(stdout: pipe::Receiver, owner: &Owner) -> Stdout {
+    #[cfg(feature = "test-hooks")]
+    return ObservedReader {
+        inner: stdout,
+        events: owner.observation.events.clone(),
+    };
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        let _ = owner;
+        stdout
+    }
+}
+
+fn unobserved(stdout: Stdout) -> pipe::Receiver {
+    #[cfg(feature = "test-hooks")]
+    return stdout.inner;
+    #[cfg(not(feature = "test-hooks"))]
+    stdout
+}
+
+async fn recv_detach(detach: &mut Option<DetachRx>) -> bool {
+    match detach.as_mut() {
+        Some(rx) => rx.await.is_ok(),
+        None => std::future::pending().await,
+    }
+}
+
+async fn send_cancel(
+    stdin: &mut pipe::Sender,
+    deadline: tokio::time::Instant,
+    #[cfg(feature = "test-hooks")] owner: &Owner,
+) -> Result<(), String> {
+    match tokio::time::timeout_at(deadline, Command::Cancel.write_async(stdin)).await {
+        Ok(Ok(())) => {
+            #[cfg(feature = "test-hooks")]
+            owner.observation.send(Lifecycle::CancelSent);
+            Ok(())
+        }
+        Ok(Err(e)) => Err(format!(
+            "cannot cancel transfer worker: {e}; check recovery data"
+        )),
+        Err(_) => {
+            Err("Transfer interrupted: cancellation write timed out; check recovery data".into())
+        }
+    }
+}
+
+// The pump's arguments are the job's whole context; a struct would only rename them.
+#[allow(clippy::too_many_arguments)]
 async fn pump(
     exe: PathBuf,
     env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     request: TransferRequest,
     progress: Arc<Progress>,
     mut cancel_rx: CancelRx,
+    detach: Option<DetachRx>,
     #[cfg(feature = "test-hooks")] spawned: Option<ChildObservation>,
 ) -> (TransferResult, TransferChild) {
     use std::process::Stdio;
@@ -442,7 +639,7 @@ async fn pump(
         }
         None => Observation::default(),
     };
-    let mut owner = Owner {
+    let owner = Owner {
         child: crate::ops::child_control::ChildControl::spawned(child),
         progress: progress.clone(),
         id: request.id,
@@ -453,15 +650,18 @@ async fn pump(
         #[cfg(feature = "test-hooks")]
         observation,
     };
-    if let Some(stderr) = child_stderr {
-        drake_core::TOKIO.spawn(async move {
-            use tokio::io::AsyncBufReadExt;
-            let mut lines = tokio::io::BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                tracing::warn!("transfer child: {line}");
+    let (child_stdin, child_stdout, child_stderr) =
+        match crate::ops::handover::pipes(child_stdin, child_stdout, child_stderr) {
+            Ok(pipes) => pipes,
+            Err(e) => {
+                return owner
+                    .fail(format!(
+                        "transfer helper pipes unavailable: {e}; check recovery data"
+                    ))
+                    .await
             }
-        });
-    }
+        };
+    let stderr = StderrLog::start(child_stderr, "transfer child");
     #[cfg(feature = "test-hooks")]
     let (child_stdin, child_stdout) = match owner.observation.fault {
         Some(ClientFault::MissingStdin) => (None, child_stdout),
@@ -478,13 +678,7 @@ async fn pump(
             .fail("transfer helper stdout unavailable; check recovery data".into())
             .await;
     };
-    #[cfg(feature = "test-hooks")]
-    let mut stdout = ObservedReader {
-        inner: stdout,
-        events: owner.observation.events.clone(),
-    };
-    #[cfg(not(feature = "test-hooks"))]
-    let mut stdout = stdout;
+    let stdout = observed(stdout, &owner);
     let start = Command::Start {
         id: request.id,
         kind: request.kind,
@@ -526,71 +720,210 @@ async fn pump(
         return owner.fail(message).await;
     }
     if let Some(deadline) = cancel_at {
-        match tokio::time::timeout_at(deadline, Command::Cancel.write_async(&mut stdin)).await {
-            Ok(Ok(())) => {
-                #[cfg(feature = "test-hooks")]
-                owner.observation.send(Lifecycle::CancelSent);
-            }
-            Ok(Err(e)) => {
-                return owner
-                    .fail(format!(
-                        "cannot cancel transfer worker: {e}; check recovery data"
-                    ))
-                    .await
-            }
-            Err(_) => {
-                return owner
-                    .fail(
-                        "Transfer interrupted: cancellation write timed out; check recovery data"
-                            .into(),
-                    )
-                    .await
-            }
+        if let Err(message) = send_cancel(
+            &mut stdin,
+            deadline,
+            #[cfg(feature = "test-hooks")]
+            &owner,
+        )
+        .await
+        {
+            return owner.fail(message).await;
         }
     }
+    events(
+        Events {
+            owner,
+            stdin,
+            stdout,
+            decoder: FrameDecoder::default(),
+            cancel_at,
+            cancel_rx,
+            stderr,
+        },
+        detach,
+    )
+    .await
+}
 
+// The parts are the whole job; a struct would only rename them.
+#[allow(clippy::too_many_arguments)]
+async fn resume_parts(
+    id: uuid::Uuid,
+    parts: Parts<TransferState>,
+    progress: Arc<Progress>,
+    cancel_rx: CancelRx,
+    born: Option<u64>,
+    #[cfg(feature = "test-hooks")] observation: Observation,
+    cancel: bool,
+) -> (TransferResult, TransferChild) {
+    let Parts {
+        control,
+        mut stdin,
+        stdout,
+        stderr,
+        state,
+        tail,
+    } = parts;
+    let owner = Owner {
+        child: control,
+        progress,
+        id,
+        killed: false,
+        kill_accepted: false,
+        born,
+        quit: crate::ops::reversal_helper::client::shutdown().subscribe(),
+        #[cfg(feature = "test-hooks")]
+        observation,
+    };
+    let stderr = StderrLog::start(stderr, "transfer child");
+    let stdout = observed(stdout, &owner);
+    let mut cancel_at = state.cancel_left_ms.map(crate::ops::handover::instant_in);
+    if cancel && cancel_at.is_none() {
+        owner.progress.request_cancel();
+        let deadline = tokio::time::Instant::now() + CANCEL_GRACE;
+        cancel_at = Some(deadline);
+        if let Err(message) = send_cancel(
+            &mut stdin,
+            deadline,
+            #[cfg(feature = "test-hooks")]
+            &owner,
+        )
+        .await
+        {
+            return owner.fail(message).await;
+        }
+    }
+    events(
+        Events {
+            owner,
+            stdin,
+            stdout,
+            decoder: FrameDecoder::with_tail(tail),
+            cancel_at,
+            cancel_rx,
+            stderr,
+        },
+        None,
+    )
+    .await
+}
+
+struct Events {
+    owner: Owner,
+    stdin: pipe::Sender,
+    stdout: Stdout,
+    decoder: FrameDecoder,
+    cancel_at: Option<tokio::time::Instant>,
+    cancel_rx: CancelRx,
+    stderr: StderrLog,
+}
+
+async fn events(ev: Events, mut detach: Option<DetachRx>) -> (TransferResult, TransferChild) {
+    let Events {
+        mut owner,
+        mut stdin,
+        mut stdout,
+        mut decoder,
+        mut cancel_at,
+        mut cancel_rx,
+        stderr,
+    } = ev;
+    let no_child = || TransferChild { ack_tx: None };
+    let progress = owner.progress.clone();
+    let born = owner.born;
+    let mut quit = owner.quit.clone();
+    let mut buf = vec![0u8; 64 * 1024];
     let terminal = 'events: loop {
-        // read_exact is not cancellation-safe. Pin ONE read for this frame and
-        // keep polling it after Cancel; only teardown may discard partial bytes.
-        let read = Event::read_async(&mut stdout);
-        tokio::pin!(read);
+        // Every whole frame already read is handled before the next wait, so
+        // a detach always leaves at a frame boundary with only a partial
+        // frame as its tail.
         loop {
-            tokio::select! {
-                _ = cancel_rx.recv(), if cancel_at.is_none() => {
-                    progress.request_cancel();
-                    let deadline = tokio::time::Instant::now() + CANCEL_GRACE;
-                    cancel_at = Some(deadline);
-                    match tokio::time::timeout_at(deadline, Command::Cancel.write_async(&mut stdin)).await {
-                        Ok(Ok(())) => {
-                            #[cfg(feature = "test-hooks")]
-                            owner.observation.send(Lifecycle::CancelSent);
-                        }
-                        Ok(Err(e)) => break 'events Err(format!("cannot cancel transfer worker: {e}; check recovery data")),
-                        Err(_) => break 'events Err("Transfer interrupted: cancellation write timed out; check recovery data".into()),
+            match decoder.next() {
+                Ok(Some((tag, payload))) => match Event::from_frame(tag, &payload) {
+                    Ok(Event::Progress { bytes, items }) => {
+                        progress.set_bytes(bytes);
+                        progress.set_items(usize::try_from(items).unwrap_or(usize::MAX));
                     }
-                }
-                () = async {
-                    if let Some(deadline) = cancel_at { tokio::time::sleep_until(deadline).await; }
-                    else { std::future::pending::<()>().await; }
-                } => break 'events Err("Transfer interrupted: worker did not stop after Cancel; recovery data may require attention".into()),
-                () = crate::ops::reversal_helper::client::until_doomed_opt(&mut quit, born) =>
-                    break 'events Err(STOPPED_AT_SHUTDOWN.into()),
-                event = &mut read => {
-                    match event {
-                        Ok(Some(Event::Progress { bytes, items })) => {
-                            progress.set_bytes(bytes);
-                            progress.set_items(usize::try_from(items).unwrap_or(usize::MAX));
-                            break;
-                        }
-                        Ok(Some(Event::LeafCommitted { .. })) => break,
-                        Ok(Some(event)) => break 'events Ok(event),
-                        Ok(None) => break 'events Err(format!("{}; check recovery data", crate::ops::messages::MSG_TRANSFER_CHILD_DIED)),
-                        Err(e) => break 'events Err(format!("transfer helper wire error: {e}; check recovery data")),
+                    Ok(Event::LeafCommitted { .. }) => {}
+                    Ok(event) => break 'events Ok(event),
+                    Err(e) => {
+                        break 'events Err(format!(
+                            "transfer helper wire error: {e}; check recovery data"
+                        ))
                     }
+                },
+                Ok(None) => break,
+                Err(e) => {
+                    break 'events Err(format!(
+                        "transfer helper wire error: {e}; check recovery data"
+                    ))
                 }
             }
         }
+        tokio::select! {
+            _ = cancel_rx.recv(), if cancel_at.is_none() => {
+                progress.request_cancel();
+                let deadline = tokio::time::Instant::now() + CANCEL_GRACE;
+                cancel_at = Some(deadline);
+                if let Err(message) = send_cancel(
+                    &mut stdin,
+                    deadline,
+                    #[cfg(feature = "test-hooks")]
+                    &owner,
+                ).await {
+                    break 'events Err(message);
+                }
+            }
+            () = async {
+                if let Some(deadline) = cancel_at { tokio::time::sleep_until(deadline).await; }
+                else { std::future::pending::<()>().await; }
+            } => break 'events Err("Transfer interrupted: worker did not stop after Cancel; recovery data may require attention".into()),
+            () = crate::ops::reversal_helper::client::until_doomed_opt(&mut quit, born) =>
+                break 'events Err(STOPPED_AT_SHUTDOWN.into()),
+            asked = recv_detach(&mut detach) => {
+                if !asked {
+                    detach = None;
+                    continue;
+                }
+                let stderr = stderr.take().await;
+                let state = TransferState {
+                    progress: progress.snapshot(),
+                    cancel_left_ms: cancel_at.map(crate::ops::handover::left_ms),
+                };
+                tracing::info!(target: "drake::handover", job_id = %owner.id, pid = ?owner.child.id(),
+                    kind = "transfer", tail = decoder.tail().len(), cancel_sent = cancel_at.is_some(),
+                    "transfer helper detached at a frame boundary");
+                let Owner { child, progress, id, born, #[cfg(feature = "test-hooks")] observation, .. } = owner;
+                let detached = Detached {
+                    parts: Parts {
+                        control: child,
+                        stdin,
+                        stdout: unobserved(stdout),
+                        stderr,
+                        state,
+                        tail: decoder.tail().to_vec(),
+                    },
+                    progress,
+                    cancel_rx,
+                    born,
+                    id,
+                    #[cfg(feature = "test-hooks")]
+                    observation,
+                };
+                return (TransferResult::Detached(Box::new(detached)), no_child());
+            }
+            read = tokio::io::AsyncReadExt::read(&mut stdout, &mut buf) => match read {
+                Ok(0) => break 'events match decoder.finish() {
+                    Ok(()) => Err(format!("{}; check recovery data", crate::ops::messages::MSG_TRANSFER_CHILD_DIED)),
+                    Err(e) => Err(format!("transfer helper wire error: {e}; check recovery data")),
+                },
+                Ok(n) => decoder.push(&buf[..n]),
+                Err(e) => break 'events Err(format!("transfer helper wire error: {e}; check recovery data")),
+            },
+        }
     };
+    drop(stdout);
     match terminal {
         Err(message) | Ok(Event::Failed { message, .. }) => owner.fail(message).await,
         Ok(Event::Done {
@@ -665,5 +998,188 @@ async fn pump(
                 .fail("Unexpected transfer terminal event; check recovery data".into())
                 .await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::handover::fake;
+    use std::time::Duration;
+
+    fn frames(events: &[Event]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for e in events {
+            e.write(&mut out).expect("encode");
+        }
+        out
+    }
+
+    fn request() -> TransferRequest {
+        TransferRequest {
+            id: uuid::Uuid::new_v4(),
+            kind: JobKind::Copy,
+            sources: vec!["/s/a".into()],
+            dest: "/d".into(),
+            conflict: ConflictPolicy::KeepBoth,
+            cohort: None,
+        }
+    }
+
+    fn done() -> Vec<u8> {
+        frames(&[Event::Done {
+            committed: vec!["/d/a".into()],
+            leaves: Vec::new(),
+            staging: "/d/.staging".into(),
+        }])
+    }
+
+    async fn until(what: &str, check: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !check() {
+            assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn detached(helper: &fake::Helper, progress: &Arc<Progress>, cancel: bool) -> Detached {
+        let (cancel_tx, cancel_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (detach_tx, detach_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(run_with_exe_detachable(
+            helper.exe.clone(),
+            Vec::new(),
+            request(),
+            progress.clone(),
+            cancel_rx,
+            detach_rx,
+        ));
+        until("first progress", || progress.bytes() == 10).await;
+        if cancel {
+            cancel_tx.send(()).expect("cancel");
+            until("cancel seen", || progress.is_cancelled()).await;
+        }
+        // The first bytes arrive in one read; let it finish before asking.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        detach_tx.send(()).expect("detach");
+        let (result, _) = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the pump detaches")
+            .expect("pump task");
+        drop(cancel_tx);
+        match result {
+            TransferResult::Detached(d) => *d,
+            other => panic!("expected a detach, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_detach_between_frames_hands_on_its_tail_and_the_adopter_finishes() {
+        let done = done();
+        let mut first = frames(&[Event::Progress {
+            bytes: 10,
+            items: 1,
+        }]);
+        first.extend_from_slice(&done[..3]);
+        let helper = fake::helper(&first);
+        drake_core::TOKIO.block_on(async {
+            let progress = Arc::new(Progress::new());
+            let d = detached(&helper, &progress, false).await;
+            assert_eq!(d.parts.tail, done[..3], "the partial frame is the tail");
+            assert_eq!(d.parts.state.progress.bytes, 10);
+            assert_eq!(d.parts.state.cancel_left_ms, None);
+            let id = d.id();
+            let parts = fake::reparent(d.parts);
+            let adopted = Arc::new(Progress::new());
+            let (_cancel, cancel_rx) = tokio::sync::mpsc::unbounded_channel();
+            let task = tokio::spawn(adopt(id, parts, adopted.clone(), cancel_rx));
+            helper.feed(&done[3..]);
+            let (result, child) = tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("the adopter finishes")
+                .expect("adopt task");
+            match result {
+                TransferResult::Ok { committed, .. } => {
+                    assert_eq!(committed, vec![PathBuf::from("/d/a")]);
+                }
+                other => panic!("expected the transfer's result, got {other:?}"),
+            }
+            assert_eq!(adopted.bytes(), 10, "the progress came along");
+            child.ack();
+        });
+    }
+
+    #[test]
+    fn a_detach_at_a_frame_boundary_keeps_a_sent_cancel_and_its_deadline() {
+        let helper = fake::helper(&frames(&[Event::Progress {
+            bytes: 10,
+            items: 1,
+        }]));
+        drake_core::TOKIO.block_on(async {
+            let progress = Arc::new(Progress::new());
+            let d = detached(&helper, &progress, true).await;
+            assert_eq!(d.parts.tail, Vec::<u8>::new(), "at a frame boundary");
+            let left = d.parts.state.cancel_left_ms.expect("the cancel was sent");
+            assert!(left <= crate::ops::handover::duration_ms(CANCEL_GRACE));
+            assert!(d.parts.state.progress.cancelled);
+            let id = d.id();
+            let parts = fake::reparent(d.parts);
+            let adopted = Arc::new(Progress::new());
+            let (_cancel, cancel_rx) = tokio::sync::mpsc::unbounded_channel();
+            let task = tokio::spawn(adopt(id, parts, adopted.clone(), cancel_rx));
+            helper.feed(&frames(&[Event::Cancelled {
+                recovery_retained: false,
+            }]));
+            let (result, _) = tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("the adopter finishes")
+                .expect("adopt task");
+            assert!(
+                matches!(result, TransferResult::Cancelled),
+                "a solicited cancel of an adopted helper is clean: {result:?}"
+            );
+            assert!(adopted.is_cancelled());
+        });
+    }
+
+    #[test]
+    fn a_resumed_transfer_cancels_and_a_dropped_detach_kills_its_helper() {
+        let helper = fake::helper(&frames(&[Event::Progress {
+            bytes: 10,
+            items: 1,
+        }]));
+        drake_core::TOKIO.block_on(async {
+            let progress = Arc::new(Progress::new());
+            let d = detached(&helper, &progress, false).await;
+            let task = tokio::spawn(d.resume(true));
+            until("resumed with a cancel", || progress.is_cancelled()).await;
+            helper.feed(&frames(&[Event::Cancelled {
+                recovery_retained: false,
+            }]));
+            let (result, _) = tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("the resumed pump finishes")
+                .expect("resume task");
+            assert!(matches!(result, TransferResult::Cancelled), "{result:?}");
+        });
+        let helper = fake::helper(&frames(&[Event::Progress {
+            bytes: 10,
+            items: 1,
+        }]));
+        drake_core::TOKIO.block_on(async {
+            let progress = Arc::new(Progress::new());
+            let d = detached(&helper, &progress, false).await;
+            let pid = d.parts.pid().expect("pid");
+            let mut watch = crate::ops::child_control::ChildControl::adopted(
+                pid,
+                d.parts.pidfd().expect("pidfd"),
+            )
+            .expect("watch");
+            drop(d);
+            tokio::time::timeout(Duration::from_secs(5), watch.wait())
+                .await
+                .expect("the kill guard of a dropped detach kills the helper")
+                .expect("wait");
+            watch.release();
+        });
     }
 }

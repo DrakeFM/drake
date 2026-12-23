@@ -6,7 +6,7 @@ pub const MAX_FIELD: usize = 64 * 1024;
 pub const MAX_MESSAGE: usize = 4 * 1024;
 pub const MAX_OPERANDS: usize = 1_000_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Identity {
     pub dev: u64,
     pub ino: u64,
@@ -273,7 +273,7 @@ impl ControlParser {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Code {
     NoTrash,
     Changed,
@@ -422,6 +422,18 @@ impl FrameParser {
         self.reader.pending() > 0 || !self.fields.is_empty()
     }
 
+    /// The bytes of the frame not yet complete, as they arrived: the fields
+    /// already split off, each with its NUL, then the unread rest. Pushed into
+    /// a fresh parser they resume the decode.
+    pub fn tail(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for field in &self.fields {
+            push_field(&mut out, field);
+        }
+        out.extend_from_slice(&self.reader.buf[self.reader.start..]);
+        out
+    }
+
     // Frame parsing is fallible and resumable after more input; `Iterator` fits neither.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<Frame>, WireError> {
@@ -519,7 +531,7 @@ pub fn lexically_below(outer: &Path, inner: &Path) -> bool {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum OpState {
     Unidentified,
     Identified,
@@ -546,6 +558,28 @@ pub struct OpRecord {
     pub id: Option<Identity>,
     pub parent: Option<Identity>,
     pub rparent: Option<PathBuf>,
+    pub under: Option<usize>,
+}
+
+/// A tracker's whole state, carried along when its helper is handed over.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TrackerSnapshot {
+    pub ops: Vec<OpSnapshot>,
+    pub phase2: bool,
+    pub cursor1: usize,
+    pub cursor2: usize,
+    pub open: Option<usize>,
+    pub stop_sent: bool,
+    pub partial_go: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OpSnapshot {
+    pub path: crate::ops::handover::WirePath,
+    pub state: OpState,
+    pub id: Option<Identity>,
+    pub parent: Option<Identity>,
+    pub rparent: Option<crate::ops::handover::WirePath>,
     pub under: Option<usize>,
 }
 
@@ -602,6 +636,71 @@ impl Tracker {
 
     pub fn ended(&self) -> Option<EndReason> {
         self.ended
+    }
+
+    /// Only a tracker still running is handed over.
+    pub fn snapshot(&self) -> TrackerSnapshot {
+        TrackerSnapshot {
+            ops: self
+                .ops
+                .iter()
+                .map(|op| OpSnapshot {
+                    path: op.path.as_path().into(),
+                    state: op.state.clone(),
+                    id: op.id,
+                    parent: op.parent,
+                    rparent: op.rparent.as_deref().map(Into::into),
+                    under: op.under,
+                })
+                .collect(),
+            phase2: self.phase2,
+            cursor1: self.cursor1,
+            cursor2: self.cursor2,
+            open: self.open,
+            stop_sent: self.stop_sent,
+            partial_go: self.partial_go,
+        }
+    }
+
+    /// Rebuilds a tracker from a snapshot another process sent; every index
+    /// in it is checked against the operand count.
+    pub fn restore(s: TrackerSnapshot) -> Result<Self, String> {
+        let n = s.ops.len();
+        if n > MAX_OPERANDS {
+            return Err("too many operands".into());
+        }
+        let index_ok = |i: Option<usize>| i.is_none_or(|i| i < n);
+        if s.cursor1 > n || s.cursor2 > n || !index_ok(s.open) {
+            return Err(format!(
+                "cursor out of range: cursor1 {} cursor2 {} open {:?} of {n}",
+                s.cursor1, s.cursor2, s.open
+            ));
+        }
+        if let Some(bad) = s.ops.iter().position(|op| !index_ok(op.under)) {
+            return Err(format!("operand {bad}: container out of range"));
+        }
+        let ops = s
+            .ops
+            .into_iter()
+            .map(|op| OpRecord {
+                path: op.path.into(),
+                state: op.state,
+                id: op.id,
+                parent: op.parent,
+                rparent: op.rparent.map(Into::into),
+                under: op.under,
+            })
+            .collect();
+        Ok(Self {
+            ops,
+            phase2: s.phase2,
+            cursor1: s.cursor1,
+            cursor2: s.cursor2,
+            open: s.open,
+            stop_sent: s.stop_sent,
+            partial_go: s.partial_go,
+            ended: None,
+        })
     }
 
     pub fn stop_sent(&mut self) {
@@ -782,6 +881,42 @@ mod tests {
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
+    }
+
+    #[test]
+    fn a_parser_tail_resumes_the_decode_in_a_fresh_parser_at_every_split() {
+        let frames = [
+            Frame::Id {
+                i: 1,
+                id: Identity { dev: 1, ino: 9 },
+                parent: Identity { dev: 1, ino: 2 },
+                rparent: p("/t"),
+                under: Some(0),
+            },
+            Frame::Begin { i: 1 },
+            Frame::Fail {
+                i: 0,
+                code: Code::Perm,
+                message: "no".into(),
+            },
+        ];
+        let stream: Vec<u8> = frames.iter().flat_map(encode_frame).collect();
+        for split in 0..stream.len() {
+            let mut first = FrameParser::new(2);
+            first.push(&stream[..split]);
+            let mut got = Vec::new();
+            while let Some(f) = first.next().unwrap() {
+                got.push(f);
+            }
+            let mut second = FrameParser::new(2);
+            second.push(&first.tail());
+            second.push(&stream[split..]);
+            while let Some(f) = second.next().unwrap() {
+                got.push(f);
+            }
+            assert!(!second.partial(), "split at {split}");
+            assert_eq!(got, frames, "split at {split}");
+        }
     }
 
     #[test]

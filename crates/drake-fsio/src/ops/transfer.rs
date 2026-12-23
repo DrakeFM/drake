@@ -10,6 +10,19 @@ use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
 
 use crate::ops::messages::OpVerb;
 
+/// What a job's progress shows, carried along when its helper is handed over.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProgressSnapshot {
+    pub bytes: u64,
+    pub items: u64,
+    pub total_bytes: u64,
+    pub total_items: u64,
+    pub scan_done: bool,
+    pub preparing: bool,
+    pub compensation: Option<(u64, Option<u64>)>,
+    pub cancelled: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct Progress {
     cancel: std::sync::Arc<AtomicBool>,
@@ -121,6 +134,34 @@ impl Progress {
     }
     fn note_item(&self) {
         self.items.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn snapshot(&self) -> ProgressSnapshot {
+        ProgressSnapshot {
+            bytes: self.bytes(),
+            items: self.items() as u64,
+            total_bytes: self.total_bytes(),
+            total_items: self.total_items() as u64,
+            scan_done: self.scan_done(),
+            preparing: self.preparing(),
+            compensation: self.compensation(),
+            cancelled: self.is_cancelled(),
+        }
+    }
+    pub fn restore(&self, s: &ProgressSnapshot) {
+        let items = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+        self.set_bytes(s.bytes);
+        self.set_items(items(s.items));
+        self.set_total_bytes(s.total_bytes);
+        self.set_total_items(items(s.total_items));
+        self.set_scan_done(s.scan_done);
+        self.set_preparing(s.preparing);
+        if let Some((done, total)) = s.compensation {
+            self.set_compensating();
+            self.set_compensation(done, total);
+        }
+        if s.cancelled {
+            self.request_cancel();
+        }
     }
     pub(crate) fn take_slot(&self) -> String {
         let n = self.next_slot.fetch_add(1, Ordering::Relaxed);

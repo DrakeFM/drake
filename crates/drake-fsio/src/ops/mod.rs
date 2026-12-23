@@ -6,6 +6,7 @@ pub mod deadlines;
 pub mod durability;
 pub mod edit;
 pub mod frame;
+pub mod handover;
 pub mod journal_claim;
 pub mod link_edit;
 pub mod messages;

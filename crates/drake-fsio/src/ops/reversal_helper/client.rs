@@ -9,6 +9,8 @@ use crate::ops::undo::Breakage;
 use crate::ops::undo::Direction;
 
 use super::wire::{Command, Event, Phase};
+use crate::ops::handover::{pipe, Parts, StderrLog};
+use crate::ops::wire_frame::FrameDecoder;
 
 const CANCEL_GRACE: Duration = crate::tuning::jobs::CANCEL_GRACE;
 
@@ -235,6 +237,9 @@ pub enum ReversalResult {
     NotStarted {
         edit: FileEdit,
     },
+    /// The helper was detached at a frame boundary for a hand-over; it keeps
+    /// running and this process still owns it until [`Detached::release`].
+    Detached(Box<Detached>),
 }
 
 #[derive(Debug)]
@@ -268,6 +273,27 @@ pub async fn run(
         request,
         progress,
         cancel_rx,
+        None,
+        #[cfg(feature = "test-hooks")]
+        None,
+    )
+    .await
+}
+
+/// [`run`], detaching the helper when `detach` fires while it runs.
+pub async fn run_detachable(
+    request: ReversalRequest,
+    progress: Arc<Progress>,
+    cancel_rx: CancelRx,
+    detach: DetachRx,
+) -> (ReversalResult, ReversalChild) {
+    pump(
+        crate::headless::headless_exe(),
+        Vec::new(),
+        request,
+        progress,
+        cancel_rx,
+        Some(detach),
         #[cfg(feature = "test-hooks")]
         None,
     )
@@ -287,6 +313,7 @@ pub async fn run_with_exe(
         request,
         progress,
         cancel_rx,
+        None,
         #[cfg(feature = "test-hooks")]
         None,
     )
@@ -302,7 +329,7 @@ pub async fn run_with_exe_observed(
     cancel_rx: CancelRx,
     spawned: tokio::sync::oneshot::Sender<u32>,
 ) -> (ReversalResult, ReversalChild) {
-    pump(exe, env, request, progress, cancel_rx, Some(spawned)).await
+    pump(exe, env, request, progress, cancel_rx, None, Some(spawned)).await
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,7 +349,7 @@ struct Owner {
     progress: Arc<Progress>,
     id: Uuid,
     journal_id: Uuid,
-    born: u64,
+    born: Option<u64>,
     quit: tokio::sync::watch::Receiver<u64>,
     kill: KillState,
     killed_at: Option<std::time::SystemTime>,
@@ -397,7 +424,7 @@ impl Owner {
                 tokio::select! {
                     status = &mut attempt => Step::Wait(status),
                     () = sleep_until_opt(deadline) => Step::Deadline,
-                    () = until_doomed(&mut self.quit, born), if observe_quit && grace_end.is_none() => Step::Doomed,
+                    () = until_doomed_opt(&mut self.quit, born), if observe_quit && grace_end.is_none() => Step::Doomed,
                     () = sleep_until_opt(grace_end) => Step::Grace,
                 }
             };
@@ -475,7 +502,7 @@ fn abandon(mut owner: Owner) {
 
 fn parked(
     mut owner: Owner,
-    mut stdin: tokio::process::ChildStdin,
+    mut stdin: pipe::Sender,
     result: ReversalResult,
 ) -> (ReversalResult, ReversalChild) {
     let (ack_tx, ack_rx) = tokio::sync::oneshot::channel::<()>();
@@ -521,6 +548,7 @@ async fn pump(
     request: ReversalRequest,
     progress: Arc<Progress>,
     mut cancel_rx: CancelRx,
+    detach: Option<DetachRx>,
     #[cfg(feature = "test-hooks")] spawned: Option<tokio::sync::oneshot::Sender<u32>>,
 ) -> (ReversalResult, ReversalChild) {
     use std::process::Stdio;
@@ -578,20 +606,23 @@ async fn pump(
         progress: progress.clone(),
         id: request.id,
         journal_id: request.retry.unwrap_or(request.id),
-        born,
+        born: Some(born),
         quit: shutdown().subscribe(),
         kill: KillState::NotSent,
         killed_at: None,
     };
-    if let Some(stderr) = child_stderr {
-        drake_core::TOKIO.spawn(async move {
-            use tokio::io::AsyncBufReadExt;
-            let mut lines = tokio::io::BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                tracing::warn!("reversal child: {line}");
+    let (child_stdin, child_stdout, child_stderr) =
+        match crate::ops::handover::pipes(child_stdin, child_stdout, child_stderr) {
+            Ok(pipes) => pipes,
+            Err(e) => {
+                return owner
+                    .fail(ReversalResult::Protocol {
+                        message: format!("reversal helper pipes unavailable: {e}"),
+                    })
+                    .await
             }
-        });
-    }
+        };
+    let stderr = StderrLog::start(child_stderr, "reversal child");
     let Some(mut stdin) = child_stdin else {
         return owner
             .fail(ReversalResult::Protocol {
@@ -599,7 +630,7 @@ async fn pump(
             })
             .await;
     };
-    let Some(mut stdout) = child_stdout else {
+    let Some(stdout) = child_stdout else {
         return owner
             .fail(ReversalResult::Protocol {
                 message: "reversal helper stdout unavailable".into(),
@@ -652,7 +683,65 @@ async fn pump(
             () = until_doomed(&mut quitting, born) => {}
         }
     }
+    events(
+        Events {
+            owner,
+            stdin,
+            stdout,
+            decoder: FrameDecoder::default(),
+            esc,
+            idle,
+            cancel_rx,
+            stderr,
+            #[cfg(feature = "test-hooks")]
+            gate,
+        },
+        detach,
+    )
+    .await
+}
 
+#[cfg(feature = "test-hooks")]
+type Gate = Option<crate::ops::wayland_test::ReversalGate>;
+
+struct Events {
+    owner: Owner,
+    stdin: pipe::Sender,
+    stdout: pipe::Receiver,
+    decoder: FrameDecoder,
+    esc: Escalation,
+    idle: Duration,
+    cancel_rx: CancelRx,
+    stderr: StderrLog,
+    #[cfg(feature = "test-hooks")]
+    gate: Gate,
+}
+
+async fn recv_detach(detach: &mut Option<DetachRx>) -> bool {
+    match detach.as_mut() {
+        Some(rx) => rx.await.is_ok(),
+        None => std::future::pending().await,
+    }
+}
+
+const QUIT_MESSAGE: &str = "reversal interrupted: the app quit before it finished";
+
+async fn events(ev: Events, mut detach: Option<DetachRx>) -> (ReversalResult, ReversalChild) {
+    let Events {
+        owner,
+        mut stdin,
+        mut stdout,
+        mut decoder,
+        mut esc,
+        idle,
+        mut cancel_rx,
+        stderr,
+        #[cfg(feature = "test-hooks")]
+        gate,
+    } = ev;
+    let progress = owner.progress.clone();
+    let born = owner.born;
+    let mut quitting = shutdown().subscribe();
     let gate_release = async {
         #[cfg(feature = "test-hooks")]
         if let Some((_, rx, _)) = &gate {
@@ -662,91 +751,163 @@ async fn pump(
     };
     tokio::pin!(gate_release);
     let mut gate_released = false;
+    // A reversal held at an armed test gate stays with the process whose
+    // test control can release it.
+    #[cfg(feature = "test-hooks")]
+    let gated = gate.is_some();
+    #[cfg(not(feature = "test-hooks"))]
+    let gated = false;
+    let mut buf = vec![0u8; 64 * 1024];
     let terminal: Result<Option<Event>, Result<String, String>> = 'events: loop {
-        let read = Event::read_async(&mut stdout);
-        tokio::pin!(read);
+        // Every whole frame already read is handled before the next wait, so
+        // a detach always leaves at a frame boundary.
         loop {
-            let deadline = esc.deadline;
-            tokio::select! {
-                released = &mut gate_release, if !gate_released => {
-                    gate_released = true;
-                    let fail = match released {
-                        Ok(fail) => fail,
-                        Err(message) => break 'events Err(Err(message)),
-                    };
-                    #[cfg(feature = "test-hooks")]
-                    match tokio::time::timeout(CANCEL_GRACE,
-                        (Command::TestGateRelease { fail }).write_async(&mut stdin)).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => break 'events Err(Err(format!("cannot release reversal test gate: {e}"))),
-                        Err(_) => break 'events Err(Err("reversal test gate release timed out".into())),
+            let event = match decoder.next() {
+                Ok(Some((tag, payload))) => match Event::from_frame(tag, &payload) {
+                    Ok(event) => event,
+                    Err(e) => break 'events Err(Err(format!("reversal helper wire error: {e}"))),
+                },
+                Ok(None) => break,
+                Err(e) => break 'events Err(Err(format!("reversal helper wire error: {e}"))),
+            };
+            let now = tokio::time::Instant::now();
+            let checked = match event {
+                #[cfg(feature = "test-hooks")]
+                Event::TestGateReached => match &gate {
+                    Some((id, _, _)) => {
+                        esc.held_at_gate();
+                        crate::ops::wayland_test::reversal_reached(*id)
                     }
-                    #[cfg(feature = "test-hooks")]
-                    esc.released_from_gate(tokio::time::Instant::now(), idle);
-                    #[cfg(not(feature = "test-hooks"))]
-                    let _ = fail;
+                    None => Err("unarmed reversal test gate reached".into()),
+                },
+                Event::Progress {
+                    phase,
+                    done_bytes,
+                    done_items,
+                    total_bytes,
+                    total_items,
+                    scan_done,
+                } => esc.transfer_progress().map(|()| {
+                    mirror(
+                        &progress,
+                        phase,
+                        done_bytes,
+                        done_items,
+                        total_bytes,
+                        total_items,
+                        scan_done,
+                    );
+                }),
+                Event::Compensating => {
+                    tracing::debug!(job_id = %owner.id, "reversal compensating");
+                    esc.compensating(now, idle)
+                        .map(|()| progress.set_compensating())
                 }
-                () = until_doomed(&mut quitting, born) => {
-                    break 'events Err(Ok("reversal interrupted: the app quit before it finished".to_string()))
+                Event::CompensationProgress {
+                    done_units,
+                    total_units,
+                    bytes,
+                } => esc
+                    .compensation_progress(now, idle, done_units, total_units, bytes)
+                    .map(|()| progress.set_compensation(done_units, total_units)),
+                event => break 'events Ok(Some(event)),
+            };
+            if let Err(message) = checked {
+                break 'events Err(Err(message));
+            }
+        }
+        let deadline = esc.deadline;
+        tokio::select! {
+            released = &mut gate_release, if !gate_released => {
+                gate_released = true;
+                let fail = match released {
+                    Ok(fail) => fail,
+                    Err(message) => break 'events Err(Err(message)),
+                };
+                #[cfg(feature = "test-hooks")]
+                match tokio::time::timeout(CANCEL_GRACE,
+                    (Command::TestGateRelease { fail }).write_async(&mut stdin)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => break 'events Err(Err(format!("cannot release reversal test gate: {e}"))),
+                    Err(_) => break 'events Err(Err("reversal test gate release timed out".into())),
                 }
-                _ = cancel_rx.recv(), if !esc.cancelled => {
-                    progress.request_cancel();
-                    esc.cancel(tokio::time::Instant::now(), CANCEL_GRACE);
-                    if let Some(d) = esc.deadline {
-                        tokio::select! {
-                            _ = tokio::time::timeout_at(d, Command::Cancel.write_async(&mut stdin)) => {}
-                            () = until_doomed(&mut quitting, born) => {
-                                break 'events Err(Ok("reversal interrupted: the app quit before it finished".to_string()))
-                            }
+                #[cfg(feature = "test-hooks")]
+                esc.released_from_gate(tokio::time::Instant::now(), idle);
+                #[cfg(not(feature = "test-hooks"))]
+                let _ = fail;
+            }
+            () = until_doomed_opt(&mut quitting, born) => {
+                break 'events Err(Ok(QUIT_MESSAGE.to_string()))
+            }
+            _ = cancel_rx.recv(), if !esc.cancelled => {
+                progress.request_cancel();
+                esc.cancel(tokio::time::Instant::now(), CANCEL_GRACE);
+                if let Some(d) = esc.deadline {
+                    tokio::select! {
+                        _ = tokio::time::timeout_at(d, Command::Cancel.write_async(&mut stdin)) => {}
+                        () = until_doomed_opt(&mut quitting, born) => {
+                            break 'events Err(Ok(QUIT_MESSAGE.to_string()))
                         }
-                    }
-                }
-                () = async {
-                    if let Some(d) = deadline { tokio::time::sleep_until(d).await; }
-                    else { std::future::pending::<()>().await; }
-                } => break 'events Err(Ok(if esc.compensating {
-                    "reversal interrupted: compensation stalled".to_string()
-                } else {
-                    "reversal interrupted: worker did not stop after Cancel".to_string()
-                })),
-                event = &mut read => {
-                    let now = tokio::time::Instant::now();
-                    let checked = match event {
-                        #[cfg(feature = "test-hooks")]
-                        Ok(Some(Event::TestGateReached)) => match &gate {
-                            Some((id, _, _)) => {
-                                esc.held_at_gate();
-                                crate::ops::wayland_test::reversal_reached(*id)
-                            }
-                            None => Err("unarmed reversal test gate reached".into()),
-                        },
-                        Ok(Some(Event::Progress { phase, done_bytes, done_items, total_bytes, total_items, scan_done })) => {
-                            esc.transfer_progress().map(|()| {
-                                mirror(&progress, phase, done_bytes, done_items, total_bytes, total_items, scan_done);
-                            })
-                        }
-                        Ok(Some(Event::Compensating)) => {
-                            tracing::debug!(job_id = %owner.id, "reversal compensating");
-                            esc.compensating(now, idle).map(|()| progress.set_compensating())
-                        }
-                        Ok(Some(Event::CompensationProgress { done_units, total_units, bytes })) => {
-                            esc.compensation_progress(now, idle, done_units, total_units, bytes)
-                                .map(|()| progress.set_compensation(done_units, total_units))
-                        }
-                        Ok(Some(event)) => break 'events Ok(Some(event)),
-                        Ok(None) => break 'events Ok(None),
-                        Err(e) => break 'events Err(Err(format!("reversal helper wire error: {e}"))),
-                    };
-                    match checked {
-                        Ok(()) => break,
-                        Err(message) => break 'events Err(Err(message)),
                     }
                 }
             }
+            () = async {
+                if let Some(d) = deadline { tokio::time::sleep_until(d).await; }
+                else { std::future::pending::<()>().await; }
+            } => break 'events Err(Ok(if esc.compensating {
+                "reversal interrupted: compensation stalled".to_string()
+            } else {
+                "reversal interrupted: worker did not stop after Cancel".to_string()
+            })),
+            asked = recv_detach(&mut detach), if !gated || gate_released => {
+                if !asked {
+                    detach = None;
+                    continue;
+                }
+                let stderr = stderr.take().await;
+                let state = ReversalState {
+                    progress: progress.snapshot(),
+                    journal_id: owner.journal_id,
+                    cancelled: esc.cancelled,
+                    compensating: esc.compensating,
+                    deadline_left_ms: esc.deadline.map(crate::ops::handover::left_ms),
+                    work: esc.work,
+                    total: esc.total,
+                    idle_ms: crate::ops::handover::duration_ms(idle),
+                };
+                tracing::info!(target: "drake::handover", job_id = %owner.id, pid = ?owner.child.id(),
+                    kind = "reversal", journal = %owner.journal_id, cancelled = esc.cancelled,
+                    compensating = esc.compensating, tail = decoder.tail().len(),
+                    "reversal helper detached at a frame boundary");
+                let Owner { child, progress, id, born, .. } = owner;
+                let detached = Detached {
+                    parts: Parts {
+                        control: child,
+                        stdin,
+                        stdout,
+                        stderr,
+                        state,
+                        tail: decoder.tail().to_vec(),
+                    },
+                    progress,
+                    cancel_rx,
+                    born,
+                    id,
+                };
+                return (ReversalResult::Detached(Box::new(detached)), ReversalChild::none());
+            }
+            read = tokio::io::AsyncReadExt::read(&mut stdout, &mut buf) => match read {
+                Ok(0) => match decoder.finish() {
+                    Ok(()) => break 'events Ok(None),
+                    Err(e) => break 'events Err(Err(format!("reversal helper wire error: {e}"))),
+                },
+                Ok(n) => decoder.push(&buf[..n]),
+                Err(e) => break 'events Err(Err(format!("reversal helper wire error: {e}"))),
+            },
         }
     };
+    drop(stdout);
     let cancel_at = esc.deadline;
-
     match terminal {
         #[cfg(feature = "test-hooks")]
         Ok(Some(Event::TestGateReached)) => {
@@ -800,10 +961,15 @@ async fn pump(
         Ok(Some(Event::Cancelled { edit })) => {
             parked(owner, stdin, ReversalResult::Cancelled { edit })
         }
-        Ok(Some(Event::Compensating | Event::CompensationProgress { .. })) => {
-            unreachable!("compensation events are consumed in the loop")
+        Ok(Some(
+            Event::Compensating | Event::CompensationProgress { .. } | Event::Progress { .. },
+        )) => {
+            owner
+                .fail(ReversalResult::Protocol {
+                    message: "progress events are consumed in the loop".into(),
+                })
+                .await
         }
-        Ok(Some(Event::Progress { .. })) => unreachable!("Progress is consumed in the loop"),
         Ok(None) => {
             owner
                 .finish(
@@ -816,6 +982,136 @@ async fn pump(
                 .await
         }
     }
+}
+
+/// The pump's state at the frame boundary where it detached.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReversalState {
+    pub progress: crate::ops::transfer::ProgressSnapshot,
+    pub journal_id: Uuid,
+    pub cancelled: bool,
+    pub compensating: bool,
+    /// What was left of the cancel grace or the compensation stall clock.
+    pub deadline_left_ms: Option<u64>,
+    pub work: Option<(u64, u64)>,
+    pub total: Option<u64>,
+    pub idle_ms: u64,
+}
+
+pub type DetachRx = tokio::sync::oneshot::Receiver<()>;
+
+/// A reversal detached from its pump: handed over by [`Detached::release`]
+/// once the receiver holds its descriptors, or resumed here.
+pub struct Detached {
+    pub parts: Parts<ReversalState>,
+    progress: Arc<Progress>,
+    cancel_rx: CancelRx,
+    born: Option<u64>,
+    id: Uuid,
+}
+
+impl std::fmt::Debug for Detached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Detached")
+            .field("id", &self.id)
+            .field("parts", &self.parts)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Detached {
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+
+    pub fn release(self) {
+        tracing::info!(target: "drake::handover", job_id = %self.id, pid = ?self.parts.pid(),
+            journal = %self.parts.state.journal_id, "reversal helper released: handed over");
+        self.parts.release();
+    }
+
+    /// Takes the helper back, cancelling it when `cancel` is set.
+    pub async fn resume(self, cancel: bool) -> (ReversalResult, ReversalChild) {
+        let Detached {
+            parts,
+            progress,
+            cancel_rx,
+            born,
+            id,
+        } = self;
+        tracing::info!(target: "drake::handover", job_id = %id, cancel, "reversal helper taken back");
+        resume_parts(id, parts, progress, cancel_rx, born, cancel).await
+    }
+}
+
+/// Runs the pump of a reversal helper handed over by another process.
+pub async fn adopt(
+    id: Uuid,
+    parts: Parts<ReversalState>,
+    progress: Arc<Progress>,
+    cancel_rx: CancelRx,
+) -> (ReversalResult, ReversalChild) {
+    progress.restore(&parts.state.progress);
+    resume_parts(id, parts, progress, cancel_rx, None, false).await
+}
+
+async fn resume_parts(
+    id: Uuid,
+    parts: Parts<ReversalState>,
+    progress: Arc<Progress>,
+    cancel_rx: CancelRx,
+    born: Option<u64>,
+    cancel: bool,
+) -> (ReversalResult, ReversalChild) {
+    let Parts {
+        control,
+        mut stdin,
+        stdout,
+        stderr,
+        state,
+        tail,
+    } = parts;
+    let owner = Owner {
+        child: control,
+        progress,
+        id,
+        journal_id: state.journal_id,
+        born,
+        quit: shutdown().subscribe(),
+        kill: KillState::NotSent,
+        killed_at: None,
+    };
+    let stderr = StderrLog::start(stderr, "reversal child");
+    let mut esc = Escalation {
+        cancelled: state.cancelled,
+        compensating: state.compensating,
+        deadline: state.deadline_left_ms.map(crate::ops::handover::instant_in),
+        work: state.work,
+        total: state.total,
+    };
+    if cancel && !esc.cancelled {
+        owner.progress.request_cancel();
+        esc.cancel(tokio::time::Instant::now(), CANCEL_GRACE);
+        if let Some(d) = esc.deadline {
+            let _ = tokio::time::timeout_at(d, Command::Cancel.write_async(&mut stdin)).await;
+        }
+    }
+    events(
+        Events {
+            owner,
+            stdin,
+            stdout,
+            decoder: FrameDecoder::with_tail(tail),
+            esc,
+            idle: Duration::from_millis(state.idle_ms),
+            cancel_rx,
+            stderr,
+            #[cfg(feature = "test-hooks")]
+            gate: None,
+        },
+        None,
+    )
+    .await
 }
 
 #[cfg(test)]
