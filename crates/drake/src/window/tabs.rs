@@ -255,9 +255,18 @@ pub(super) fn strip_tab_widths(notebook: &gtk4::Notebook) -> Vec<i32> {
         .collect()
 }
 
+thread_local! {
+    /// Whether a tab drag has begun and not finished.
+    static TAB_DRAG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a tab drag has begun and not finished.
+pub(super) fn tab_drag_running() -> bool {
+    TAB_DRAG.with(std::cell::Cell::get)
+}
+
 /// How many text runs the notebook's header draws: one per tab whose entry
 /// is painted, as the strip looks on screen.
-#[cfg(feature = "test-hooks")]
 pub(super) fn strip_drawn_labels(notebook: &gtk4::Notebook) -> Option<usize> {
     let header = std::iter::successors(notebook.first_child(), gtk4::Widget::next_sibling)
         .find(|w| w.css_name() == "header")
@@ -266,7 +275,6 @@ pub(super) fn strip_drawn_labels(notebook: &gtk4::Notebook) -> Option<usize> {
 }
 
 /// How many text runs `widget` draws.
-#[cfg(feature = "test-hooks")]
 pub(super) fn drawn_texts(header: &gtk4::Widget) -> usize {
     use gtk4::gsk::{self, RenderNodeType};
     fn count(node: &gsk::RenderNode) -> usize {
@@ -570,14 +578,38 @@ impl DrakeWindow {
             }
             watched.replace(Some(drag.downgrade()));
             tracing::debug!("tab drag: begins");
+            TAB_DRAG.with(|d| d.set(true));
+            let finished = Rc::new(std::cell::Cell::new(false));
             drag.connect_cancel(|drag, reason| {
                 tracing::debug!(?reason, "tab drag: cancelled, its strip ends the drag");
                 drag.emit_by_name::<()>("dnd-finished", &[]);
             });
-            drag.connect_drop_performed(|_| tracing::debug!("tab drag: drop performed"));
+            {
+                let finished = Rc::clone(&finished);
+                drag.connect_drop_performed(move |drag| {
+                    tracing::debug!("tab drag: drop performed");
+                    // The compositor does not always report the drop as
+                    // finished; without that the strip the tab came from
+                    // stays in GTK's detach state and does not draw its
+                    // shown tab. Once the drop's move has run, the drag is
+                    // finished here unless it finished by itself.
+                    let drag = drag.clone();
+                    let finished = Rc::clone(&finished);
+                    glib::timeout_add_local_once(crate::tuning::tabs::DROP_FINISH, move || {
+                        if !finished.get() {
+                            tracing::debug!("tab drag: not finished after its drop, ending it");
+                            drag.emit_by_name::<()>("dnd-finished", &[]);
+                        }
+                    });
+                });
+            }
             let win = win.clone();
             drag.connect_dnd_finished(move |_| {
+                if finished.replace(true) {
+                    return;
+                }
                 tracing::debug!("tab drag: finished");
+                TAB_DRAG.with(|d| d.set(false));
                 let Some(win) = win.upgrade() else {
                     return;
                 };
@@ -610,6 +642,7 @@ impl DrakeWindow {
                 }
             }
         }
+        self.check_panes_match("tab drag finished");
     }
 
     /// Logs everything a tab drag does to `pane`'s notebook: presses and

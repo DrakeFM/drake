@@ -101,6 +101,55 @@ fn page_owner(child: &gtk4::Widget, all: &[Rc<Tab>]) -> Option<u64> {
         .map(|t| t.id.raw())
 }
 
+/// Logs a warning when `pane`'s strip, shown, still does not lay out and
+/// draw an entry for every tab 30 frames from now. A strip that has just
+/// appeared or changed takes a few frames to lay its entries out.
+fn check_strip_drawn_later(pane: &Rc<Pane>, why: &'static str) {
+    const FRAMES: u32 = 30;
+    let Some(notebook) = pane.notebook.borrow().clone() else {
+        return;
+    };
+    let weak = Rc::downgrade(pane);
+    let frames = std::cell::Cell::new(0);
+    notebook.add_tick_callback(move |notebook, _| {
+        frames.set(frames.get() + 1);
+        let Some(pane) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        // A tab drag still running hides its tab in the strip it came from.
+        if super::tabs::tab_drag_running() || !notebook.shows_tabs() || !notebook.is_mapped() {
+            return glib::ControlFlow::Break;
+        }
+        let unlaid: Vec<u64> = pane
+            .tabs()
+            .iter()
+            .filter(|t| {
+                t.strip_entry
+                    .borrow()
+                    .as_ref()
+                    .is_none_or(|e| !e.is_mapped() || e.width() <= 0)
+            })
+            .map(|t| t.id.raw())
+            .collect();
+        let drawn = super::tabs::strip_drawn_labels(notebook);
+        if unlaid.is_empty() && drawn.is_none_or(|d| d == pane.len()) {
+            return glib::ControlFlow::Break;
+        }
+        if frames.get() < FRAMES {
+            return glib::ControlFlow::Continue;
+        }
+        tracing::warn!(
+            why,
+            pane = ?pane.role,
+            ?unlaid,
+            ?drawn,
+            tabs = pane.len(),
+            "pane: strip does not show every tab"
+        );
+        glib::ControlFlow::Break
+    });
+}
+
 /// The notebook that holds `page`, if any.
 fn owning_notebook(page: &gtk4::Widget) -> Option<gtk4::Notebook> {
     std::iter::successors(page.parent(), gtk4::Widget::parent)
@@ -458,7 +507,7 @@ impl DrakeWindow {
     /// model: other pages or another order than its tabs, or another page
     /// shown than its active tab. A tab drag passes through such states for
     /// a moment; one that is still there after the drag is a fault.
-    pub(super) fn check_panes_match(&self, why: &str) {
+    pub(super) fn check_panes_match(&self, why: &'static str) {
         let panes = self.imp().panes.borrow();
         let all = panes.all_tabs();
         let owner = |child: &gtk4::Widget| -> Option<u64> {
@@ -489,6 +538,7 @@ impl DrakeWindow {
                     "pane: notebook and model disagree"
                 );
             }
+            check_strip_drawn_later(&pane, why);
         }
         // A notebook of a hidden secondary that still holds pages.
         if panes.secondary().is_none() {
