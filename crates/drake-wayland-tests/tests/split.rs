@@ -956,6 +956,56 @@ fn split_strips_show_together() {
     });
 }
 
+/// `Alt+Shift+Right` on the primary's only tab while split merges the
+/// panes: the secondary hides, its tabs behind that tab in their order with
+/// their home kept, the tab stays active and focus is in the primary's
+/// list; `Ctrl+P` brings the secondary back with its tabs.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_moving_the_primarys_only_tab_right_merges_the_panes() {
+    session("split_merge_right", "shallow", |b| {
+        let a = b.run.a.clone();
+        b.run.goto(&a)?;
+        b.focus_file_view()?;
+        chord(&["ctrl"], "p")?;
+        b.settle("split", split)?;
+        chord(&["ctrl"], "t")?;
+        b.settle("two tabs in the secondary", |b| {
+            Ok(ids(&panes(b)?, "secondary").len() == 2)
+        })?;
+        chord(&["shift"], "F6")?;
+        b.settle("focus in the primary", |b| Ok(focused(b)? == "Primary"))?;
+        let p = panes(b)?;
+        let only = ids(&p, "primary");
+        let secondary = ids(&p, "secondary");
+        chord(&["alt", "shift"], "Right")?;
+        b.settle("the panes merge", |b| Ok(!split(b)?))?;
+        let p = settle_widgets(b, "merged")?;
+        b.run.record("merged", json!({"panes": p}))?;
+        let mut expected = only.clone();
+        expected.extend(&secondary);
+        require(
+            ids(&p, "primary") == expected && active_id(&p, "primary") == only.first().copied(),
+            format!("the primary's tab first and active, the secondary's behind it: {p}"),
+        )?;
+        require(
+            p["primary"]["tabs"][1]["home"] == "Secondary"
+                && p["primary"]["tabs"][2]["home"] == "Secondary",
+            format!("the secondary's tabs keep their home: {p}"),
+        )?;
+        b.settle("focus in the primary's list", |b| {
+            Ok(b.key("focus_region")? == "file-view" && focused(b)? == "Primary")
+        })?;
+        chord(&["ctrl"], "p")?;
+        b.settle("Ctrl+P brings the secondary back with its tabs", |b| {
+            let p = panes(b)?;
+            Ok(truthy(&p["split"])
+                && ids(&p, "secondary") == secondary
+                && ids(&p, "primary") == only)
+        })
+    });
+}
+
 /// The panes' fold state: whether split, the secondary folded, the fold
 /// steps so far, and the widths the decision reads.
 fn fold_state(b: &mut Bindings) -> Result<(bool, bool, Vec<String>, i64, i64)> {

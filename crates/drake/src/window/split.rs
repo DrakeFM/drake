@@ -757,11 +757,24 @@ impl DrakeWindow {
 
     /// `tab.move-left` / `tab.move-right`: the focused pane's active tab to
     /// the pane on that side, right of its active tab. A move towards a side
-    /// without a pane does nothing.
+    /// without a pane does nothing. The primary's only tab moving right
+    /// merges the panes: the secondary hides as on `Ctrl+P`, its tabs
+    /// behind that tab, which stays active, and focus is in the primary.
     pub(crate) fn move_active_tab(&self, to: PaneRole) -> bool {
         let pane = self.imp().pane();
         if pane.role == to {
             return false;
+        }
+        if self.imp().panes.borrow().merges_on_move_right(to) {
+            tracing::debug!(
+                tab = pane.active().id.raw(),
+                "pane: the primary's only tab moves right, the panes merge"
+            );
+            self.imp().secondary_folded.set(false);
+            return self.reshape(
+                |p| p.hide_secondary(false).is_some(),
+                FocusAfter::Pane(PaneRole::Primary),
+            );
         }
         self.move_tab_to(&pane.active(), to, Place::AfterActive)
     }

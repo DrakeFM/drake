@@ -535,6 +535,15 @@ impl Panes {
         self.secondary.is_none() && self.returning().is_empty() && self.primary.len() > 1
     }
 
+    /// Whether moving the focused pane's active tab to `to` merges the
+    /// panes instead: the primary's only tab moving right while split.
+    pub fn merges_on_move_right(&self, to: PaneRole) -> bool {
+        to == PaneRole::Secondary
+            && self.secondary.is_some()
+            && self.focused == PaneRole::Primary
+            && self.primary.len() == 1
+    }
+
     /// The primary's tabs whose home is the secondary, in their order.
     pub fn returning(&self) -> Vec<Rc<Tab>> {
         self.primary
@@ -922,6 +931,33 @@ mod tests {
         assert!(!strip_shown(1, Some(1), false), "two one-tab panes: none");
         assert!(strip_shown(1, Some(2), false), "next to a strip: one too");
         assert!(strip_shown(3, Some(1), false));
+    }
+
+    #[test]
+    fn the_primarys_only_tab_moving_right_merges_the_panes() {
+        let (mut panes, tabs) = window_of(1);
+        assert!(
+            !panes.merges_on_move_right(PaneRole::Secondary),
+            "not split"
+        );
+        let a = Tab::new();
+        panes.show_secondary(None, || Rc::clone(&a));
+        panes.set_focused(PaneRole::Primary);
+        assert!(panes.merges_on_move_right(PaneRole::Secondary));
+        assert!(!panes.merges_on_move_right(PaneRole::Primary));
+        let b = Tab::new();
+        panes.primary().insert(usize::MAX, Rc::clone(&b));
+        assert!(
+            !panes.merges_on_move_right(PaneRole::Secondary),
+            "a tab to spare moves"
+        );
+        panes.primary().remove(&b);
+        panes.hide_secondary(false);
+        assert_eq!(
+            ids(&panes.primary().tabs()),
+            ids(&[Rc::clone(&tabs[0]), Rc::clone(&a)])
+        );
+        assert!(Rc::ptr_eq(&panes.primary().active(), &tabs[0]));
     }
 
     #[test]
