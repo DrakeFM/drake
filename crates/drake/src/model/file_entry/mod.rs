@@ -236,17 +236,23 @@ impl FileEntry {
         self.imp().meta_loaded.set(false);
     }
 
-    pub fn set_meta(&self, size: u64, mtime: i64) {
-        let size = if self.link_kind() == LinkKind::No {
-            size
-        } else {
-            self.imp().link_size.get().unwrap_or(0)
+    /// Stores a stat's size and modification time; true when either stored
+    /// value changed. A folder's own length says nothing about its contents,
+    /// so a folder stores no size and shows "—", the same as a flat view's
+    /// folder rows; its item count is in Info.
+    pub fn set_meta(&self, size: u64, mtime: i64) -> bool {
+        let size = match self.link_kind() {
+            LinkKind::No if self.is_dir() => 0,
+            LinkKind::No => size,
+            _ => self.imp().link_size.get().unwrap_or(0),
         };
+        let changed = (self.size(), self.mtime()) != (size, mtime);
         self.set_size(size);
         self.set_mtime(mtime);
         self.set_size_text(format_size(size));
         self.set_mtime_text(format_mtime(mtime));
         self.imp().meta_loaded.set(true);
+        changed
     }
 }
 
@@ -368,6 +374,37 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(path: &str, d_type: DType) -> FileEntry {
+        FileEntry::from_prepared(PreparedEntry::new(PathBuf::from(path), d_type, false))
+    }
+
+    #[test]
+    fn a_folder_shows_no_size_and_a_file_its_length() {
+        let folder = entry("/r/folder", DType::Dir);
+        assert!(folder.set_meta(4096, 1_700_000_000));
+        assert_eq!(folder.size(), 0, "a folder's own length is not its size");
+        assert_eq!(folder.size_text(), "\u{2014}");
+        let file = entry("/r/file.txt", DType::File);
+        assert!(file.set_meta(4096, 1_700_000_000));
+        assert_eq!(file.size(), 4096);
+        assert_eq!(file.size_text(), "4.0 KiB");
+    }
+
+    #[test]
+    fn set_meta_reports_a_change_of_what_it_stores() {
+        let folder = entry("/r/folder", DType::Dir);
+        assert!(folder.set_meta(4096, 10));
+        assert!(!folder.set_meta(4096, 10), "the same stat changes nothing");
+        assert!(
+            !folder.set_meta(8192, 10),
+            "a folder's length is not stored, so its change is none"
+        );
+        assert!(folder.set_meta(8192, 11), "a new modification time is");
+        let file = entry("/r/file.txt", DType::File);
+        assert!(file.set_meta(1, 10));
+        assert!(file.set_meta(2, 10), "a file's new length is a change");
+    }
 
     #[test]
     fn times_before_1970_show_their_real_date() {
