@@ -58,6 +58,12 @@ fn strip_point(p: &Value, pane: &str, x: f64) -> (f64, f64) {
 /// (`wlrctl`), whose motion reaches the pressed surface (a warp of the seat
 /// cursor does not while a button is held), and released on the target.
 fn drag_window(run: &mut Run, from: (f64, f64), to: (f64, f64)) -> Result<()> {
+    drag_window_in(run, from, to, 16)
+}
+
+/// [`drag_window`] in `steps` moves: one step jumps to the target, so a
+/// drag can begin with the pointer already there.
+fn drag_window_in(run: &mut Run, from: (f64, f64), to: (f64, f64), steps: u32) -> Result<()> {
     let pid = run.app_pid()?;
     let tree = sway_tree()?;
     let rect = window_rect(&tree, pid)
@@ -79,7 +85,6 @@ fn drag_window(run: &mut Run, from: (f64, f64), to: (f64, f64)) -> Result<()> {
     pause(0.2);
     seat("cursor press button1")?;
     pause(0.2);
-    let steps = 16;
     let (mut x, mut y) = (px(from.0), px(from.1));
     for i in 1..=steps {
         let t = f64::from(i) / f64::from(steps);
@@ -774,6 +779,65 @@ fn split_tab_drag_released_nowhere_keeps_every_tab_drawn() {
         )?;
         b.run.screenshot("split-drag-nowhere")?;
         b.run.record("clicked", json!({"panes": p}))
+    });
+}
+
+/// A tab drag released outside the window, where no surface takes it,
+/// ends at once: the strip it came from draws every tab again without the
+/// pointer coming back over it, no tab moves and no window opens. That
+/// holds for a drag that leaves the window on its way and for a pressed tab
+/// whose pointer jumps outside in one move.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_tab_drag_released_outside_the_window_ends_at_once() {
+    session("split_drag_outside", "shallow", |b| {
+        let a = b.run.a.clone();
+        // Narrower than the output, so there is desktop left of the window.
+        b.run.set_window_size(1000, 700)?;
+        b.run.goto(&a)?;
+        b.focus_file_view()?;
+        for _ in 0..2 {
+            chord(&["ctrl"], "t")?;
+        }
+        b.settle("three tabs", |b| Ok(ids(&panes(b)?, "primary").len() == 3))?;
+        pause(0.6);
+        let windows = b.run.inspect()?["windows"].clone();
+        let _pointer = HeldPointer::hold()?;
+        for (steps, how) in [(16, "leaving the window"), (1, "jumping outside")] {
+            let p = settle_widgets(b, &format!("before the drag {how}"))?;
+            let before = ids(&p, "primary");
+            let from = tab_point(&p, "primary", 1);
+            let outside = (-150.0, from.1 + 200.0);
+            drag_window_in(&mut b.run, from, outside, steps)?;
+            // The pointer stays outside: nothing hovers the strip back to life.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+            let p = loop {
+                let p = panes(b)?;
+                if widgets_match_model(&p).is_ok() || std::time::Instant::now() > deadline {
+                    break p;
+                }
+                pause(0.1);
+            };
+            b.run.record(
+                &format!("released-outside-{steps}"),
+                json!({"how": how, "panes": p}),
+            )?;
+            if let Err(e) = widgets_match_model(&p) {
+                b.run.screenshot(&format!("split-drag-outside-{steps}"))?;
+                return Err(Error::Assertion(format!(
+                    "a drag {how}: the strip draws every tab after the drop outside: {e}"
+                )));
+            }
+            require(
+                ids(&p, "primary") == before && active_id(&p, "primary") == Some(before[1]),
+                format!("a drag {how}: a drop outside moves nothing, the pressed tab shows: {p}"),
+            )?;
+            require(
+                b.run.inspect()?["windows"] == windows,
+                format!("a drag {how}: a drop outside opens no window"),
+            )?;
+        }
+        Ok(())
     });
 }
 
