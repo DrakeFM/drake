@@ -1,10 +1,9 @@
-//! Files the bindings scenarios start from: the start config, the fake
-//! terminal, the bookmarks, generated PDFs and the Markdown notes.
+//! Files the bindings scenarios start from: the start config, the
+//! bookmarks, generated PDFs and the Markdown notes.
 
 use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -20,19 +19,6 @@ pub(crate) fn prepare_config(run: &Run, mode: &str) -> Result<()> {
     }
     fs::write(config, format!("[drake]\nmode = \"{mode}\"\n"))?;
     Ok(())
-}
-
-/// Installs the stand-in terminal emulator for `$TERMINAL` as
-/// `<root>/fake-terminal/alacritty`, so Drake passes it alacritty's
-/// working-directory flag: each start appends `<cwd>|<arguments>` to
-/// `terminal-cwd.log` beside it and exits. Returns its path.
-pub(crate) fn fake_terminal(root: &Path) -> Result<PathBuf> {
-    let dir = root.join("fake-terminal");
-    fs::create_dir_all(&dir)?;
-    let script = dir.join("alacritty");
-    fs::copy(env!("CARGO_BIN_EXE_bindings_terminal"), &script)?;
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
-    Ok(script)
 }
 
 /// `path` as a `file://` URI, percent-encoded like Python's `Path.as_uri`.

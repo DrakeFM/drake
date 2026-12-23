@@ -25,8 +25,8 @@ use bindings_support::{
     HeldPointer,
 };
 use harness::{
-    array, daemon_exchange, exchange, json, require, truthy, wait_until, Error, Result,
-    DEFAULT_WAIT,
+    array, daemon_exchange, exchange, json, require, truthy, wait_until, window_sockets, Error,
+    Result, DEFAULT_WAIT,
 };
 use serde_json::Value;
 
@@ -1607,18 +1607,6 @@ fn cursor_to(b: &mut Bindings, name: &str) -> Result<()> {
         }
     }
     require(b.cursor_on(name)?, format!("no row {name}"))
-}
-
-fn window_sockets(root: &Path) -> Result<BTreeSet<PathBuf>> {
-    let mut found = BTreeSet::new();
-    for entry in fs::read_dir(root.join("runtime/drake"))? {
-        let name = entry?.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with("window-") && name.ends_with(".sock") {
-            found.insert(root.join("runtime/drake").join(&*name));
-        }
-    }
-    Ok(found)
 }
 
 /// The wiki's Search page, "Recursive search", the hit view after operations:

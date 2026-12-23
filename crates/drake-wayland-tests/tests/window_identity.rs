@@ -25,8 +25,9 @@ use std::time::{Duration, Instant};
 
 use harness::{
     array, binaries, daemon_exchange, evidence_root, exchange, finish_evidence, json,
-    output_with_timeout, require, require_wayland, sway_tree, swaymsg, text, truthy, wait,
-    wait_until, with, Binaries, Error, Hangfs, Result, Run, DEFAULT_WAIT,
+    local_window_sockets, output_with_timeout, process_window_sockets, require, require_wayland,
+    sway_tree, swaymsg, text, truthy, wait, wait_until, with, Binaries, Error, Hangfs, Result, Run,
+    DEFAULT_WAIT,
 };
 use serde_json::Value;
 
@@ -343,18 +344,7 @@ fn check_identity(fm: &mut FileManager) -> Result<()> {
 /// Sends a command straight to the own socket of window `local_id`.
 fn window_cmd(fm: &mut FileManager, local_id: u64, command: &Value) -> Result<Value> {
     let pid = fm.app_pid()?;
-    let (prefix, suffix) = (format!("window-{pid}-"), format!("-{local_id}.sock"));
-    let dir = fm.run.root.join("runtime/drake");
-    let mut socks = Vec::new();
-    for entry in fs::read_dir(&dir)? {
-        let name = entry?.file_name().to_string_lossy().into_owned();
-        if name.len() >= prefix.len() + suffix.len()
-            && name.starts_with(&prefix)
-            && name.ends_with(&suffix)
-        {
-            socks.push(dir.join(name));
-        }
-    }
+    let socks = local_window_sockets(&fm.run.root, pid, local_id)?;
     require(
         socks.len() == 1,
         format!("window {local_id} socket: {socks:?}"),
@@ -576,20 +566,13 @@ fn daemon_close(fm: &mut FileManager, close_first: bool) -> Result<()> {
     wait_until(&format!("only {kept} stays registered"), SECONDS_10, || {
         Ok(fm.listed()? == [kept_id])
     })?;
-    let dir = fm.run.root.join("runtime/drake");
+    let root = fm.run.root.clone();
     let socks = || -> Result<Vec<String>> {
-        let prefix = format!("window-{pid}-");
-        let mut names = Vec::new();
-        for entry in fs::read_dir(&dir)? {
-            let name = entry?.file_name().to_string_lossy().into_owned();
-            if name.starts_with(&prefix)
-                && Path::new(&name).extension().is_some_and(|e| e == "sock")
-            {
-                names.push(name);
-            }
-        }
-        names.sort();
-        Ok(names)
+        Ok(process_window_sockets(&root, pid)?
+            .iter()
+            .filter_map(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .collect())
     };
     wait_until(
         "the closed window's socket file is gone",

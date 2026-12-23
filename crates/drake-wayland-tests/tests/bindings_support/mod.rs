@@ -31,7 +31,7 @@ use serde_json::Value;
 
 #[allow(unused_imports)]
 pub(crate) use fixtures::{
-    bookmarks, fake_terminal, file_uri, listed, notes_fixture, prepare_config, write_pdf, PdfPage,
+    bookmarks, file_uri, listed, notes_fixture, prepare_config, write_pdf, PdfPage,
 };
 #[allow(unused_imports)]
 pub(crate) use input::{
@@ -326,7 +326,7 @@ pub(crate) fn search_jump(b: &mut Bindings, text: &str) -> Result<()> {
 
 /// One bindings session in start mode `mode`: checks the session (or skips,
 /// see the module documentation), creates the fixtures with bookmarks for `A`
-/// and `B`, `$TERMINAL` set to [`fake_terminal`] and `DRAKE_LOG` from
+/// and `B`, `$TERMINAL` set to [`harness::fake_terminal`] and `DRAKE_LOG` from
 /// `DRAKE_TEST_LOG` when set, writes the start config, starts `draked` and
 /// the window, runs `scenario`, records `PASS` and stops everything, also on
 /// failure. Panics with the failure.
@@ -365,7 +365,7 @@ fn run_session(
     if let Some(filter) = std::env::var_os("DRAKE_TEST_LOG").filter(|v| !v.is_empty()) {
         run.set_env("DRAKE_LOG", Some(&filter));
     }
-    let terminal = fake_terminal(&root)?;
+    let terminal = harness::fake_terminal(&root, &binaries)?;
     run.set_env("TERMINAL", Some(terminal.as_os_str()));
     bookmarks(&run)?;
     prepare(&mut run)?;

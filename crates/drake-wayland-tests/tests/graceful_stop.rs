@@ -40,7 +40,7 @@
 //! screenshots) is kept at the printed path.
 
 mod graceful_stop {
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::BTreeMap;
     use std::ffi::OsString;
     use std::fs::{self, File};
     use std::hash::Hasher;
@@ -52,11 +52,12 @@ mod graceful_stop {
     use std::time::{Duration, Instant};
 
     use harness::{
-        array, binaries, evidence_root, exchange, finish_evidence, focus_window, json,
-        output_with_timeout, require, require_wayland, sway_tree, truthy, wait_until,
-        window_socket, Binaries, Error, Hangfs, Result, Run, DEFAULT_WAIT,
+        array, binaries, evidence_root, exchange, finish_evidence, focus_window, json, kill,
+        local_window_sockets, output_with_timeout, require, require_wayland, session_stop,
+        sway_tree, truthy, wait_until, window_socket, Binaries, Error, Hangfs, Result, Run,
+        DEFAULT_WAIT,
     };
-    use rustix::process::{Pid, Signal};
+    use rustix::process::Signal;
     use serde_json::Value;
 
     const SECOND: Duration = Duration::from_secs(1);
@@ -139,75 +140,6 @@ mod graceful_stop {
 
     fn mounted(fs: Option<&mut Hangfs>) -> Result<&mut Hangfs> {
         fs.ok_or_else(|| Error::Assertion("hangfs not mounted".into()))
-    }
-
-    /// Every live descendant of `pid`, from /proc.
-    fn descendants(pid: u32) -> Result<Vec<u32>> {
-        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-        for entry in fs::read_dir("/proc")? {
-            let entry = entry?;
-            let Some(id) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
-                continue;
-            };
-            let parent = stat
-                .rsplit_once(')')
-                .and_then(|(_, rest)| rest.split_whitespace().nth(1))
-                .and_then(|ppid| ppid.parse::<u32>().ok());
-            if let Some(parent) = parent {
-                children.entry(parent).or_default().push(id);
-            }
-        }
-        let (mut found, mut todo) = (Vec::new(), vec![pid]);
-        while let Some(next) = todo.pop() {
-            for child in children.get(&next).into_iter().flatten() {
-                found.push(*child);
-                todo.push(*child);
-            }
-        }
-        Ok(found)
-    }
-
-    /// `kill(2)` of `pid`; a process already gone is not an error.
-    fn kill(pid: u32, signal: Signal) -> Result<()> {
-        let pid = i32::try_from(pid)
-            .ok()
-            .and_then(Pid::from_raw)
-            .ok_or_else(|| Error::Assertion(format!("no such pid {pid}")))?;
-        match rustix::process::kill_process(pid, signal) {
-            Err(rustix::io::Errno::SRCH) | Ok(()) => Ok(()),
-            Err(e) => Err(Error::Io(e.into())),
-        }
-    }
-
-    fn signal_name(signal: Signal) -> &'static str {
-        if signal == Signal::KILL {
-            "SIGKILL"
-        } else if signal == Signal::TERM {
-            "SIGTERM"
-        } else {
-            "other"
-        }
-    }
-
-    /// Signals Drake and all its descendants together, like a cgroup stop.
-    fn session_stop(run: &mut Run, signal: Signal) -> Result<()> {
-        let pid = run.app_pid()?;
-        let mut targets = vec![pid];
-        targets.extend(descendants(pid)?);
-        for target in &targets {
-            kill(*target, signal)?;
-        }
-        run.record(
-            "session-stop",
-            json!({"signal": signal_name(signal), "processes": targets.len()}),
-        )
     }
 
     /// `text` without its ANSI colour sequences (`ESC [ <digits;> m`).
@@ -957,32 +889,12 @@ mod graceful_stop {
 
     /// Sends `command` straight to the socket of window `local_id` of `pid`.
     fn window_cmd(root: &Path, pid: u32, local_id: u32, command: &Value) -> Result<Value> {
-        let sockets = window_sockets(root, pid, local_id)?;
+        let sockets = local_window_sockets(root, pid, u64::from(local_id))?;
         require(
             sockets.len() == 1,
             format!("window {local_id} socket: {sockets:?}"),
         )?;
         exchange(&sockets[0], command)
-    }
-
-    /// `<root>/runtime/drake/window-<pid>-*-<local_id>.sock`.
-    fn window_sockets(root: &Path, pid: u32, local_id: u32) -> Result<Vec<PathBuf>> {
-        let (prefix, suffix) = (format!("window-{pid}-"), format!("-{local_id}.sock"));
-        let mut found = Vec::new();
-        match fs::read_dir(root.join("runtime/drake")) {
-            Ok(entries) => {
-                for entry in entries {
-                    let path = entry?.path();
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    if name.starts_with(&prefix) && name.ends_with(&suffix) {
-                        found.push(path.clone());
-                    }
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        Ok(found)
     }
 
     /// A private session bus, `draked`, then `drake --debug --file-manager1`
@@ -1099,7 +1011,7 @@ mod graceful_stop {
         })?;
         let root = run.root.clone();
         wait_until("window socket", DEFAULT_WAIT, || {
-            Ok(!window_sockets(&root, pid, 1)?.is_empty())
+            Ok(!local_window_sockets(&root, pid, 1)?.is_empty())
         })?;
         let source = d1.join("big.bin");
         fs::write(&source, vec![0u8; 4 * 1024 * 1024])?;

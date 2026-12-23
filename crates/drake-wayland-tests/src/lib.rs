@@ -12,16 +12,17 @@
 mod hangfs;
 mod run;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use rustix::process::{Pid, Signal};
 use serde_json::Value;
 
 pub use hangfs::{is_mountpoint, Hangfs};
@@ -166,25 +167,59 @@ pub fn window_socket_failure(log: &str) -> Option<&str> {
         .map(str::trim)
 }
 
-/// The window socket of process `pid`, once bound: one per window, named
-/// `window-<pid>-<process token>-<local id>.sock`. These suites open one
-/// window per process, so more than one is an error.
-pub fn window_socket(root: &Path, pid: u32) -> Result<Option<PathBuf>> {
-    let prefix = format!("window-{pid}-");
+/// The window sockets under `root` whose file names `keep` accepts, sorted:
+/// `<root>/runtime/drake/window-<pid>-<process token>-<local id>.sock`. No
+/// runtime directory yet means no socket.
+fn window_sockets_named(root: &Path, keep: impl Fn(&str) -> bool) -> Result<Vec<PathBuf>> {
+    let dir = root.join("runtime/drake");
     let mut found = Vec::new();
-    match std::fs::read_dir(root.join("runtime/drake")) {
+    match std::fs::read_dir(&dir) {
         Ok(entries) => {
             for entry in entries {
                 let name = entry?.file_name();
                 let name = name.to_string_lossy();
-                if name.starts_with(&prefix) && name.ends_with(".sock") {
-                    found.push(root.join("runtime/drake").join(&*name));
+                if name.starts_with("window-") && name.ends_with(".sock") && keep(&name) {
+                    found.push(dir.join(&*name));
                 }
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
+    found.sort();
+    Ok(found)
+}
+
+/// Every window socket of every process under `root`.
+pub fn window_sockets(root: &Path) -> Result<BTreeSet<PathBuf>> {
+    Ok(window_sockets_named(root, |_| true)?.into_iter().collect())
+}
+
+/// The window sockets of process `pid`, one per open window, sorted.
+pub fn process_window_sockets(root: &Path, pid: u32) -> Result<Vec<PathBuf>> {
+    let prefix = format!("window-{pid}-");
+    window_sockets_named(root, |name| name.starts_with(&prefix))
+}
+
+/// The sockets of window `local_id` of process `pid`: one while that window
+/// is open.
+pub fn local_window_sockets(root: &Path, pid: u32, local_id: u64) -> Result<Vec<PathBuf>> {
+    let (prefix, suffix) = (format!("window-{pid}-"), format!("-{local_id}.sock"));
+    // The length check keeps prefix and suffix from overlapping: without it
+    // `window-1-2.sock`, which has no process token, would match pid 1, local
+    // id 2.
+    window_sockets_named(root, |name| {
+        name.len() >= prefix.len() + suffix.len()
+            && name.starts_with(&prefix)
+            && name.ends_with(&suffix)
+    })
+}
+
+/// The window socket of process `pid`, once bound: one per window, named
+/// `window-<pid>-<process token>-<local id>.sock`. These suites open one
+/// window per process, so more than one is an error.
+pub fn window_socket(root: &Path, pid: u32) -> Result<Option<PathBuf>> {
+    let mut found = process_window_sockets(root, pid)?;
     require(
         found.len() <= 1,
         format!("expected one window socket for {pid}: {found:?}"),
@@ -249,12 +284,14 @@ pub struct Binaries {
     pub hangfs: PathBuf,
     /// This crate's `fake-zoxide`.
     pub zoxide: PathBuf,
+    /// This crate's `bindings_terminal`, the stand-in terminal and opener.
+    pub terminal: PathBuf,
 }
 
 impl Binaries {
     /// Reads the Drake binaries from the environment `cargo xtask test-wayland`
-    /// sets; `hangfs` and `zoxide` come from [`binaries!`].
-    pub fn from_env(hangfs: &str, zoxide: &str) -> Result<Self> {
+    /// sets; `hangfs`, `zoxide` and `terminal` come from [`binaries!`].
+    pub fn from_env(hangfs: &str, zoxide: &str, terminal: &str) -> Result<Self> {
         let var = |name: &str| {
             std::env::var_os(name)
                 .filter(|v| !v.is_empty())
@@ -271,6 +308,7 @@ impl Binaries {
             fsio: std::path::absolute(var("DRAKE_WAYLAND_FSIO")?)?,
             hangfs: hangfs.into(),
             zoxide: zoxide.into(),
+            terminal: terminal.into(),
         })
     }
 }
@@ -283,8 +321,22 @@ macro_rules! binaries {
         $crate::Binaries::from_env(
             env!("CARGO_BIN_EXE_hangfs"),
             env!("CARGO_BIN_EXE_fake-zoxide"),
+            env!("CARGO_BIN_EXE_bindings_terminal"),
         )
     };
+}
+
+/// Installs the stand-in terminal emulator for `$TERMINAL` as
+/// `<root>/fake-terminal/alacritty`, so Drake passes it alacritty's
+/// working-directory flag: each start appends `<cwd>|<arguments>` to
+/// `terminal-cwd.log` beside it and exits. Returns its path.
+pub fn fake_terminal(root: &Path, binaries: &Binaries) -> Result<PathBuf> {
+    let dir = root.join("fake-terminal");
+    std::fs::create_dir_all(&dir)?;
+    let script = dir.join("alacritty");
+    std::fs::copy(&binaries.terminal, &script)?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    Ok(script)
 }
 
 /// Fails unless the suite runs inside a Wayland session.
@@ -497,6 +549,76 @@ pub fn focus_window(pid: u32, timeout: Duration) -> Result<()> {
     swaymsg(&[&format!("[pid={pid}]"), "focus"])
 }
 
+/// Every live descendant of `pid`, from /proc.
+pub fn descendants(pid: u32) -> Result<Vec<u32>> {
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let parent = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+            .and_then(|ppid| ppid.parse::<u32>().ok());
+        if let Some(parent) = parent {
+            children.entry(parent).or_default().push(id);
+        }
+    }
+    let (mut found, mut todo) = (Vec::new(), vec![pid]);
+    while let Some(next) = todo.pop() {
+        for child in children.get(&next).into_iter().flatten() {
+            found.push(*child);
+            todo.push(*child);
+        }
+    }
+    Ok(found)
+}
+
+/// `kill(2)` of `pid`; a process already gone is not an error.
+pub fn kill(pid: u32, signal: Signal) -> Result<()> {
+    let pid = i32::try_from(pid)
+        .ok()
+        .and_then(Pid::from_raw)
+        .ok_or_else(|| Error::Assertion(format!("no such pid {pid}")))?;
+    match rustix::process::kill_process(pid, signal) {
+        Err(rustix::io::Errno::SRCH) | Ok(()) => Ok(()),
+        Err(e) => Err(Error::Io(e.into())),
+    }
+}
+
+fn signal_name(signal: Signal) -> &'static str {
+    if signal == Signal::KILL {
+        "SIGKILL"
+    } else if signal == Signal::TERM {
+        "SIGTERM"
+    } else {
+        "other"
+    }
+}
+
+/// Signals the app under test and all its descendants together, as a
+/// session stop does through the cgroup, and records it as `session-stop`.
+pub fn session_stop(run: &mut Run, signal: Signal) -> Result<()> {
+    let pid = run.app_pid()?;
+    let mut targets = vec![pid];
+    targets.extend(descendants(pid)?);
+    for target in &targets {
+        kill(*target, signal)?;
+    }
+    run.record(
+        "session-stop",
+        json!({"signal": signal_name(signal), "processes": targets.len()}),
+    )
+}
+
 /// The median of `samples`: the mean of the middle two for an even count.
 pub fn median(samples: &[f64]) -> f64 {
     let mut sorted = samples.to_vec();
@@ -570,5 +692,66 @@ mod window_socket_failure_tests {
         )
         .is_some());
         assert_eq!(window_socket_failure("INFO drake: start\n"), None);
+    }
+}
+
+#[cfg(test)]
+mod window_sockets_tests {
+    use std::path::PathBuf;
+
+    #[test]
+    fn sockets_are_found_by_process_and_local_id() {
+        let root = std::env::temp_dir().join(format!(
+            "drake-window-sockets-test-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ));
+        let missing = super::window_sockets(&root).map(|s| s.len());
+        let dir = root.join("runtime/drake");
+        std::fs::create_dir_all(&dir).expect("fixture");
+        for name in [
+            "window-7-tok-1.sock",
+            "window-7-tok-2.sock",
+            "window-70-tok-1.sock",
+            "window-7-1.sock",
+            "window-7-tok-1.lock",
+            "daemon.sock",
+        ] {
+            std::fs::write(dir.join(name), "").expect("fixture");
+        }
+        let names = |paths: Vec<PathBuf>| -> Vec<String> {
+            paths
+                .iter()
+                .filter_map(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .collect()
+        };
+        let all = super::window_sockets(&root).map(|s| names(s.into_iter().collect()));
+        let process = super::process_window_sockets(&root, 7).map(names);
+        let local = super::local_window_sockets(&root, 7, 1).map(names);
+        let single = super::window_socket(&root, 70).map(|s| s.is_some());
+        let several = super::window_socket(&root, 7).is_err();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(missing.ok(), Some(0), "no runtime directory, no socket");
+        assert_eq!(
+            all.ok(),
+            Some(vec![
+                "window-7-1.sock".to_owned(),
+                "window-7-tok-1.sock".to_owned(),
+                "window-7-tok-2.sock".to_owned(),
+                "window-70-tok-1.sock".to_owned(),
+            ])
+        );
+        assert_eq!(
+            process.ok(),
+            Some(vec![
+                "window-7-1.sock".to_owned(),
+                "window-7-tok-1.sock".to_owned(),
+                "window-7-tok-2.sock".to_owned(),
+            ])
+        );
+        assert_eq!(local.ok(), Some(vec!["window-7-tok-1.sock".to_owned()]));
+        assert_eq!(single.ok(), Some(true));
+        assert!(several, "two sockets of one process are an error");
     }
 }
