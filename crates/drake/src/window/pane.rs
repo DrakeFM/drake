@@ -571,6 +571,13 @@ impl Panes {
         }
         self.restore = Some((Rc::downgrade(&shown), Rc::downgrade(&primary_before)));
         self.focused = PaneRole::Primary;
+        tracing::debug!(
+            keep_shown,
+            moved = ?moved.iter().map(|t| t.id.raw()).collect::<Vec<_>>(),
+            primary = ?self.primary.tab_ids(),
+            active = self.primary.active().id.raw(),
+            "pane model: secondary hidden, its tabs keep their home"
+        );
         Some(moved)
     }
 
@@ -635,6 +642,14 @@ impl Panes {
         }
         self.secondary = Some(Rc::clone(&secondary));
         self.focused = PaneRole::Secondary;
+        tracing::debug!(
+            returning = ?returning.iter().map(|t| t.id.raw()).collect::<Vec<_>>(),
+            moving = moving.map(|t| t.id.raw()),
+            secondary = ?secondary.tab_ids(),
+            active = secondary.active().id.raw(),
+            primary = ?self.primary.tab_ids(),
+            "pane model: secondary shown"
+        );
         Some(secondary)
     }
 

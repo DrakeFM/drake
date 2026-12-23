@@ -206,6 +206,7 @@ fn size_strip_for(pane: &Rc<Pane>, delta: i32) {
         (MAX_PX, 0)
     };
     if rest_widget.width_request() != rest {
+        tracing::debug!(pane = ?pane.role, ?shared, count, tab, rest, "tabs: strip widths set");
         rest_widget.set_size_request(rest, -1);
     }
     let narrow = tab < NARROW_PX;
@@ -1182,6 +1183,7 @@ impl DrakeWindow {
             return;
         }
         let strip_focused = self.strip_has_focus(&notebook);
+        tracing::debug!(pane = ?pane.role, show, tabs = pane.len(), strip_focused, "tabs: strip shown or hidden");
         notebook.set_show_tabs(show);
         size_strip(pane);
         if !show && strip_focused {

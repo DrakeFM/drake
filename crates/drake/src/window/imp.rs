@@ -150,6 +150,13 @@ pub struct DrakeWindow {
     /// The pending decision on folding or unfolding the secondary, taken
     /// once the widths have stopped moving.
     pub fold_settle: RefCell<Option<gtk4::TickCallbackId>>,
+    /// Whether `split_ratio` comes from the user's drag rather than the
+    /// default half.
+    pub split_ratio_by_user: Cell<bool>,
+    /// Why the pane divider's next position change happens, for the log.
+    pub pane_divider_cause: Cell<&'static str>,
+    /// The divider position last warned about as off its ratio.
+    pub pane_divider_warned: Cell<i32>,
     /// The sidebar decision a split or unsplit waits on until the file
     /// view's width and need have settled.
     pub split_sidebar_settle: RefCell<Option<gtk4::TickCallbackId>>,
@@ -286,6 +293,9 @@ impl Default for DrakeWindow {
             #[cfg(feature = "test-hooks")]
             folds: RefCell::new(Vec::new()),
             fold_settle: RefCell::new(None),
+            split_ratio_by_user: Cell::new(false),
+            pane_divider_cause: Cell::new("layout"),
+            pane_divider_warned: Cell::new(-1),
             split_sidebar_settle: RefCell::new(None),
             core: RefCell::new(None),
 

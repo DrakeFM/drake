@@ -219,6 +219,7 @@ impl DrakeWindow {
         split.set_shrink_start_child(false);
         split.set_shrink_end_child(false);
         self.watch_pane_divider(&split);
+        self.watch_pane_divider_position(&split);
         self.watch_tab_drags();
         #[cfg(feature = "test-hooks")]
         {
@@ -266,7 +267,7 @@ impl DrakeWindow {
                 let (Some(win), Some(root)) = (win.upgrade(), root.upgrade()) else {
                     return;
                 };
-                win.set_focused_pane(role);
+                win.set_focused_pane(role, "click");
                 let focus = gtk4::prelude::GtkWindowExt::focus(&win);
                 if !focus.is_some_and(|f| f.is_ancestor(&root)) {
                     tracing::debug!(pane = ?role, "file view: click takes focus back");
@@ -280,7 +281,7 @@ impl DrakeWindow {
             let win = self.downgrade();
             focus.connect_enter(move |_| {
                 if let Some(win) = win.upgrade() {
-                    win.set_focused_pane(role);
+                    win.set_focused_pane(role, "keyboard focus entered");
                 }
             });
             overlay.add_controller(focus);
@@ -371,14 +372,14 @@ impl DrakeWindow {
 
     /// Makes the pane of `role` the focused pane: the accent line, the
     /// header, the sidebar and the crumbs follow it.
-    pub(crate) fn set_focused_pane(&self, role: PaneRole) {
+    pub(crate) fn set_focused_pane(&self, role: PaneRole, why: &'static str) {
         if self.imp().reshaping.get() {
             return;
         }
         if !self.imp().panes.borrow_mut().set_focused(role) {
             return;
         }
-        tracing::debug!(pane = ?role, "pane: focused");
+        tracing::debug!(pane = ?role, why, "pane: focused");
         self.mark_focused_pane();
         let tab = self.imp().shown_tab();
         self.core().borrow_mut().activate_tab(tab.id.raw());
@@ -391,7 +392,7 @@ impl DrakeWindow {
         let Some(pane) = self.imp().panes.borrow().get(role) else {
             return false;
         };
-        self.set_focused_pane(role);
+        self.set_focused_pane(role, "focus_pane");
         self.with_tab(&pane.active(), || self.grab_active_view_focus())
     }
 
@@ -646,7 +647,7 @@ impl DrakeWindow {
             // allocation, measured on the split view as it is now (the
             // primary alone, at the full width), so the secondary does not
             // start narrow; once laid out the ratio is applied again.
-            self.apply_split_ratio();
+            self.apply_split_ratio("secondary shown");
             self.apply_split_ratio_after_layout();
         }
     }
@@ -719,6 +720,11 @@ impl DrakeWindow {
     /// after a fold passes `move_active` false: unfolding does not take a
     /// tab away from the primary.
     pub(crate) fn split(&self, move_active: bool) -> bool {
+        tracing::debug!(
+            move_active,
+            returning = self.imp().panes.borrow().returning().len(),
+            "pane: split requested"
+        );
         self.imp().secondary_folded.set(false);
         if move_active && self.imp().panes.borrow().split_moves_active() {
             let tab = self.imp().panes.borrow().primary().active();
@@ -760,6 +766,7 @@ impl DrakeWindow {
     /// Hides the secondary: its tabs move behind the primary's keeping
     /// their home; with focus in the secondary its shown tab stays in view.
     pub(crate) fn unsplit(&self) -> bool {
+        tracing::debug!("pane: unsplit requested");
         self.imp().secondary_folded.set(false);
         let keep_shown = self.focus_inside(self.imp().secondary_root.borrow().as_ref());
         self.reshape(|p| p.hide_secondary(keep_shown).is_some(), FocusAfter::Keep)
@@ -835,6 +842,7 @@ impl DrakeWindow {
                     if super::press_on_own_handle(c, event) =>
                 {
                     win.imp().pane_divider_held.set(true);
+                    win.imp().pane_divider_cause.set("user drag");
                     tracing::debug!("pane: divider held");
                 }
                 EventType::ButtonRelease | EventType::TouchEnd | EventType::TouchCancel
@@ -859,7 +867,13 @@ impl DrakeWindow {
         }
         let ratio = (f64::from(paned.position()) / f64::from(room)).clamp(0.05, 0.95);
         self.imp().split_ratio.set(ratio);
-        tracing::debug!(ratio, "pane: divider set by the user");
+        self.imp().split_ratio_by_user.set(true);
+        tracing::debug!(
+            ratio,
+            position = paned.position(),
+            room,
+            "pane: divider set by the user"
+        );
     }
 
     /// Puts the divider at the user's ratio once the split view has its
@@ -876,14 +890,14 @@ impl DrakeWindow {
                 return glib::ControlFlow::Continue;
             }
             if let Some(win) = win.upgrade() {
-                win.apply_split_ratio();
+                win.apply_split_ratio("after layout");
             }
             glib::ControlFlow::Break
         });
     }
 
     /// Puts the divider at the user's ratio of the panes' width.
-    pub(super) fn apply_split_ratio(&self) {
+    pub(super) fn apply_split_ratio(&self, why: &'static str) {
         let imp = self.imp();
         if imp.pane_divider_held.get() || !imp.panes.borrow().is_split() {
             return;
@@ -893,13 +907,119 @@ impl DrakeWindow {
         };
         let room = paned.width() - super::split_handle_px(&paned);
         if room <= 0 {
+            tracing::debug!(
+                why,
+                width = paned.width(),
+                "pane: divider not placed, the split view has no width yet"
+            );
+            return;
+        }
+        let ratio = imp.split_ratio.get();
+        #[allow(clippy::cast_possible_truncation)] // a share of a pixel width
+        let pos = (ratio * f64::from(room)).round() as i32;
+        let before = paned.position();
+        if before != pos {
+            imp.pane_divider_cause.set(why);
+            paned.set_position(pos);
+        }
+        tracing::debug!(
+            why,
+            ratio,
+            source = if imp.split_ratio_by_user.get() {
+                "user"
+            } else {
+                "default half"
+            },
+            room,
+            before,
+            position = pos,
+            "pane: divider placed at the ratio"
+        );
+    }
+
+    /// Logs every move of the pane divider with its cause and the panes'
+    /// minimum widths, and warns when the divider does not stand where the
+    /// ratio last put it once laid out, which happens when a pane asks for
+    /// more than its share.
+    fn watch_pane_divider_position(&self, split: &gtk4::Paned) {
+        let win = self.downgrade();
+        split.connect_notify_local(Some("position"), move |paned, _| {
+            let Some(win) = win.upgrade() else {
+                return;
+            };
+            let imp = win.imp();
+            let why = imp.pane_divider_cause.replace("layout");
+            let min = |w: Option<gtk4::Widget>| {
+                w.filter(gtk4::prelude::WidgetExt::is_visible)
+                    .map_or(0, |w| w.measure(gtk4::Orientation::Horizontal, -1).0)
+            };
+            tracing::debug!(
+                position = paned.position(),
+                width = paned.width(),
+                why,
+                start_min = min(paned.start_child()),
+                end_min = min(paned.end_child()),
+                held = imp.pane_divider_held.get(),
+                "pane: divider moved"
+            );
+            // Checked once the move has been laid out.
+            let win = win.downgrade();
+            let paned = paned.downgrade();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || {
+                if let (Some(win), Some(paned)) = (win.upgrade(), paned.upgrade()) {
+                    win.check_divider(&paned);
+                }
+            });
+        });
+    }
+
+    /// Warns once per position when the split's divider stands more than a
+    /// few px from the user's ratio while nothing holds or moves it, and
+    /// when a pane is narrower than its list needs while not folded.
+    fn check_divider(&self, paned: &gtk4::Paned) {
+        let imp = self.imp();
+        if !imp.panes.borrow().is_split() || imp.pane_divider_held.get() || self.layout_pending() {
+            imp.pane_divider_warned.set(-1);
+            return;
+        }
+        let room = paned.width() - super::split_handle_px(paned);
+        if room <= 0 {
             return;
         }
         #[allow(clippy::cast_possible_truncation)] // a share of a pixel width
-        let pos = (imp.split_ratio.get() * f64::from(room)).round() as i32;
-        if paned.position() != pos {
-            paned.set_position(pos);
+        let wanted = (imp.split_ratio.get() * f64::from(room)).round() as i32;
+        if !imp.secondary_folded.get() {
+            let panes = imp.panes.borrow();
+            for pane in panes.all() {
+                let width = pane
+                    .strip_probe
+                    .borrow()
+                    .as_ref()
+                    .map_or(0, super::width_probe::WidthProbe::last_width);
+                let need = Self::pane_min(&pane);
+                if width > 0 && width + 1 < need {
+                    tracing::warn!(pane = ?pane.role, width, need, "pane: narrower than its list needs while not folded");
+                }
+            }
         }
+        let position = paned.position();
+        if (position - wanted).abs() <= 4 || imp.pane_divider_warned.get() == position {
+            return;
+        }
+        imp.pane_divider_warned.set(position);
+        let min = |w: Option<gtk4::Widget>| {
+            w.filter(gtk4::prelude::WidgetExt::is_visible)
+                .map_or(0, |w| w.measure(gtk4::Orientation::Horizontal, -1).0)
+        };
+        tracing::warn!(
+            position,
+            wanted,
+            ratio = imp.split_ratio.get(),
+            width = paned.width(),
+            start_min = min(paned.start_child()),
+            end_min = min(paned.end_child()),
+            "pane: divider is not at the ratio"
+        );
     }
 
     #[cfg(feature = "test-hooks")]
@@ -1193,7 +1313,7 @@ impl DrakeWindow {
         let step = super::fold::decide(w, cause);
         tracing::debug!(?w, ?cause, ?step, "pane: fold decision");
         match step {
-            super::fold::Step::Stay => self.apply_split_ratio(),
+            super::fold::Step::Stay => self.apply_split_ratio("fold decision: stay"),
             super::fold::Step::FoldPreview => {
                 self.toggle_preview();
                 self.imp().preview_folded.set(true);
