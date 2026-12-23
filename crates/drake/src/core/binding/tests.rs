@@ -1558,6 +1558,31 @@ fn gtks_native_list_routes_follow_the_bindings() {
     assert_eq!(once(&km, &list, "Down"), "run cursor.down@file-view");
 }
 #[test]
+fn ctrl_alt_arrows_do_what_ctrl_arrows_do_in_each_mode() {
+    let list = on(WidgetClass::ListItem, "file-view");
+    let shallow = mode_keymap_in(&DRAKE, "", 1, "shallow");
+    let deep = drake_keymap("");
+    for dir in ["Up", "Down", "Left", "Right"] {
+        let ctrl = format!("Ctrl+{dir}");
+        let ctrl_alt = format!("Ctrl+Alt+{dir}");
+        for km in [&shallow, &deep] {
+            assert_eq!(
+                once(km, &list, &ctrl_alt),
+                once(km, &list, &ctrl),
+                "{ctrl_alt}"
+            );
+        }
+        assert_eq!(
+            once(&shallow, &list, &ctrl_alt),
+            format!("run cursor.{}@file-view", dir.to_lowercase())
+        );
+        assert_eq!(
+            once(&deep, &list, &ctrl_alt),
+            format!("run region.{}@", dir.to_lowercase())
+        );
+    }
+}
+#[test]
 fn each_mode_gives_the_file_view_s_keys_its_own_meaning() {
     let list = on(WidgetClass::ListItem, "file-view");
     let shallow = mode_keymap_in(&DRAKE, "", 1, "shallow");

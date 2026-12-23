@@ -298,12 +298,12 @@
 [bindings.shallow]
 # One mode's own keys, looked up before the shared ones
 # above; sections inside work as above ([bindings.shallow.file-view]). Shallow,
-# like other file managers: arrows move and select, Ctrl+Arrow moves the cursor
-# alone, Shift+Arrow ranges from the anchor.
-# "cursor.up" = "Ctrl+Up"
-# "cursor.down" = "Ctrl+Down"
-# "cursor.left" = "Ctrl+Left"
-# "cursor.right" = "Ctrl+Right"
+# like other file managers: arrows move and select, Ctrl+Arrow (or
+# Ctrl+Alt+Arrow) moves the cursor alone, Shift+Arrow ranges from the anchor.
+# "cursor.up" = ["Ctrl+Up", "Ctrl+Alt+Up"]
+# "cursor.down" = ["Ctrl+Down", "Ctrl+Alt+Down"]
+# "cursor.left" = ["Ctrl+Left", "Ctrl+Alt+Left"]
+# "cursor.right" = ["Ctrl+Right", "Ctrl+Alt+Right"]
 # "select.extend.up" = "Shift+Up"
 # "select.extend.down" = "Shift+Down"
 # "select.extend.left" = "Shift+Left"
@@ -316,7 +316,7 @@
 [bindings.normal]
 # Deep Drake: in the file view every move takes the cursor alone (the marks
 # stay; Space marks), Shift edits a bulk range at its edges, Ctrl+Shift shrinks
-# it, Ctrl+Arrow moves between regions, Ctrl+J/K alias Down/Up. Letters are
+# it, Ctrl+Arrow (or Ctrl+Alt+Arrow) moves between regions, Ctrl+J/K alias Down/Up. Letters are
 # no type-ahead here: h/j/k/l are the arrows, Shift+H/J/K/L grow the bulk,
 # Ctrl+Shift+H/J/K/L shrink it, / searches (n / Shift+N: next / previous match).
 # "cursor.up" = ["Up", "k"]
@@ -351,10 +351,10 @@
 # "nav.back" = ["BackSpace"]
 # "nav.forward" = []
 # "nav.up" = []
-# "region.up" = ["Ctrl+Up"]
-# "region.down" = ["Ctrl+Down"]
-# "region.left" = ["Ctrl+Left"]
-# "region.right" = ["Ctrl+Right"]
+# "region.up" = ["Ctrl+Up", "Ctrl+Alt+Up"]
+# "region.down" = ["Ctrl+Down", "Ctrl+Alt+Down"]
+# "region.left" = ["Ctrl+Left", "Ctrl+Alt+Left"]
+# "region.right" = ["Ctrl+Right", "Ctrl+Alt+Right"]
 # "arrow.down" = ["Ctrl+J"]
 # "arrow.up" = ["Ctrl+K"]
 # Left/Right are h/l here; Ctrl+Shift+J/K shrink the bulk instead.

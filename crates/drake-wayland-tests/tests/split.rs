@@ -1006,6 +1006,30 @@ fn split_moving_the_primarys_only_tab_right_merges_the_panes() {
     });
 }
 
+/// In Deep Drake `Ctrl+Alt+Arrow` moves between regions as `Ctrl+Arrow`
+/// does: right from the left pane is the right pane, and back.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_ctrl_alt_arrows_move_between_panes() {
+    session("split_ctrl_alt", "normal", |b| {
+        let a = b.run.a.clone();
+        b.run.goto(&a)?;
+        b.focus_file_view()?;
+        chord(&["ctrl"], "p")?;
+        b.settle("split, the secondary focused", |b| {
+            Ok(focused(b)? == "Secondary")
+        })?;
+        chord(&["ctrl", "alt"], "Left")?;
+        b.settle("Ctrl+Alt+Left lands in the primary", |b| {
+            Ok(focused(b)? == "Primary" && b.key("focus_region")? == "file-view")
+        })?;
+        chord(&["ctrl", "alt"], "Right")?;
+        b.settle("Ctrl+Alt+Right lands in the secondary", |b| {
+            Ok(focused(b)? == "Secondary" && b.key("focus_region")? == "file-view-secondary")
+        })
+    });
+}
+
 /// The panes' fold state: whether split, the secondary folded, the fold
 /// steps so far, and the widths the decision reads.
 fn fold_state(b: &mut Bindings) -> Result<(bool, bool, Vec<String>, i64, i64)> {

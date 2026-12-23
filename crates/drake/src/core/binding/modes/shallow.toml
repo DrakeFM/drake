@@ -3,11 +3,12 @@
 # `drake.toml` the same section is `[bindings.shallow]`.
 
 # Like other file managers: arrows move and select (the shared `move.*`),
-# Ctrl+Arrow moves the cursor alone, Shift+Arrow ranges from the anchor.
-"cursor.up" = "Ctrl+Up"
-"cursor.down" = "Ctrl+Down"
-"cursor.left" = "Ctrl+Left"
-"cursor.right" = "Ctrl+Right"
+# Ctrl+Arrow (or Ctrl+Alt+Arrow) moves the cursor alone, Shift+Arrow ranges
+# from the anchor.
+"cursor.up" = ["Ctrl+Up", "Ctrl+Alt+Up"]
+"cursor.down" = ["Ctrl+Down", "Ctrl+Alt+Down"]
+"cursor.left" = ["Ctrl+Left", "Ctrl+Alt+Left"]
+"cursor.right" = ["Ctrl+Right", "Ctrl+Alt+Right"]
 "select.extend.up" = "Shift+Up"
 "select.extend.down" = "Shift+Down"
 "select.extend.left" = "Shift+Left"
