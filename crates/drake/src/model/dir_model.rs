@@ -40,6 +40,9 @@ mod imp {
         pub load_touched: RefCell<std::collections::HashSet<PathBuf>>,
         pub link_queue: RefCell<std::collections::VecDeque<FileEntry>>,
         pub link_busy: Cell<bool>,
+        /// The last rename onto a listed name, `(from, onto)`, while it may
+        /// still be the first half of an exchange.
+        pub renamed_onto: RefCell<Option<(PathBuf, PathBuf)>>,
     }
 
     #[glib::object_subclass]
@@ -151,6 +154,7 @@ impl DirModel {
         self.cancel_running();
         imp.loaded.set(false);
         imp.load_touched.borrow_mut().clear();
+        imp.renamed_onto.replace(None);
         *imp.current_path.borrow_mut() = path.to_path_buf();
         imp.flat.set(flat);
         imp.hits.set(false);
@@ -989,6 +993,7 @@ impl DirModel {
 
     pub fn apply_created(&self, path: &Path) -> bool {
         let imp = self.imp();
+        imp.renamed_onto.replace(None);
         if !imp.loaded.get() {
             imp.load_touched.borrow_mut().insert(path.to_path_buf());
         }
@@ -1115,6 +1120,7 @@ impl DirModel {
 
     pub fn apply_deleted(&self, path: &Path) -> bool {
         let imp = self.imp();
+        imp.renamed_onto.replace(None);
         if !imp.loaded.get() {
             imp.load_touched.borrow_mut().insert(path.to_path_buf());
         }
@@ -1323,8 +1329,21 @@ impl DirModel {
         }
         imp.delta_generation
             .set(imp.delta_generation.get().wrapping_add(1));
+        let first_half = imp.renamed_onto.take();
+        if exchange_second_half(first_half.as_ref(), old, new) {
+            tracing::debug!(
+                a = %old.display(),
+                b = %new.display(),
+                "dir_model: rename exchange, both names stay"
+            );
+            self.apply_changed(old);
+            self.apply_created(new);
+            return true;
+        }
         if self.index_of(new).is_some() {
             self.apply_deleted(old);
+            imp.renamed_onto
+                .replace(Some((old.to_path_buf(), new.to_path_buf())));
             return self.apply_changed(new);
         }
         let Some(pos) = self.index_of(old) else {
@@ -1900,10 +1919,45 @@ fn private_scratch_dir(base: &Path) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// Whether the rename `old` → `new` is the second half of an exchange
+/// (`RENAME_EXCHANGE`) whose first half was `first`.
+///
+/// An exchange swaps two names and reaches the watcher as two renames, the
+/// second the exact reverse of the first: `a` → `b` onto a listed `b`, then
+/// `b` → `a`. Both names exist afterwards. Taken alone, the second rename
+/// would move `b`'s row to `a`, and the name that stays would leave the list.
+fn exchange_second_half(first: Option<&(PathBuf, PathBuf)>, old: &Path, new: &Path) -> bool {
+    first.is_some_and(|(from, onto)| onto == old && from == new)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn only_the_exact_reverse_of_a_rename_onto_a_listed_name_is_an_exchange() {
+        let (a, b, c) = (
+            Path::new("/d/.a.part"),
+            Path::new("/d/b"),
+            Path::new("/d/c"),
+        );
+        let first = (a.to_path_buf(), b.to_path_buf());
+        assert!(exchange_second_half(Some(&first), b, a));
+        assert!(!exchange_second_half(None, b, a), "a plain rename");
+        assert!(
+            !exchange_second_half(Some(&first), a, b),
+            "the same rename again"
+        );
+        assert!(
+            !exchange_second_half(Some(&first), b, c),
+            "onward to a third name"
+        );
+        assert!(
+            !exchange_second_half(Some(&first), c, a),
+            "another name back"
+        );
+    }
 
     fn cached_png(dir: &Path, name: &str, w: u32, h: u32, depth: png::BitDepth) -> PathBuf {
         let path = dir.join(name);
