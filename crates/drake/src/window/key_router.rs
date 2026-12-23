@@ -375,9 +375,7 @@ impl DrakeWindow {
                     .is_some_and(|p| p.widget().is_visible() && p.can_find())),
             #[cfg(not(feature = "preview-rich"))]
             "find" | "preview.theater" => Unavailable,
-            "copy" | "cut" | "paste" => yes(not_text
-                && (name(hit) != "copy" || self.focus_widget_class() != WidgetClass::Document)
-                && self.clipboard_key_applies(name(hit))),
+            "copy" | "cut" | "paste" => yes(not_text && self.clipboard_key_applies(name(hit))),
             "search.next" | "search.previous" => {
                 yes(DRAKE.scope_def(hit.scope).name == "search-line" || self.search_term_active())
             }

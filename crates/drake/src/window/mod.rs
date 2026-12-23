@@ -7225,18 +7225,15 @@ impl DrakeWindow {
     }
 
     /// Whether Ctrl+C, Ctrl+X or Ctrl+V (`action`) means something where
-    /// focus is: a pane's file list acts on its marks or folder; the strip
-    /// and the column headers own nothing to copy; the sidebar copies and
-    /// takes pastes on a folder place only and never cuts.
+    /// focus is. Two regions own something for these keys: a pane's file
+    /// list (its marks or cursor row, its folder) and a sidebar folder place
+    /// (that folder, which takes no cut). Every other region owns nothing
+    /// for them, so the keys never reach the pane behind it.
     pub(crate) fn clipboard_key_applies(&self, action: &str) -> bool {
-        if self.focus_in_strip() || self.focus_is_in_headers() {
-            return false;
+        if let Some(place) = self.focused_sidebar_place() {
+            return matches!(place, tabs::SidebarPlace::Folder(_)) && action != "cut";
         }
-        match self.focused_sidebar_place() {
-            Some(tabs::SidebarPlace::Folder(_)) => action != "cut",
-            Some(tabs::SidebarPlace::Other) => false,
-            None => true,
-        }
+        self.focus_is_in_file_view() && !self.focus_is_in_headers()
     }
 
     fn write_system_clipboard(&self, kind: crate::core::ClipKind, paths: Vec<std::path::PathBuf>) {

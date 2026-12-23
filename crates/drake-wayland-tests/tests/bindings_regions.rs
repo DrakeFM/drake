@@ -887,6 +887,163 @@ fn preview_region() {
     });
 }
 
+/// The pane's state the clipboard keys could reach from another region:
+/// the clipboard, the three actions' counts, the marks and folder `A`.
+struct PaneClipboard {
+    clipboard: Value,
+    marks: Vec<String>,
+    copy: i64,
+    cut: i64,
+    paste: i64,
+}
+
+impl PaneClipboard {
+    fn read(b: &mut Bindings) -> Result<Self> {
+        Ok(PaneClipboard {
+            clipboard: b.run.inspect()?["snapshot"]["clipboard"].clone(),
+            marks: selected(&mut b.run)?,
+            copy: b.acted("copy")?,
+            cut: b.acted("cut")?,
+            paste: b.acted("paste")?,
+        })
+    }
+
+    /// Fails when anything of the pane moved since `self` was read.
+    fn unchanged(&self, b: &mut Bindings, place: &str) -> Result<()> {
+        let now = PaneClipboard::read(b)?;
+        require(now.copy == self.copy, format!("Ctrl+C in {place} copied"))?;
+        require(now.cut == self.cut, format!("Ctrl+X in {place} cut"))?;
+        require(now.paste == self.paste, format!("Ctrl+V in {place} pasted"))?;
+        require(
+            now.clipboard == self.clipboard,
+            format!("the clipboard changed in {place}: {}", now.clipboard),
+        )?;
+        require(
+            !b.run.a.join("B-only.txt").exists(),
+            format!("Ctrl+V in {place} pasted into the pane's folder"),
+        )?;
+        require(
+            now.marks == self.marks,
+            format!("the marks changed in {place}"),
+        )
+    }
+}
+
+/// A pane with marks and a file on the clipboard: `B-only.txt` copied from
+/// `B`, then all of `A` marked with the cursor on `notes.md`.
+fn pane_with_marks(b: &mut Bindings) -> Result<PaneClipboard> {
+    b.focus_window()?;
+    let other = b.run.b.clone();
+    b.run.goto(&other)?;
+    b.focus_file_view()?;
+    search_jump(b, "B-only")?;
+    b.settle("cursor on B-only.txt", |b| b.cursor_on("B-only.txt"))?;
+    chord(&["ctrl"], "c")?;
+    let copied = path_text(&other.join("B-only.txt"));
+    b.settle("B-only.txt is copied", |b| {
+        Ok(b.run.inspect()?["snapshot"]["clipboard"]["paths"][0] == copied.as_str())
+    })?;
+    let a = b.run.a.clone();
+    b.run.goto(&a)?;
+    b.focus_file_view()?;
+    notes_fixture(b)?;
+    search_jump(b, "notes")?;
+    b.settle("cursor on notes.md", |b| b.cursor_on("notes.md"))?;
+    chord(&["ctrl"], "a")?;
+    b.settle(
+        "the pane has marks",
+        |b| Ok(selected(&mut b.run)?.len() > 1),
+    )?;
+    PaneClipboard::read(b)
+}
+
+/// Ctrl+C, Ctrl+X and Ctrl+V where focus is, then a moment for any of them
+/// to land.
+fn clipboard_keys(keys: &[&str]) -> Result<()> {
+    for key in keys {
+        chord(&["ctrl"], key)?;
+    }
+    pause(0.6);
+    Ok(())
+}
+
+/// Keys go only to the region that has focus: the header's buttons own
+/// nothing for the clipboard keys, so the pane's marks and folder behind
+/// them stay untouched.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn region_clipboard_header() {
+    session("region_clipboard_header", MODE, |b| {
+        let before = pane_with_marks(b)?;
+        chord(&["ctrl"], "Up")?;
+        b.settle("a header button focused", |b| {
+            let s = b.state()?;
+            Ok(s["focus_region"] == "header" && s["widget"] == "Button")
+        })?;
+        clipboard_keys(&["c", "x", "v"])?;
+        before.unchanged(b, "the header")?;
+        // The file list keeps the keys, an empty one included.
+        let empty = b.run.root.join("empty");
+        fs::create_dir(&empty)?;
+        b.run.goto_with(&empty, true, true)?;
+        b.focus_file_view()?;
+        chord(&["ctrl"], "v")?;
+        b.settle("Ctrl+V in an empty file list pastes", |_| {
+            Ok(empty.join("B-only.txt").exists())
+        })?;
+        b.run.record("region-clipboard-header", json!({"ok": true}))
+    });
+}
+
+/// A preview toolbar control owns nothing for the clipboard keys.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn region_clipboard_preview_toolbar() {
+    session("region_clipboard_preview_toolbar", MODE, |b| {
+        if !preview_rich(b, "region_clipboard_preview_toolbar")? {
+            return Ok(());
+        }
+        let before = pane_with_marks(b)?;
+        ensure_preview(b)?;
+        pause(1.5); // the Markdown renders into its WebView
+        chord(&["ctrl"], "Right")?;
+        b.settle("a preview toolbar control focused", |b| {
+            let s = b.state()?;
+            Ok(s["scope"] == "preview" && s["widget"] == "Button")
+        })?;
+        clipboard_keys(&["c", "x", "v"])?;
+        before.unchanged(b, "the preview toolbar")?;
+        b.run
+            .record("region-clipboard-preview-toolbar", json!({"ok": true}))
+    });
+}
+
+/// In a preview document Ctrl+C copies the selected text; Ctrl+X and
+/// Ctrl+V do nothing, and none of the three reaches the pane.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn region_clipboard_preview_document() {
+    session("region_clipboard_preview_document", MODE, |b| {
+        if !preview_rich(b, "region_clipboard_preview_document")? {
+            return Ok(());
+        }
+        let before = pane_with_marks(b)?;
+        ensure_preview(b)?;
+        pause(1.5); // the Markdown renders into its WebView
+        into_document(b)?;
+        clipboard_keys(&["x", "v"])?;
+        before.unchanged(b, "the preview document")?;
+        let text0 = b.acted("copy.selection")?;
+        chord(&["ctrl"], "c")?;
+        b.settle("Ctrl+C copies the document's text", |b| {
+            Ok(b.acted("copy.selection")? == text0 + 1)
+        })?;
+        before.unchanged(b, "the preview document")?;
+        b.run
+            .record("region-clipboard-preview-document", json!({"ok": true}))
+    });
+}
+
 fn sidebar_row(b: &mut Bindings) -> Result<i64> {
     Ok(b.key("sidebar_row")?.as_i64().unwrap_or(-1))
 }
