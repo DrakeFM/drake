@@ -15,11 +15,24 @@ mod imp {
     use gtk4::prelude::*;
     use gtk4::subclass::prelude::*;
 
-    #[derive(Default)]
     pub struct WidthProbe {
         pub width: Cell<i32>,
+        /// A natural width the probe asks for instead of its child's, with
+        /// no minimum: `-1` asks for the child's.
+        pub natural: Cell<i32>,
         pub on_change: RefCell<Option<WidthListener>>,
         pub on_allocating: RefCell<Option<AllocatingListener>>,
+    }
+
+    impl Default for WidthProbe {
+        fn default() -> Self {
+            Self {
+                width: Cell::new(0),
+                natural: Cell::new(-1),
+                on_change: RefCell::default(),
+                on_allocating: RefCell::default(),
+            }
+        }
     }
 
     #[glib::object_subclass]
@@ -40,6 +53,10 @@ mod imp {
     // GTK skips `size_allocate` when a layout manager is installed.
     impl WidgetImpl for WidthProbe {
         fn measure(&self, orientation: gtk4::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
+            let natural = self.natural.get();
+            if orientation == gtk4::Orientation::Horizontal && natural >= 0 {
+                return (0, natural, -1, -1);
+            }
             match self.obj().first_child() {
                 Some(child) => child.measure(orientation, for_size),
                 None => (0, 0, -1, -1),
@@ -95,6 +112,19 @@ impl WidthProbe {
 
     pub fn last_width(&self) -> i32 {
         self.imp().width.get()
+    }
+
+    /// Asks for `width` as the probe's natural width with no minimum, so a
+    /// container may give it less when space runs short. `-1` asks for the
+    /// child's sizes again.
+    pub fn set_natural_width(&self, width: i32) {
+        if self.imp().natural.replace(width) != width {
+            self.queue_resize();
+        }
+    }
+
+    pub fn natural_width(&self) -> i32 {
+        self.imp().natural.get()
     }
 
     /// `f(old, new)` runs before the child is allocated at a changed width.

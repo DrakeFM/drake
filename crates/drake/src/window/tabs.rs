@@ -205,9 +205,14 @@ fn size_strip_for(pane: &Rc<Pane>, delta: i32) {
         }
         (MAX_PX, 0)
     };
-    if rest_widget.width_request() != rest {
-        tracing::debug!(pane = ?pane.role, ?shared, count, tab, rest, "tabs: strip widths set");
-        rest_widget.set_size_request(rest, -1);
+    // The empty end asks for its width as a natural width only: as a
+    // minimum it would hold the pane at the width the strip was laid out
+    // for, and a split divider could not narrow it.
+    if let Some(probe) = rest_widget.downcast_ref::<super::width_probe::WidthProbe>() {
+        if probe.natural_width() != rest {
+            tracing::debug!(pane = ?pane.role, ?shared, count, tab, rest, "tabs: strip widths set");
+            probe.set_natural_width(rest);
+        }
     }
     let narrow = tab < NARROW_PX;
     let active = pane.active();
@@ -1016,6 +1021,9 @@ impl DrakeWindow {
         let label = gtk4::Label::new(None);
         label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         label.set_single_line_mode(true);
+        // A one-character natural width: a tab takes its share from the
+        // strip's layout, never its folder name's length.
+        label.set_max_width_chars(1);
         label.set_hexpand(true);
         label.set_xalign(0.0);
         entry.append(&label);

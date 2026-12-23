@@ -1092,6 +1092,61 @@ fn split_ctrl_p_keeps_the_sidebar_and_starts_at_its_share() {
     });
 }
 
+/// After a merge by `Alt+Shift+Right`, `Ctrl+P` gives the returning
+/// secondary its share: the primary's strip, laid out at the full width,
+/// does not hold the primary at that width, in the first painted frame or
+/// later.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_after_a_merge_ctrl_p_gives_the_secondary_its_share() {
+    session("split_merge_share", "normal", |b| {
+        let a = b.run.a.clone();
+        b.run.set_window_size(1600, 800)?;
+        b.run.goto(&a)?;
+        b.focus_file_view()?;
+        chord(&["ctrl"], "p")?;
+        b.settle("split", split)?;
+        for _ in 0..2 {
+            chord(&["ctrl"], "t")?;
+        }
+        b.settle("three tabs in the secondary", |b| {
+            Ok(ids(&panes(b)?, "secondary").len() == 3)
+        })?;
+        chord(&["shift"], "F6")?;
+        b.settle("focus in the primary", |b| Ok(focused(b)? == "Primary"))?;
+        chord(&["alt", "shift"], "Right")?;
+        b.settle("the panes merge", |b| Ok(!split(b)?))?;
+        pause(1.0);
+        let before = panes(b)?["layout_frame_count"].as_u64().unwrap_or(0);
+        chord(&["ctrl"], "p")?;
+        b.settle("the secondary comes back with its tabs", |b| {
+            Ok(ids(&panes(b)?, "secondary").len() == 3)
+        })?;
+        pause(1.5);
+        let p = settle_widgets(b, "after Ctrl+P")?;
+        let frames: Vec<&Value> = p["layout_frames"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|f| f["n"].as_u64() > Some(before) && f["secondary"].as_i64() > Some(0))
+            .collect();
+        b.run
+            .record("share-frames", json!({"frames": frames, "panes": p}))?;
+        let share = |f: &Value| {
+            let (left, right) = (
+                f["primary"].as_i64().unwrap_or(0),
+                f["secondary"].as_i64().unwrap_or(0),
+            );
+            (left - right).abs() <= (left + right) / 20
+        };
+        require(!frames.is_empty(), "frames show the secondary")?;
+        require(
+            frames.iter().all(|f| share(f)),
+            format!("every frame splits at the share: {frames:?}"),
+        )
+    });
+}
+
 /// The panes' fold state: whether split, the secondary folded, the fold
 /// steps so far, and the widths the decision reads.
 fn fold_state(b: &mut Bindings) -> Result<(bool, bool, Vec<String>, i64, i64)> {
