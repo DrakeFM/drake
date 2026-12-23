@@ -1149,6 +1149,7 @@ impl DrakeWindow {
                         git_sha,
                         semver,
                         protocol,
+                        ..
                     }) => {
                         if protocol != crate::core::ipc::DAEMON_PROTOCOL {
                             tracing::warn!(

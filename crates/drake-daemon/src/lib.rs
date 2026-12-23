@@ -40,6 +40,10 @@ impl Default for DaemonState {
 }
 
 impl DaemonState {
+    pub fn stopping(&self) -> bool {
+        false
+    }
+
     pub fn new() -> Self {
         Self {
             windows: Mutex::new(vec![]),
@@ -228,6 +232,53 @@ async fn read_request(
     String::from_utf8(line).map_err(|_| RequestRead::Failed)
 }
 
+/// A client's one request line and the descriptors passed with its first
+/// bytes. A line that carries descriptors may be up to `adopt_limit` bytes,
+/// any other up to `limit`.
+async fn read_request_with_fds(
+    stream: &mut tokio::net::UnixStream,
+    limit: usize,
+    adopt_limit: usize,
+    deadline: std::time::Duration,
+) -> Result<(String, Vec<std::os::fd::OwnedFd>), RequestRead> {
+    let read = async {
+        let mut first = vec![0u8; 64 * 1024];
+        let (n, fds) = drake_core::ipc::recv_with_fds(&*stream, &mut first)
+            .await
+            .map_err(|_| RequestRead::Failed)?;
+        if n == 0 {
+            return Err(RequestRead::Failed);
+        }
+        first.truncate(n);
+        let limit = if fds.is_empty() { limit } else { adopt_limit };
+        if first.contains(&b'\n') || first.len() > limit {
+            return finish_line(first, limit).map(|line| (line, fds));
+        }
+        let rest = read_request(&mut *stream, limit - first.len(), deadline).await;
+        match rest {
+            Ok(rest) => {
+                first.extend_from_slice(rest.as_bytes());
+                finish_line(first, limit).map(|line| (line, fds))
+            }
+            Err(RequestRead::TooLong) => Err(RequestRead::TooLong),
+            Err(RequestRead::Failed) => Err(RequestRead::Failed),
+        }
+    };
+    tokio::time::timeout(deadline, read)
+        .await
+        .map_err(|_| RequestRead::Failed)?
+}
+
+fn finish_line(mut bytes: Vec<u8>, limit: usize) -> Result<String, RequestRead> {
+    if let Some(end) = bytes.iter().position(|&b| b == b'\n') {
+        bytes.truncate(end + 1);
+    }
+    if bytes.len() > limit {
+        return Err(RequestRead::TooLong);
+    }
+    String::from_utf8(bytes).map_err(|_| RequestRead::Failed)
+}
+
 pub async fn serve_socket(state: Arc<DaemonState>) {
     use tokio::io::AsyncWriteExt;
     use tokio::net::UnixListener;
@@ -259,28 +310,29 @@ pub async fn serve_socket(state: Arc<DaemonState>) {
         let state = state.clone();
 
         tokio::spawn(async move {
-            let (read_half, mut write_half) = stream.into_split();
-            let line = match read_request(
-                read_half,
+            let mut stream = stream;
+            let (line, fds) = match read_request_with_fds(
+                &mut stream,
                 drake_core::tuning::daemon::REQUEST_BYTES,
+                drake_core::tuning::daemon::ADOPT_BYTES,
                 drake_core::tuning::daemon::REQUEST_READ,
             )
             .await
             {
-                Ok(line) => line,
+                Ok(read) => read,
                 Err(RequestRead::TooLong) => {
                     let s = serde_json::to_string(&DaemonReply::err("request too long"))
                         .unwrap_or_default();
-                    let _ = write_half.write_all(format!("{s}\n").as_bytes()).await;
+                    let _ = stream.write_all(format!("{s}\n").as_bytes()).await;
                     return;
                 }
                 Err(RequestRead::Failed) => return,
             };
 
-            let reply = reply_for(line.trim(), &state).await;
+            let reply = reply_for(line.trim(), &state, fds).await;
 
             let s = serde_json::to_string(&reply).unwrap_or_default();
-            let _ = write_half.write_all(format!("{s}\n").as_bytes()).await;
+            let _ = stream.write_all(format!("{s}\n").as_bytes()).await;
         });
     }
 }
@@ -319,29 +371,60 @@ async fn check_sibling_protocol(exe: &std::path::Path) -> Result<(), String> {
     }
 }
 
-async fn reply_for(line: &str, state: &DaemonState) -> DaemonReply {
-    match serde_json::from_str::<Request>(line) {
+/// Descriptors passed with any request but `AdoptJob` close when they drop.
+async fn reply_for(line: &str, state: &DaemonState, fds: Vec<std::os::fd::OwnedFd>) -> DaemonReply {
+    let request = serde_json::from_str::<Request>(line);
+    if !fds.is_empty()
+        && !matches!(
+            request,
+            Ok(Request {
+                cmd: WireCmd::AdoptJob { .. },
+                ..
+            })
+        )
+    {
+        tracing::warn!(
+            target: "draked::jobs",
+            fds = fds.len(),
+            "descriptors passed with a request that is no hand-over; closed"
+        );
+    }
+    match request {
         Err(e) => DaemonReply::err(format!("parse error: {e}")),
         Ok(Request {
             cmd: WireCmd::Hello,
             ..
-        }) => dispatch(WireCmd::Hello, state).await,
+        }) => dispatch(WireCmd::Hello, state, Vec::new()).await,
         Ok(Request { protocol, .. }) if protocol != DAEMON_PROTOCOL => DaemonReply::err(format!(
             "protocol mismatch: client speaks {protocol}, draked speaks {DAEMON_PROTOCOL}; \
              install matching builds (`cargo xtask install-daemon`)"
         )),
-        Ok(Request { cmd, .. }) => dispatch(cmd, state).await,
+        Ok(Request { cmd, .. }) => dispatch(cmd, state, fds).await,
     }
 }
 
-async fn dispatch(cmd: WireCmd, state: &DaemonState) -> DaemonReply {
+async fn dispatch(
+    cmd: WireCmd,
+    state: &DaemonState,
+    fds: Vec<std::os::fd::OwnedFd>,
+) -> DaemonReply {
     use drake_core::command::Command;
     match cmd {
         WireCmd::Hello => DaemonReply::Hello {
             git_sha: drake_core::version::GIT_SHA.to_string(),
             semver: drake_core::version::SEMVER.to_string(),
             protocol: DAEMON_PROTOCOL,
+            helper_abi: drake_fsio::HELPER_ABI.to_string(),
+            stopping: state.stopping(),
         },
+
+        WireCmd::AdoptJob { job, .. } => {
+            drop(fds);
+            tracing::warn!(target: "draked::jobs", %job, "hand-over refused: draked holds no jobs yet; descriptors closed");
+            DaemonReply::err("draked does not adopt jobs")
+        }
+        WireCmd::ListHeldJobs => DaemonReply::HeldJobs { jobs: Vec::new() },
+        WireCmd::CancelHeldJob { id } => DaemonReply::err(format!("draked holds no job {id}")),
 
         WireCmd::ListWindows => DaemonReply::Windows {
             windows: state.list().await,
@@ -517,11 +600,12 @@ mod tests {
         let state = DaemonState::new();
         let current = format!(r#"{{"protocol":{DAEMON_PROTOCOL},"cmd":"ListWindows"}}"#);
         assert!(matches!(
-            block(reply_for(&current, &state)),
+            block(reply_for(&current, &state, Vec::new())),
             DaemonReply::Windows { .. }
         ));
         let unversioned = r#"{"cmd":"ListWindows"}"#;
-        let DaemonReply::Error { message } = block(reply_for(unversioned, &state)) else {
+        let DaemonReply::Error { message } = block(reply_for(unversioned, &state, Vec::new()))
+        else {
             panic!()
         };
         assert!(
@@ -533,7 +617,7 @@ mod tests {
             DAEMON_PROTOCOL + 1
         );
         assert!(matches!(
-            block(reply_for(&future, &state)),
+            block(reply_for(&future, &state, Vec::new())),
             DaemonReply::Error { .. }
         ));
     }
@@ -541,7 +625,8 @@ mod tests {
     #[test]
     fn hello_answers_any_protocol_and_reports_its_own() {
         let state = DaemonState::new();
-        let DaemonReply::Hello { protocol, .. } = block(reply_for(r#"{"cmd":"Hello"}"#, &state))
+        let DaemonReply::Hello { protocol, .. } =
+            block(reply_for(r#"{"cmd":"Hello"}"#, &state, Vec::new()))
         else {
             panic!()
         };
@@ -609,12 +694,12 @@ mod tests {
         let id = block(state.register(10, 7, dir.join("w.sock"), None));
         let undo =
             format!(r#"{{"protocol":{DAEMON_PROTOCOL},"cmd":"Cmd","command":{{"op":"undo"}}}}"#);
-        let reply = block(reply_for(&undo, &state));
+        let reply = block(reply_for(&undo, &state, Vec::new()));
         assert!(matches!(reply, DaemonReply::Error { .. }), "{reply:?}");
         let trash = format!(
             r#"{{"protocol":{DAEMON_PROTOCOL},"cmd":"Cmd","command":{{"op":"trash","paths":["/x"]}}}}"#
         );
-        let reply = block(reply_for(&trash, &state));
+        let reply = block(reply_for(&trash, &state, Vec::new()));
         let DaemonReply::Cmd {
             result: CommandResult::Error { message },
         } = reply
@@ -870,6 +955,42 @@ mod tests {
             kept, 0,
             "tokens nobody waits for stay for the process lifetime"
         );
+    }
+
+    /// Descriptors passed with a request that is no hand-over close once
+    /// the request is answered: the pipe they name sees its end.
+    #[test]
+    fn descriptors_with_another_request_are_closed() {
+        use std::io::Read;
+        let (mut read_end, write_end) = std::io::pipe().expect("pipe");
+        let state = DaemonState::new();
+        let reply = block(async {
+            let (client, mut server) = tokio::net::UnixStream::pair().expect("pair");
+            let line = format!("{{\"protocol\":{DAEMON_PROTOCOL},\"cmd\":\"ListWindows\"}}\n");
+            let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut control = rustix::net::SendAncillaryBuffer::new(&mut space);
+            let fds = [std::os::fd::AsFd::as_fd(&write_end)];
+            assert!(control.push(rustix::net::SendAncillaryMessage::ScmRights(&fds)));
+            rustix::net::sendmsg(
+                &client,
+                &[std::io::IoSlice::new(line.as_bytes())],
+                &mut control,
+                rustix::net::SendFlags::empty(),
+            )
+            .expect("sendmsg");
+            let (line, fds) =
+                read_request_with_fds(&mut server, 64, 1024, std::time::Duration::from_secs(1))
+                    .await
+                    .expect("read");
+            assert_eq!(fds.len(), 1, "the descriptor arrived");
+            reply_for(line.trim(), &state, fds).await
+        });
+        assert!(matches!(reply, DaemonReply::Windows { .. }), "{reply:?}");
+        drop(write_end);
+        let mut rest = Vec::new();
+        read_end
+            .read_to_end(&mut rest)
+            .expect("the passed copy was closed, so the pipe ends");
     }
 
     #[test]

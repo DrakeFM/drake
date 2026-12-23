@@ -474,6 +474,9 @@ name = "drake-daemon"
 version = "0.1.0"
 dependencies = [
  "drake-core",
+ "drake-fsio",
+ "rustix",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

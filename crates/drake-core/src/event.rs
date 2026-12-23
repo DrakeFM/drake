@@ -142,6 +142,9 @@ pub enum JobResult {
         #[serde(default, skip_serializing_if = "is_false")]
         no_trash: bool,
     },
+    /// The last window closed and draked took the running job over; it
+    /// finishes there, outside this process's history.
+    HandedOver,
 }
 
 impl JobResult {
