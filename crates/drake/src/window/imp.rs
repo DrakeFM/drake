@@ -207,6 +207,8 @@ pub struct DrakeWindow {
     pub close_prompt_open: Cell<bool>,
     /// A close with jobs waits for its plan (draked's hello).
     pub close_planning: Cell<bool>,
+    /// `close_window` requests waiting for that plan to close the window or ask.
+    pub close_replies: RefCell<Vec<tokio::sync::oneshot::Sender<crate::core::CommandResult>>>,
     pub outside_commit_watcher: RefCell<Option<gtk4::GestureClick>>,
     pub last_was_perm_delete: Cell<bool>,
     pub cut_paste_jobs: RefCell<std::collections::HashSet<uuid::Uuid>>,
@@ -336,6 +338,7 @@ impl Default for DrakeWindow {
             force_close: Cell::new(false),
             close_prompt_open: Cell::new(false),
             close_planning: Cell::new(false),
+            close_replies: RefCell::new(Vec::new()),
             outside_commit_watcher: RefCell::new(None),
             last_was_perm_delete: Cell::new(false),
             cut_paste_jobs: RefCell::new(std::collections::HashSet::new()),

@@ -493,6 +493,14 @@ pub fn msg_close_jobs_stuck(n: usize) -> String {
     )
 }
 pub const LBL_CLOSE_CANCEL_JOBS: &str = "Close & cancel jobs";
+pub fn msg_close_asks(n: usize) -> String {
+    let what = if n == 1 {
+        "a file operation is still running".to_string()
+    } else {
+        format!("{n} file operations are still running")
+    };
+    format!("the window stays open: {what}; it asks whether to cancel")
+}
 
 pub fn msg_recovery_completed(n: usize) -> String {
     if n == 1 {

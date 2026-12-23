@@ -1226,7 +1226,12 @@ impl DrakeWindow {
                     }
                     Command::CloseWindow { .. } => {
                         win.close();
-                        CommandResult::Ok
+                        let Some(result) = win.close_outcome() else {
+                            // Answered once the close plan closed the window or asked.
+                            win.imp().close_replies.borrow_mut().push(reply);
+                            continue;
+                        };
+                        result
                     }
                     Command::Action {
                         window_id,
@@ -7503,6 +7508,51 @@ impl DrakeWindow {
             .present(self);
     }
 
+    /// What a close request led to: closed, or asking whether to cancel the
+    /// running jobs; `None` while the close plan waits for draked.
+    fn close_outcome(&self) -> Option<CommandResult> {
+        let imp = self.imp();
+        if imp.closed.get() {
+            return Some(CommandResult::Ok);
+        }
+        if imp.close_planning.get() {
+            return None;
+        }
+        let jobs = self.core().borrow().jobs.len();
+        let result = if imp.close_prompt_open.get() {
+            CommandResult::error(strings::msg_close_asks(jobs))
+        } else {
+            tracing::warn!(
+                window_id = self.window_id(),
+                jobs,
+                "close: request answered while the window is open, neither closing nor asking"
+            );
+            CommandResult::error("the window did not close")
+        };
+        Some(result)
+    }
+
+    /// Answers the `close_window` requests that waited for the close plan.
+    fn answer_close_replies(&self) {
+        let waiting = std::mem::take(&mut *self.imp().close_replies.borrow_mut());
+        if waiting.is_empty() {
+            return;
+        }
+        let Some(result) = self.close_outcome() else {
+            *self.imp().close_replies.borrow_mut() = waiting;
+            return;
+        };
+        tracing::debug!(
+            window_id = self.window_id(),
+            n = waiting.len(),
+            ?result,
+            "close: answering close requests"
+        );
+        for reply in waiting {
+            let _ = reply.send(result.clone());
+        }
+    }
+
     /// Other open windows of this process.
     fn windows_left(&self) -> usize {
         self.application().map_or(0, |app| {
@@ -7595,6 +7645,7 @@ impl DrakeWindow {
                 self.confirm_close_with_jobs();
             }
         }
+        self.answer_close_replies();
     }
 
     /// Closes the last window without cancelling: running capable jobs detach
@@ -8258,6 +8309,7 @@ impl DrakeWindow {
             return;
         }
         tracing::debug!(window_id = self.window_id(), "window: teardown");
+        self.answer_close_replies();
         self.key_interrupt(crate::core::binding::Interrupt::WindowDestroyed);
         let tabs = imp.panes.borrow().all_tabs();
         for tab in &tabs {

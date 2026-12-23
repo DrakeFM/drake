@@ -19,7 +19,8 @@
 //! - `daemon_killed`: SIGKILL to `draked` holding the copy; released, the
 //!   helper sees its input end and rolls back by itself.
 //! - `abi_mismatch`: `draked` links another helper ABI (simulated by
-//!   `DRAKE_TEST_HELPER_ABI`): the close asks, as without `draked`.
+//!   `DRAKE_TEST_HELPER_ABI`): the close asks, as without `draked`, and the
+//!   `close_window` routed through `draked` answers that the window stays open.
 //! - `window_killed_after_send`: Drake held right after the point of no
 //!   return (gate `handover`) and killed there with `SIGKILL`; `draked` completes the copy.
 //! - `no_daemon`: `draked` gone before the close (the window socket needs it
@@ -245,7 +246,8 @@ mod close_running {
     fn close_window(s: &mut Session) -> Result<Duration> {
         let id = s.run.window_id()?;
         let reply = s.run.command("close_window", json!({"window_id": id}))?;
-        s.run.record("close-reply", reply)?;
+        s.run.record("close-reply", reply.clone())?;
+        require(reply["result"] == "ok", format!("close reply: {reply}"))?;
         let t0 = Instant::now();
         let status = s.run.app()?.wait(secs(30))?;
         let took = t0.elapsed();
@@ -523,7 +525,7 @@ mod close_running {
             &[("DRAKE_TEST_HELPER_ABI", "another-build")],
             |s| {
                 let (_, target) = held_copy(s)?;
-                close_and_cancel(s)?;
+                close_and_cancel(s, true)?;
                 let log = log_text(&s.run, "gui");
                 require(
                     log.contains("reason=\"draked links another helper ABI\""),
@@ -563,11 +565,36 @@ mod close_running {
         let _ = fs::remove_file(&release);
     }
 
-    /// The close asks; "Close & cancel jobs" cancels and Drake exits.
-    fn close_and_cancel(s: &mut Session) -> Result<()> {
-        let window = s.run.window_id()?;
-        s.run
-            .command("close_window", json!({"window_id": window}))?;
+    /// The close asks, and its reply says so; "Close & cancel jobs" cancels
+    /// and Drake exits. `routed`: the close goes through `draked`.
+    fn close_and_cancel(s: &mut Session, routed: bool) -> Result<()> {
+        let result = if routed {
+            let reply = daemon_exchange(
+                &s.run.daemon_socket(),
+                &s.run.binary,
+                json!({"cmd": "ListWindows"}),
+            )?;
+            let windows = array(&reply["windows"], "windows")?;
+            require(windows.len() == 1, &reply)?;
+            let public = windows[0]["id"].clone();
+            let reply = daemon_exchange(
+                &s.run.daemon_socket(),
+                &s.run.binary,
+                json!({"cmd": "Cmd", "command": {"op": "close_window", "window_id": public}}),
+            )?;
+            require(reply["kind"] == "cmd", &reply)?;
+            reply["result"].clone()
+        } else {
+            let window = s.run.window_id()?;
+            s.run
+                .command("close_window", json!({"window_id": window}))?
+        };
+        s.run.record("close-reply", result.clone())?;
+        require(
+            result["result"] == "error"
+                && text(&result["message"], "message")?.contains("asks whether to cancel"),
+            format!("the close reply hides the open prompt: {result}"),
+        )?;
         wait_until("Close & cancel clicked", secs(10), || {
             match s
                 .run
@@ -597,7 +624,7 @@ mod close_running {
             let pid = daemon(s)?.pid();
             kill(pid, Signal::KILL)?;
             daemon(s)?.wait(secs(10))?;
-            close_and_cancel(s)?;
+            close_and_cancel(s, false)?;
             let log = log_text(&s.run, "gui");
             require(
                 log.contains("reason=\"draked is not running\""),
