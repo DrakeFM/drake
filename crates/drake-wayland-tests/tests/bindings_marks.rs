@@ -2422,7 +2422,8 @@ fn search_behind_popup(start: &str) {
 
         // D: a real dialog raised by something other than a key in the line. A
         // copy of many small files keeps a job running; the compositor's close
-        // request (`swaymsg kill`) makes Drake ask before abandoning it. The
+        // request (`swaymsg kill`) makes Drake ask before abandoning it, once
+        // draked is stopped (with it the last window hands the copy over). The
         // prompt stays up even if the job ends meanwhile, so the job only has to
         // be running at the request. Cancel keeps the window; the line gets
         // focus back without its term selected, so the next key extends it.
@@ -2449,6 +2450,8 @@ fn search_behind_popup(start: &str) {
                 .any(|j| j["id"] == copy.as_str()),
             "D: the copy ended before the close request",
         )?;
+        // With draked running the last window would hand the copy over.
+        b.run.stop_daemon()?;
         let pid = b.run.app_pid()?;
         swaymsg(&[&format!("[pid={pid}]"), "kill"])?;
         b.settle("D: the close prompt opened", surface_up)?;

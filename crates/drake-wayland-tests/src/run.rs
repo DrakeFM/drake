@@ -220,6 +220,22 @@ impl Run {
         })
     }
 
+    /// Stops the running `draked` (SIGTERM, up to 10 s): the window keeps its
+    /// socket, and closing the last window with jobs asks again, as without
+    /// `draked`.
+    pub fn stop_daemon(&mut self) -> Result<()> {
+        let daemon = self
+            .processes
+            .iter_mut()
+            .rev()
+            .filter(|p| p.name == "daemon")
+            .find_map(|p| matches!(p.poll(), Ok(None)).then_some(p))
+            .ok_or_else(|| Error::Assertion("no running draked".into()))?;
+        daemon.signal(rustix::process::Signal::TERM)?;
+        let status = daemon.wait(Duration::from_secs(10))?;
+        self.record("daemon-stopped", json!({"status": format!("{status:?}")}))
+    }
+
     /// Starts `drake --debug <A>` as the app under test, logging to
     /// `<name>.log`, and waits for its validation and window sockets.
     pub fn start_gui(&mut self, name: &str) -> Result<()> {

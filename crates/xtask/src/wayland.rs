@@ -186,7 +186,15 @@ pub(crate) fn test_wayland(filter: &[String]) -> bool {
             "--bin",
             "drake",
         ]),
-        run(&["build", "--locked", "--release", "-p", "drake-daemon"]),
+        run(&[
+            "build",
+            "--locked",
+            "--release",
+            "-p",
+            "drake-daemon",
+            "--features",
+            "test-hooks",
+        ]),
         run(&[
             "build",
             "--locked",

@@ -388,11 +388,10 @@ fn cancel_reversal(
             }
         }
         if close {
+            // With draked running the last window would hand the undo over.
+            run.stop_daemon()?;
             let window = run.window_id()?;
-            require(
-                run.command("close_window", json!({"window_id": window}))?["result"] == "ok",
-                "close request",
-            )?;
+            run.command("close_window", json!({"window_id": window}))?;
             wait_until("close confirmation", DEFAULT_WAIT, || {
                 try_click(run, "Close & cancel jobs")
             })?;

@@ -83,8 +83,10 @@ pub fn hold_slots(on: bool) -> Result<usize, String> {
     Ok(held.len())
 }
 use crate::ops::edit::Leaf;
+use crate::ops::handover::{CloseJob, HandOverCtx, JobPhase, Offer};
 use crate::ops::transfer::{self, Progress};
 pub use crate::ops::undo::Direction;
+use drake_core::ipc::HeldKind;
 
 #[derive(Debug, Clone)]
 pub struct JobPlan {
@@ -337,6 +339,8 @@ pub enum WorkerOutcome {
         message: String,
         no_trash: bool,
     },
+    /// The last window closed and draked took the running job over.
+    HandedOver,
 }
 
 impl WorkerOutcome {
@@ -441,6 +445,86 @@ pub struct JobHandle {
     pub consume_cut_clipboard: bool,
     pub reversal: Option<Direction>,
     pub cancel: Option<crate::ops::transfer_helper::client::CancelTx>,
+    pub phase: Phase,
+    /// Set for a job whose helper draked can adopt.
+    handover: Option<(HeldKind, Arc<HandOverSlot>)>,
+}
+
+/// Where a job's task stands, shared with the task.
+#[derive(Debug, Clone, Default)]
+pub struct Phase(Arc<std::sync::atomic::AtomicU8>);
+
+impl Phase {
+    const RUNNING: u8 = 1;
+    const ENDED: u8 = 2;
+
+    fn set(&self, phase: JobPhase) {
+        let value = match phase {
+            JobPhase::Queued => 0,
+            JobPhase::Running => Self::RUNNING,
+            JobPhase::Ended => Self::ENDED,
+        };
+        self.0.store(value, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn get(&self) -> JobPhase {
+        match self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            Self::RUNNING => JobPhase::Running,
+            Self::ENDED => JobPhase::Ended,
+            _ => JobPhase::Queued,
+        }
+    }
+}
+
+/// A capable job's way to its pump's detach, and what the closing window
+/// gives the hand-over.
+#[derive(Debug, Default)]
+struct HandOverSlot {
+    detach: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    ctx: std::sync::OnceLock<HandOverCtx>,
+}
+
+impl HandOverSlot {
+    fn armed() -> (Arc<Self>, tokio::sync::oneshot::Receiver<()>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let slot = Self {
+            detach: std::sync::Mutex::new(Some(tx)),
+            ctx: std::sync::OnceLock::new(),
+        };
+        (Arc::new(slot), rx)
+    }
+
+    fn request(&self, ctx: HandOverCtx) -> bool {
+        let _ = self.ctx.set(ctx);
+        let tx = self
+            .detach
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        tx.is_some_and(|tx| tx.send(()).is_ok())
+    }
+}
+
+/// A job's display label in draked's list.
+fn label(kind: JobKind, sources: &[PathBuf], destination: Option<&std::path::Path>) -> String {
+    let verb = match kind {
+        JobKind::Copy => "Copy",
+        JobKind::Move => "Move",
+        JobKind::Trash => "Trash",
+        JobKind::Delete => "Delete",
+        JobKind::Mutate => "Change",
+    };
+    let what = match sources {
+        [one] => one.file_name().map_or_else(
+            || one.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        ),
+        many => format!("{} items", many.len()),
+    };
+    match destination {
+        Some(dest) => format!("{verb} {what} to {}", dest.display()),
+        None => format!("{verb} {what}"),
+    }
 }
 
 impl JobHandle {
@@ -533,6 +617,41 @@ impl JobManager {
         }
     }
 
+    /// The jobs as a closing window's plan sees them.
+    pub fn close_jobs(&self) -> Vec<CloseJob> {
+        self.jobs
+            .values()
+            .map(|h| CloseJob {
+                id: h.id,
+                capable: h.handover.as_ref().map(|(kind, _)| *kind),
+                phase: h.phase.get(),
+            })
+            .collect()
+    }
+
+    /// Asks job `id`'s pump to detach its helper for a hand-over to draked.
+    /// False when the job is not capable or its pump already ended.
+    pub fn hand_over(&self, id: Uuid, ctx: HandOverCtx) -> bool {
+        self.jobs
+            .get(&id)
+            .and_then(|h| h.handover.as_ref())
+            .is_some_and(|(_, slot)| slot.request(ctx))
+    }
+
+    /// Drops the jobs still waiting for a worker slot, as "Close & cancel" does.
+    pub fn dequeue_queued(&self) {
+        for h in self
+            .jobs
+            .values()
+            .filter(|h| h.phase.get() == JobPhase::Queued)
+        {
+            h.progress.request_cancel();
+            if let Some(cancel) = &h.cancel {
+                let _ = cancel.send(());
+            }
+        }
+    }
+
     pub fn reversal_active(&self) -> bool {
         self.jobs.values().any(|h| h.reversal.is_some())
     }
@@ -563,6 +682,8 @@ impl JobManager {
                 consume_cut_clipboard: false,
                 reversal: None,
                 cancel: None,
+                phase: Phase::default(),
+                handover: None,
             },
         );
     }
@@ -623,17 +744,44 @@ impl JobManager {
             && matches!(plan.kind, JobKind::Copy | JobKind::Move | JobKind::Delete);
 
         let cohort = crate::ops::reversal_helper::client::current_cohort();
+        let phase = Phase::default();
+        let mut handover = None;
         let cancel = if let Some(operands) = plan.trash.clone() {
             let (cancel_tx, cancel_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-            self.spawn_trash_job(id, operands, progress.clone(), cancel_rx, cohort);
+            let (slot, detach_rx) = HandOverSlot::armed();
+            let task = Task {
+                id,
+                progress: progress.clone(),
+                phase: phase.clone(),
+                slot: slot.clone(),
+                label: label(plan.kind, &plan.sources, None),
+            };
+            self.spawn_trash_job(task, operands, cancel_rx, detach_rx, cohort);
+            handover = Some((HeldKind::Trash, slot));
             Some(cancel_tx)
         } else if is_transfer {
             let (cancel_tx, cancel_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-            self.spawn_transfer_child(id, &plan, progress.clone(), cancel_rx, cohort);
+            let (slot, detach_rx) = HandOverSlot::armed();
+            let task = Task {
+                id,
+                progress: progress.clone(),
+                phase: phase.clone(),
+                slot: slot.clone(),
+                label: label(plan.kind, &plan.sources, plan.destination.as_deref()),
+            };
+            self.spawn_transfer_child(task, &plan, cancel_rx, detach_rx, cohort);
+            handover = Some((HeldKind::Transfer, slot));
             Some(cancel_tx)
         } else {
             let (cancel_tx, cancel_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-            self.spawn_blocking_worker(id, plan.clone(), progress.clone(), cancel_rx, cohort);
+            self.spawn_blocking_worker(
+                id,
+                plan.clone(),
+                progress.clone(),
+                phase.clone(),
+                cancel_rx,
+                cohort,
+            );
             Some(cancel_tx)
         };
 
@@ -648,6 +796,8 @@ impl JobManager {
                 consume_cut_clipboard: plan.consume_cut_clipboard,
                 reversal: None,
                 cancel,
+                phase,
+                handover,
             },
         );
         if plan.trash.is_none() && !stopping {
@@ -662,14 +812,15 @@ impl JobManager {
 
     fn spawn_transfer_child(
         &mut self,
-        id: Uuid,
+        task: Task,
         plan: &JobPlan,
-        progress: Arc<Progress>,
         mut cancel_rx: crate::ops::transfer_helper::client::CancelRx,
+        detach_rx: crate::ops::transfer_helper::client::DetachRx,
         cohort: u64,
     ) {
-        use crate::ops::transfer_helper::client::{self, TransferRequest, TransferResult};
+        use crate::ops::transfer_helper::client::{self, TransferRequest};
         let tx = self.tx.clone();
+        let id = task.id;
         let request = TransferRequest {
             id,
             kind: plan.kind,
@@ -678,6 +829,8 @@ impl JobManager {
             conflict: plan.conflict,
             cohort: Some(cohort),
         };
+        let mut paths = plan.sources.clone();
+        paths.extend(plan.destination.clone());
         #[cfg(feature = "test-hooks")]
         let test_child = self.test_child.take();
         #[cfg(feature = "test-hooks")]
@@ -686,34 +839,27 @@ impl JobManager {
             .and_then(|(_, _, observer)| observer.control.events.clone());
         let live = LiveWorker::enter(cohort);
         crate::TOKIO.spawn(async move {
+            let progress = task.progress.clone();
             let _permit = match slot_or_stop(&progress, &mut cancel_rx, cohort).await {
                 Ok(permit) => permit,
                 Err(by) => {
                     tracing::info!(job_id = %id, ?by, "job: queued transfer dequeued before it started");
+                    task.phase.set(JobPhase::Ended);
                     drop(live);
                     let _ = tx.send(JobMsg::finished(id, WorkerOutcome::Cancelled, true, #[cfg(feature = "test-hooks")] completion_events)).await;
                     return;
                 }
             };
+            task.phase.set(JobPhase::Running);
             #[cfg(feature = "test-hooks")]
             let (result, ack) = if let Some((exe, env, observer)) = test_child {
                 client::run_with_exe_observed(exe, env, request, progress, cancel_rx, observer).await
-            } else { client::run(request, progress, cancel_rx).await };
+            } else { client::run_detachable(request, progress, cancel_rx, detach_rx).await };
             #[cfg(not(feature = "test-hooks"))]
-            let (result, ack) = client::run(request, progress, cancel_rx).await;
+            let (result, ack) = client::run_detachable(request, progress, cancel_rx, detach_rx).await;
+            let outcome = transfer_outcome(&task, paths, result, ack).await;
+            task.phase.set(JobPhase::Ended);
             drop(live);
-            let outcome = match result {
-                TransferResult::Ok { committed, leaves, staging } => {
-                    WorkerOutcome::Ok { committed, leaves, staging, ack: Some(ack) }
-                }
-                TransferResult::Cancelled => WorkerOutcome::Cancelled,
-                TransferResult::Failed { message } => WorkerOutcome::failed(message),
-                TransferResult::Detached(detached) => {
-                    tracing::warn!(job_id = %id, "job: transfer detached without a hand-over; its helper is stopped");
-                    drop(detached);
-                    WorkerOutcome::failed("transfer stopped: detached without a hand-over; check recovery data")
-                }
-            };
             #[cfg(feature = "test-hooks")]
             if matches!(outcome, WorkerOutcome::Ok { .. }) {
                 if let Err(e) = crate::ops::wayland_test::transfer_done().await {
@@ -726,33 +872,63 @@ impl JobManager {
 
     fn spawn_trash_job(
         &self,
-        id: Uuid,
+        task: Task,
         operands: Vec<crate::ops::trash_batch::wire::Operand>,
-        progress: Arc<Progress>,
         mut cancel_rx: crate::ops::trash_batch::client::CancelRx,
+        detach_rx: crate::ops::trash_batch::client::DetachRx,
         cohort: u64,
     ) {
+        use crate::ops::trash_batch::client::{self, TrashOutcome};
         let tx = self.tx.clone();
         let live = LiveWorker::enter(cohort);
         crate::TOKIO.spawn(async move {
+            let id = task.id;
+            let progress = task.progress.clone();
             let permit = slot_or_stop(&progress, &mut cancel_rx, cohort).await;
             if let Err(by) = &permit {
                 progress.request_cancel();
                 tracing::info!(job_id = %id, ?by, "job: queued trash dequeued before it started");
             }
-            let report = match permit {
+            let paths: Vec<PathBuf> = operands.iter().map(|o| o.path.clone()).collect();
+            let outcome = match permit {
                 Ok(permit) => {
-                    let report = crate::ops::trash_batch::client::run(
-                        id, operands, progress, cancel_rx, cohort,
+                    task.phase.set(JobPhase::Running);
+                    let outcome = client::run_detachable(
+                        id, operands, progress, cancel_rx, cohort, detach_rx,
                     )
                     .await;
+                    let outcome = match outcome {
+                        TrashOutcome::Report(report) => WorkerOutcome::Trashed { report },
+                        TrashOutcome::Detached(detached) => {
+                            let offer = Offer {
+                                job: id,
+                                kind: HeldKind::Trash,
+                                label: task.label.clone(),
+                                paths: crate::ops::handover::display_paths(&paths),
+                                journal: None,
+                                state: serde_json::to_value(&detached.parts.state)
+                                    .unwrap_or(serde_json::Value::Null),
+                                tail: &detached.parts.tail,
+                            };
+                            if task.send(offer, &detached.parts).await {
+                                detached.release();
+                                WorkerOutcome::HandedOver
+                            } else {
+                                WorkerOutcome::Trashed {
+                                    report: detached.resume(true).await,
+                                }
+                            }
+                        }
+                    };
                     drop(permit);
-                    report
+                    outcome
                 }
-                Err(_) => crate::ops::trash_batch::report::TrashReport::not_started(&operands),
+                Err(_) => WorkerOutcome::Trashed {
+                    report: crate::ops::trash_batch::report::TrashReport::not_started(&operands),
+                },
             };
+            task.phase.set(JobPhase::Ended);
             drop(live);
-            let outcome = WorkerOutcome::Trashed { report };
             let _ = tx
                 .send(JobMsg::finished(
                     id,
@@ -770,6 +946,7 @@ impl JobManager {
         id: Uuid,
         plan: JobPlan,
         progress: Arc<Progress>,
+        phase: Phase,
         mut cancel_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
         cohort: u64,
     ) {
@@ -780,15 +957,18 @@ impl JobManager {
                 Ok(permit) => permit,
                 Err(by) => {
                     tracing::info!(job_id = %id, ?by, "job: queued mutation dequeued before it started");
+                    phase.set(JobPhase::Ended);
                     drop(live);
                     let _ = tx.send(JobMsg::finished(id, WorkerOutcome::Cancelled, false, #[cfg(feature = "test-hooks")] None)).await;
                     return;
                 }
             };
+            phase.set(JobPhase::Running);
             let outcome = crate::TOKIO
                 .spawn_blocking(move || run_worker(id, &plan, &progress))
                 .await
                 .unwrap_or_else(|_| WorkerOutcome::failed("job worker panicked"));
+            phase.set(JobPhase::Ended);
             drop(live);
             let _ = tx.send(JobMsg::finished(id, outcome, false, #[cfg(feature = "test-hooks")] None)).await;
         });
@@ -812,6 +992,20 @@ impl JobManager {
         }
         let sources = edit.lock_paths();
         let (cancel_tx, mut cancel_rx) = tokio::sync::mpsc::unbounded_channel();
+        let phase = Phase::default();
+        let (slot, detach_rx) = HandOverSlot::armed();
+        let verb = match direction {
+            Direction::Undo => "Undo",
+            Direction::Redo => "Redo",
+        };
+        let task = Task {
+            id,
+            progress: progress.clone(),
+            phase: phase.clone(),
+            slot: slot.clone(),
+            label: format!("{verb}: {}", label(label_kind, &sources, None)),
+        };
+        let paths = crate::ops::handover::display_paths(&sources);
         self.jobs.insert(
             id,
             JobHandle {
@@ -823,6 +1017,8 @@ impl JobManager {
                 consume_cut_clipboard: false,
                 reversal: Some(direction),
                 cancel: Some(cancel_tx),
+                phase,
+                handover: Some((HeldKind::Reversal, slot)),
             },
         );
         let tx = self.tx.clone();
@@ -839,8 +1035,31 @@ impl JobManager {
             let mut not_started_by = NotStartedBy::Shutdown;
             let (result, child) = match permit {
                 Ok(_permit) => {
+                    task.phase.set(JobPhase::Running);
                     let request = ReversalRequest { id, direction, edit, retry, cohort };
-                    client::run(request, progress, cancel_rx).await
+                    match client::run_detachable(request, progress, cancel_rx, detach_rx).await {
+                        (ReversalResult::Detached(detached), _) => {
+                            let offer = Offer {
+                                job: id,
+                                kind: HeldKind::Reversal,
+                                label: task.label.clone(),
+                                paths,
+                                journal: Some(detached.parts.state.journal_id.to_string()),
+                                state: serde_json::to_value(&detached.parts.state)
+                                    .unwrap_or(serde_json::Value::Null),
+                                tail: &detached.parts.tail,
+                            };
+                            if task.send(offer, &detached.parts).await {
+                                detached.release();
+                                task.phase.set(JobPhase::Ended);
+                                drop(live);
+                                let _ = tx.send(JobMsg::finished(id, WorkerOutcome::HandedOver, true, #[cfg(feature = "test-hooks")] None)).await;
+                                return;
+                            }
+                            detached.resume(true).await
+                        }
+                        other => other,
+                    }
                 }
                 Err(by) => {
                     tracing::info!(job_id = %id, ?by, "job: queued undo/redo dequeued before it started");
@@ -848,6 +1067,7 @@ impl JobManager {
                     (ReversalResult::NotStarted { edit }, client::ReversalChild::none())
                 }
             };
+            task.phase.set(JobPhase::Ended);
             drop(live);
             let outcome = match result {
                 ReversalResult::Done { breakage, message, edit, retry } => WorkerOutcome::Reverted {
@@ -925,6 +1145,78 @@ impl JobManager {
             let _ = tx.send(JobMsg::finished(id, outcome, true, #[cfg(feature = "test-hooks")] None)).await;
         });
         id
+    }
+}
+
+/// What a capable job's task keeps for a hand-over.
+struct Task {
+    id: Uuid,
+    progress: Arc<Progress>,
+    phase: Phase,
+    slot: Arc<HandOverSlot>,
+    label: String,
+}
+
+impl Task {
+    /// True once draked holds the helper: the point of no return passed.
+    async fn send<S>(&self, offer: Offer<'_>, parts: &drake_fsio::ops::handover::Parts<S>) -> bool {
+        let Some(ctx) = self.slot.ctx.get() else {
+            tracing::warn!(target: "drake::handover", job = %self.id, "detached without a hand-over context; cancelling");
+            return false;
+        };
+        crate::ops::handover::hand_over(ctx, offer, parts)
+            .await
+            .is_ok()
+    }
+}
+
+async fn transfer_outcome(
+    task: &Task,
+    paths: Vec<PathBuf>,
+    result: crate::ops::transfer_helper::client::TransferResult,
+    ack: crate::ops::transfer_helper::client::TransferChild,
+) -> WorkerOutcome {
+    use crate::ops::transfer_helper::client::TransferResult;
+    let (result, ack) = match result {
+        TransferResult::Detached(detached) => {
+            let offer = Offer {
+                job: task.id,
+                kind: HeldKind::Transfer,
+                label: task.label.clone(),
+                paths: crate::ops::handover::display_paths(&paths),
+                journal: Some(task.id.to_string()),
+                state: serde_json::to_value(&detached.parts.state)
+                    .unwrap_or(serde_json::Value::Null),
+                tail: &detached.parts.tail,
+            };
+            if task.send(offer, &detached.parts).await {
+                detached.release();
+                return WorkerOutcome::HandedOver;
+            }
+            detached.resume(true).await
+        }
+        other => (other, ack),
+    };
+    match result {
+        TransferResult::Ok {
+            committed,
+            leaves,
+            staging,
+        } => WorkerOutcome::Ok {
+            committed,
+            leaves,
+            staging,
+            ack: Some(ack),
+        },
+        TransferResult::Cancelled => WorkerOutcome::Cancelled,
+        TransferResult::Failed { message } => WorkerOutcome::failed(message),
+        TransferResult::Detached(detached) => {
+            tracing::warn!(job_id = %task.id, "job: a resumed transfer detached again; its helper is stopped");
+            drop(detached);
+            WorkerOutcome::failed(
+                "transfer stopped: detached without a hand-over; check recovery data",
+            )
+        }
     }
 }
 

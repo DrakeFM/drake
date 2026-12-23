@@ -20,8 +20,9 @@
 //!   copy stay, the start after asks again); Enter keeps the copy and retires
 //!   the journal.
 //! - `queued`: a copy queued behind full worker slots never starts.
-//! - `prompt`: the close-with-jobs prompt is open; the stop closes the window
-//!   as "Close & cancel" does and the prompt's own answer never runs.
+//! - `prompt`: the close-with-jobs prompt is open (draked stopped first, so
+//!   the last window asks instead of handing the copy over); the stop closes
+//!   the window as "Close & cancel" does and the prompt's own answer never runs.
 //! - `rename`: an inline rename is open with a new name typed; nothing is
 //!   renamed.
 //! - `recovery`: the recovery prompt of a left-behind journal is open; Drake
@@ -636,11 +637,10 @@ mod graceful_stop {
         session("prompt", Mount::Hangfs, |run, fs| {
             let fs = mounted(fs)?;
             let source = held_copy_job(run, fs)?;
+            // With draked running the last window would hand the copy over.
+            run.stop_daemon()?;
             let id = run.window_id()?;
-            require(
-                run.command("close_window", json!({"window_id": id}))?["result"] == "ok",
-                "close request",
-            )?;
+            run.command("close_window", json!({"window_id": id}))?;
             wait_until("close-with-jobs prompt open", DEFAULT_WAIT, || {
                 popup_open(run)
             })?;

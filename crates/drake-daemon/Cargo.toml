@@ -13,6 +13,12 @@ workspace = true
 name = "draked"
 path = "src/main.rs"
 
+[features]
+# Fault-injection build for the Wayland suites: draked then links the
+# test-hooks drake-fsio, so its helper ABI matches a test-hooks drake.
+# Never enabled by build or install targets.
+test-hooks = ["drake-fsio/test-hooks"]
+
 [dependencies]
 drake-core.workspace = true
 drake-fsio.workspace = true

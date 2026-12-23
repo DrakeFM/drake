@@ -624,6 +624,7 @@ pub fn handle_job_finished(
             });
             Some(result)
         }
+        WorkerOutcome::HandedOver => Some(handed_over(&mut c, window_id, id)),
         WorkerOutcome::Reverted { .. } | WorkerOutcome::ReversalCancelled { .. } => {
             tracing::error!("non-reversal job {id} produced a Reverted outcome");
             let result = JobResult::failed("internal: unexpected reversal outcome");
@@ -635,6 +636,18 @@ pub fn handle_job_finished(
             Some(result)
         }
     }
+}
+
+/// The job went to draked with the last window's close: it leaves this
+/// process's history, which ends with the process.
+fn handed_over(c: &mut WindowCore, window_id: u32, id: Uuid) -> JobResult {
+    tracing::info!(target: "drake::handover", window_id, %id, "job handed over to draked; folded");
+    c.emit(Event::JobFinished {
+        window_id,
+        id,
+        result: JobResult::HandedOver,
+    });
+    JobResult::HandedOver
 }
 
 fn edit_ref(
@@ -960,6 +973,10 @@ fn finalize_reversal(
                 result: JobResult::Cancelled,
             });
             return JobResult::Cancelled;
+        }
+        WorkerOutcome::HandedOver => {
+            c.pending_reversal = None;
+            return handed_over(c, window_id, id);
         }
         other => {
             tracing::error!("reversal job {id} produced non-reversal outcome: {other:?}");

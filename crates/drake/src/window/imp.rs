@@ -205,6 +205,8 @@ pub struct DrakeWindow {
         RefCell<std::collections::HashMap<crate::core::effect::EffectKind, gtk4::glib::SourceId>>,
     pub force_close: Cell<bool>,
     pub close_prompt_open: Cell<bool>,
+    /// A close with jobs waits for its plan (draked's hello).
+    pub close_planning: Cell<bool>,
     pub outside_commit_watcher: RefCell<Option<gtk4::GestureClick>>,
     pub last_was_perm_delete: Cell<bool>,
     pub cut_paste_jobs: RefCell<std::collections::HashSet<uuid::Uuid>>,
@@ -333,6 +335,7 @@ impl Default for DrakeWindow {
             effect_grace: RefCell::new(std::collections::HashMap::new()),
             force_close: Cell::new(false),
             close_prompt_open: Cell::new(false),
+            close_planning: Cell::new(false),
             outside_commit_watcher: RefCell::new(None),
             last_was_perm_delete: Cell::new(false),
             cut_paste_jobs: RefCell::new(std::collections::HashSet::new()),

@@ -776,7 +776,7 @@ impl DrakeWindow {
                 win.teardown();
                 return glib::Propagation::Proceed;
             }
-            win.confirm_close_with_jobs();
+            win.plan_close_with_jobs();
             glib::Propagation::Stop
         });
 
@@ -7501,6 +7501,134 @@ impl DrakeWindow {
                 },
             )
             .present(self);
+    }
+
+    /// Other open windows of this process.
+    fn windows_left(&self) -> usize {
+        self.application().map_or(0, |app| {
+            app.windows()
+                .into_iter()
+                .filter_map(|w| w.downcast::<DrakeWindow>().ok())
+                .filter(|w| w != self && !w.imp().closed.get())
+                .count()
+        })
+    }
+
+    /// A close requested while jobs run: the last window asks draked whether
+    /// it can take them (off the main loop), then hands them over or asks
+    /// "Close & cancel" as without draked; any other window asks at once.
+    fn plan_close_with_jobs(&self) {
+        use crate::ops::handover::{close_plan, DaemonView};
+        let imp = self.imp();
+        if imp.close_prompt_open.get() || imp.close_planning.get() {
+            tracing::debug!(
+                window_id = self.window_id(),
+                "close: already asking or planning; request ignored"
+            );
+            return;
+        }
+        let windows_left = self.windows_left();
+        let stopping = crate::core::stop::stopping();
+        if windows_left > 0 || stopping {
+            let jobs = self.core().borrow().jobs.close_jobs();
+            let plan = close_plan(
+                windows_left,
+                stopping,
+                &DaemonView::Absent,
+                &crate::ops::handover::own_helper_abi(),
+                &jobs,
+            );
+            self.follow_close_plan(plan, jobs.len());
+            return;
+        }
+        imp.close_planning.set(true);
+        tracing::debug!(
+            window_id = self.window_id(),
+            "close: last window with jobs; asking draked"
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        crate::TOKIO.spawn(async move {
+            let _ = tx.send(crate::ops::handover::probe_daemon().await);
+        });
+        let win = self.downgrade();
+        glib::spawn_future_local(async move {
+            let daemon = rx.await.unwrap_or(DaemonView::Absent);
+            let Some(win) = win.upgrade() else { return };
+            win.imp().close_planning.set(false);
+            if win.imp().closed.get() {
+                return;
+            }
+            let jobs = win.core().borrow().jobs.close_jobs();
+            let plan = close_plan(
+                win.windows_left(),
+                crate::core::stop::stopping(),
+                &daemon,
+                &crate::ops::handover::own_helper_abi(),
+                &jobs,
+            );
+            tracing::debug!(
+                window_id = win.window_id(),
+                ?daemon,
+                "close: draked answered"
+            );
+            win.follow_close_plan(plan, jobs.len());
+        });
+    }
+
+    fn follow_close_plan(&self, plan: crate::ops::handover::ClosePlan, jobs: usize) {
+        use crate::ops::handover::ClosePlan;
+        match plan {
+            ClosePlan::Plain => {
+                tracing::info!(target: "drake::handover", window_id = self.window_id(),
+                    decision = "plain", "close plan: the jobs ended meanwhile");
+                self.imp().force_close.set(true);
+                self.close();
+            }
+            ClosePlan::HandOver(ids) => {
+                tracing::info!(target: "drake::handover", window_id = self.window_id(),
+                    decision = "hand-over", jobs, handed = ids.len(), ids = ?ids, "close plan");
+                self.close_handing_over(&ids);
+            }
+            ClosePlan::Cancel(reason) => {
+                tracing::info!(target: "drake::handover", window_id = self.window_id(),
+                    decision = "cancel", jobs, reason = reason.describe(), "close plan");
+                self.confirm_close_with_jobs();
+            }
+        }
+    }
+
+    /// Closes the last window without cancelling: running capable jobs detach
+    /// and go to draked, queued jobs are dropped, the rest finish in the hold.
+    fn close_handing_over(&self, ids: &[uuid::Uuid]) {
+        if self.imp().closed.get() {
+            return;
+        }
+        let ctx = crate::ops::handover::HandOverCtx {
+            window_id: self.window_id(),
+            stop_grace_secs: crate::config::get().jobs.shutdown_grace_secs,
+        };
+        {
+            let core = self.core();
+            let c = core.borrow();
+            for id in ids {
+                if c.jobs.hand_over(*id, ctx.clone()) {
+                    tracing::info!(target: "drake::handover", job = %id, "detach requested");
+                } else {
+                    tracing::info!(target: "drake::handover", job = %id,
+                        "job ended before its detach; it finishes in the hold");
+                }
+            }
+            c.jobs.dequeue_queued();
+        }
+        self.imp().close_prompt_open.set(false);
+        let app = self
+            .application()
+            .and_then(|a| a.downcast::<crate::app::DrakeApp>().ok());
+        self.imp().force_close.set(true);
+        self.close();
+        if let Some(app) = app {
+            app.hold_for_jobs();
+        }
     }
 
     pub(crate) fn close_cancelling_jobs(&self) {
