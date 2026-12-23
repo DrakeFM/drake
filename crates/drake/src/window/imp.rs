@@ -150,6 +150,9 @@ pub struct DrakeWindow {
     /// The pending decision on folding or unfolding the secondary, taken
     /// once the widths have stopped moving.
     pub fold_settle: RefCell<Option<gtk4::TickCallbackId>>,
+    /// The sidebar decision a split or unsplit waits on until the file
+    /// view's width and need have settled.
+    pub split_sidebar_settle: RefCell<Option<gtk4::TickCallbackId>>,
 
     pub core: RefCell<Option<Rc<RefCell<WindowCore>>>>,
 
@@ -283,6 +286,7 @@ impl Default for DrakeWindow {
             #[cfg(feature = "test-hooks")]
             folds: RefCell::new(Vec::new()),
             fold_settle: RefCell::new(None),
+            split_sidebar_settle: RefCell::new(None),
             core: RefCell::new(None),
 
             back_btn: RefCell::new(None),

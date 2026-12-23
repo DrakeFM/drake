@@ -1030,6 +1030,68 @@ fn split_ctrl_alt_arrows_move_between_panes() {
     });
 }
 
+/// `Ctrl+P` on a wide window, also when a tab comes back to the secondary
+/// with the columns it had at the full width, never changes the sidebar's
+/// visibility in any painted frame, and the secondary's first painted width
+/// is already its share of the split.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_ctrl_p_keeps_the_sidebar_and_starts_at_its_share() {
+    session("split_ctrl_p_layout", "normal", |b| {
+        let a = b.run.a.clone();
+        b.run.set_window_size(1600, 800)?;
+        b.run.goto(&a)?;
+        b.focus_file_view()?;
+        pause(0.6);
+        // A tab whose home is the secondary, last laid out at the full width.
+        chord(&["ctrl"], "p")?;
+        b.settle("split", split)?;
+        chord(&["ctrl"], "p")?;
+        b.settle("unsplit, the secondary's tab shown", |b| Ok(!split(b)?))?;
+        pause(1.0);
+        for round in 0..2 {
+            let before = panes(b)?["layout_frame_count"].as_u64().unwrap_or(0);
+            require(
+                !truthy(&b.key("sidebar_hidden")?),
+                "the sidebar shows before Ctrl+P",
+            )?;
+            chord(&["ctrl"], "p")?;
+            b.settle("split", split)?;
+            pause(1.5);
+            let p = panes(b)?;
+            let frames: Vec<&Value> = p["layout_frames"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|f| f["n"].as_u64() > Some(before))
+                .collect();
+            b.run
+                .record(&format!("frames-{round}"), json!({"frames": frames}))?;
+            require(!frames.is_empty(), "frames were recorded")?;
+            require(
+                frames.iter().all(|f| truthy(&f["sidebar_shown"])),
+                format!("round {round}: the sidebar shows in every frame: {frames:?}"),
+            )?;
+            let first = frames
+                .iter()
+                .find(|f| f["secondary"].as_i64() > Some(0))
+                .ok_or_else(|| Error::Assertion("no frame shows the secondary".into()))?;
+            let (left, right) = (
+                first["primary"].as_i64().unwrap_or(0),
+                first["secondary"].as_i64().unwrap_or(0),
+            );
+            require(
+                (left - right).abs() <= (left + right) / 20,
+                format!("round {round}: the secondary's first frame is its share: {first}"),
+            )?;
+            chord(&["ctrl"], "p")?;
+            b.settle("unsplit", |b| Ok(!split(b)?))?;
+            pause(1.0);
+        }
+        Ok(())
+    });
+}
+
 /// The panes' fold state: whether split, the secondary folded, the fold
 /// steps so far, and the widths the decision reads.
 fn fold_state(b: &mut Bindings) -> Result<(bool, bool, Vec<String>, i64, i64)> {

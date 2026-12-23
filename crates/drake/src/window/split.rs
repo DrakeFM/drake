@@ -150,6 +150,16 @@ fn check_strip_drawn_later(pane: &Rc<Pane>, why: &'static str) {
     });
 }
 
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    /// The layout as each painted frame showed it, newest last: whether the
+    /// sidebar shows and how wide it is, and each pane's width.
+    static LAYOUT_FRAMES: std::cell::RefCell<std::collections::VecDeque<serde_json::Value>> =
+        std::cell::RefCell::default();
+    /// Frames recorded so far, the first one counted as 1.
+    static LAYOUT_FRAME_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The notebook that holds `page`, if any.
 fn owning_notebook(page: &gtk4::Widget) -> Option<gtk4::Notebook> {
     std::iter::successors(page.parent(), gtk4::Widget::parent)
@@ -210,6 +220,21 @@ impl DrakeWindow {
         split.set_shrink_end_child(false);
         self.watch_pane_divider(&split);
         self.watch_tab_drags();
+        #[cfg(feature = "test-hooks")]
+        {
+            let win = self.downgrade();
+            split.connect_map(move |split| {
+                let Some(clock) = split.frame_clock() else {
+                    return;
+                };
+                let win = win.clone();
+                clock.connect_after_paint(move |_| {
+                    if let Some(win) = win.upgrade() {
+                        win.record_layout_frame();
+                    }
+                });
+            });
+        }
 
         let host = gtk4::Overlay::new();
         host.set_child(Some(&split));
@@ -477,7 +502,7 @@ impl DrakeWindow {
             }
         }
         if was_split != split {
-            self.decide_sidebar(true);
+            self.schedule_sidebar_after_split();
             self.schedule_fold_decision();
         }
         let lost = gtk4::prelude::GtkWindowExt::focus(self).is_none_or(|f| !f.is_mapped());
@@ -617,6 +642,11 @@ impl DrakeWindow {
             root.set_visible(secondary.is_some());
         }
         if secondary.is_some() && !shown_before {
+            // The divider takes its place before the secondary's first
+            // allocation, measured on the split view as it is now (the
+            // primary alone, at the full width), so the secondary does not
+            // start narrow; once laid out the ratio is applied again.
+            self.apply_split_ratio();
             self.apply_split_ratio_after_layout();
         }
     }
@@ -872,6 +902,41 @@ impl DrakeWindow {
         }
     }
 
+    #[cfg(feature = "test-hooks")]
+    fn record_layout_frame(&self) {
+        let imp = self.imp();
+        let sidebar = imp.sidebar_paned.borrow().as_ref().map(|p| {
+            let shown = p
+                .start_child()
+                .is_some_and(|c| c.is_visible() && c.width() > 0);
+            (shown, if shown { p.position() } else { 0 })
+        });
+        let width = |root: &std::cell::RefCell<Option<gtk4::Overlay>>| {
+            root.borrow()
+                .as_ref()
+                .filter(|w| w.is_visible())
+                .map_or(0, gtk4::prelude::WidgetExt::width)
+        };
+        let n = LAYOUT_FRAME_COUNT.with(|c| {
+            c.set(c.get() + 1);
+            c.get()
+        });
+        let frame = serde_json::json!({
+            "n": n,
+            "sidebar_shown": sidebar.is_some_and(|s| s.0),
+            "sidebar_width": sidebar.map_or(0, |s| s.1),
+            "primary": width(&imp.primary_root),
+            "secondary": width(&imp.secondary_root),
+        });
+        LAYOUT_FRAMES.with(|f| {
+            let mut f = f.borrow_mut();
+            if f.len() >= 600 {
+                f.pop_front();
+            }
+            f.push_back(frame);
+        });
+    }
+
     /// The panes for the Wayland suites: whether the window is split, which
     /// pane is focused and each pane's tabs.
     #[cfg(feature = "test-hooks")]
@@ -935,6 +1000,8 @@ impl DrakeWindow {
             "avail": self.fold_widths().map(|w| w.avail),
             "divider": split_pos,
             "ratio": self.imp().split_ratio.get(),
+            "layout_frames": LAYOUT_FRAMES.with(|f| f.borrow().iter().cloned().collect::<Vec<_>>()),
+            "layout_frame_count": LAYOUT_FRAME_COUNT.with(std::cell::Cell::get),
             "secondary_root_visible": self.imp().secondary_root.borrow().as_ref().is_some_and(gtk4::prelude::WidgetExt::is_visible),
         })
     }
@@ -974,6 +1041,46 @@ impl DrakeWindow {
             || imp.sidebar_slide.borrow().is_some()
             || !imp.sidebar_slide_ready.get()
             || imp.preview_width_debounce.borrow().is_some()
+    }
+
+    /// Decides the sidebar after a split or unsplit once the file view's
+    /// width and the width its panes need have stayed unchanged for a few
+    /// frames. Right after the change the need is measured on lists not yet
+    /// laid out at their new width (a tab coming back from the primary still
+    /// has the columns it had there) and overstates what the panes need.
+    fn schedule_sidebar_after_split(&self) {
+        const MAX_FRAMES: u32 = 60;
+        let imp = self.imp();
+        if imp.split_sidebar_settle.borrow().is_some() {
+            return;
+        }
+        let last = std::cell::Cell::new((-1, -1));
+        let stable = std::cell::Cell::new(0_u32);
+        let frames = std::cell::Cell::new(0_u32);
+        let id = self.add_tick_callback(move |win, _| {
+            frames.set(frames.get() + 1);
+            let now = (win.file_view_width(), win.min_file_view());
+            let moving = win.layout_pending() || now != last.get() || now.0 <= 0;
+            last.set(now);
+            if moving {
+                stable.set(0);
+            } else {
+                stable.set(stable.get() + 1);
+            }
+            if stable.get() < crate::tuning::tabs::FOLD_STABLE_FRAMES && frames.get() < MAX_FRAMES {
+                return glib::ControlFlow::Continue;
+            }
+            win.imp().split_sidebar_settle.borrow_mut().take();
+            tracing::debug!(
+                file_view = now.0,
+                need = now.1,
+                frames = frames.get(),
+                "sidebar: decided after the split settled"
+            );
+            win.decide_sidebar(true);
+            glib::ControlFlow::Break
+        });
+        *imp.split_sidebar_settle.borrow_mut() = Some(id);
     }
 
     /// Takes the next folding decision once the widths have stopped moving
