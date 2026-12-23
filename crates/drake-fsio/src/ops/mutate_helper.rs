@@ -223,6 +223,9 @@ pub enum MutationDone {
     Err {
         message: String,
         no_trash: bool,
+        /// False when the helper was killed at the deadline without a reply:
+        /// whether the mutation committed is unknown.
+        known: bool,
     },
 }
 
@@ -231,6 +234,15 @@ impl MutationDone {
         MutationDone::Err {
             message: message.into(),
             no_trash: false,
+            known: true,
+        }
+    }
+
+    fn unknown(message: impl Into<String>) -> Self {
+        MutationDone::Err {
+            message: message.into(),
+            no_trash: false,
+            known: false,
         }
     }
 }
@@ -296,7 +308,7 @@ async fn exchange(
         return reply;
     }
     if !settle_killed(job, child).await {
-        return MutationDone::err(crate::ops::messages::msg_mutate_outcome_unknown(
+        return MutationDone::unknown(crate::ops::messages::msg_mutate_outcome_unknown(
             req.verb(),
             &req.lock_paths(),
         ));
@@ -313,7 +325,7 @@ async fn exchange(
             error: Some(crate::ops::messages::MSG_MUTATE_LATE.to_string()),
             no_trash,
         },
-        _ => MutationDone::err(crate::ops::messages::msg_mutate_outcome_unknown(
+        _ => MutationDone::unknown(crate::ops::messages::msg_mutate_outcome_unknown(
             req.verb(),
             &req.lock_paths(),
         )),
@@ -386,7 +398,11 @@ fn parse_reply(out: &[u8], req: &MutationReq) -> MutationDone {
                 || "mutation failed".into(),
                 |m| String::from_utf8_lossy(m).into_owned(),
             );
-            MutationDone::Err { message, no_trash }
+            MutationDone::Err {
+                message,
+                no_trash,
+                known: true,
+            }
         }
         _ => MutationDone::err(crate::ops::messages::msg_mutate_no_reply(req.verb())),
     }
@@ -589,6 +605,37 @@ mod tests {
     }
 
     #[test]
+    fn a_helper_killed_without_a_reply_leaves_the_outcome_unknown() {
+        crate::ops::deadlines::set(crate::ops::deadlines::Deadlines {
+            mutate: std::time::Duration::from_millis(200),
+            ..crate::ops::deadlines::Deadlines::default()
+        });
+        let req = MutationReq::Mkdir {
+            path: PathBuf::from("/nonexistent-drake-test/made"),
+        };
+        let done = drake_core::TOKIO.block_on(async {
+            let child = tokio::process::Command::new("sh")
+                .arg("-c")
+                .arg("exec sleep 300")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            exchange(uuid::Uuid::new_v4(), child, &req).await
+        });
+        crate::ops::deadlines::set(crate::ops::deadlines::Deadlines::default());
+        match done {
+            MutationDone::Err { known, message, .. } => {
+                assert!(!known, "{message}");
+                assert!(message.contains("outcome unknown"), "{message}");
+            }
+            MutationDone::Ok { .. } => panic!("a silent helper committed nothing it reported"),
+        }
+    }
+
+    #[test]
     fn encode_roundtrips_verb_and_operands() {
         let req = MutationReq::Symlink {
             target: PathBuf::from("/a/b"),
@@ -728,6 +775,7 @@ mod tests {
             MutationDone::Err {
                 message,
                 no_trash: false,
+                known: true,
             } => assert_eq!(message, "permission denied"),
             _ => panic!("expected Err"),
         }
@@ -742,6 +790,7 @@ mod tests {
             MutationDone::Err {
                 message,
                 no_trash: true,
+                known: true,
             } => assert_eq!(message, "this drive has no trash"),
             _ => panic!("expected Err with no_trash"),
         }

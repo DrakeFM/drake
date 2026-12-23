@@ -481,8 +481,12 @@ fn start(
                         outcome: "cancelled; rolled back".into(),
                         failed: false,
                     },
-                    TransferResult::Failed { message } => Ended {
-                        outcome: message,
+                    TransferResult::Failed { message, known } => Ended {
+                        outcome: if known {
+                            message
+                        } else {
+                            format!("ended without a result: {message}")
+                        },
                         failed: true,
                     },
                     TransferResult::Detached(_) => Ended {

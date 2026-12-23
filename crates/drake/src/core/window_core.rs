@@ -607,7 +607,9 @@ pub fn handle_job_finished(
             });
             Some(JobResult::Cancelled)
         }
-        WorkerOutcome::Failed { message, no_trash } => {
+        WorkerOutcome::Failed {
+            message, no_trash, ..
+        } => {
             tracing::warn!("{message}");
             let result = JobResult::Failed { message, no_trash };
             c.emit(Event::FileOpDone {

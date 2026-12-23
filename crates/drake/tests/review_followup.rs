@@ -453,7 +453,7 @@ mod transfer_child {
         match result {
             TransferResult::Cancelled => assert!(!dest.join("a.txt").exists()),
             TransferResult::Ok { .. } => assert!(dest.join("a.txt").exists()),
-            TransferResult::Failed { message } => panic!("unexpected failure: {message}"),
+            TransferResult::Failed { message, .. } => panic!("unexpected failure: {message}"),
             TransferResult::Detached(_) => panic!("detached without a request"),
         }
         // The source is never touched by a copy regardless.

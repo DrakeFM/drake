@@ -23,6 +23,10 @@ pub enum TransferResult {
     Cancelled,
     Failed {
         message: String,
+        /// Whether the transfer is known to have changed nothing: the child
+        /// reported its failure with nothing retained for recovery, or never
+        /// started. False when recovery data may hold committed work.
+        known: bool,
     },
     /// The helper was detached at a frame boundary for a hand-over; it keeps
     /// running and this process still owns it until [`Detached::release`].
@@ -395,16 +399,26 @@ impl Owner {
         }
     }
 
-    async fn fail(mut self, message: String) -> (TransferResult, TransferChild) {
+    async fn fail(self, message: String) -> (TransferResult, TransferChild) {
+        self.fail_reported(message, false).await
+    }
+
+    /// Stops the child after a failure; `known` (nothing changed) holds only
+    /// once the child's exit is confirmed.
+    async fn fail_reported(
+        mut self,
+        message: String,
+        known: bool,
+    ) -> (TransferResult, TransferChild) {
         self.kill();
-        let message = if self.reap_with(None, true).await.is_some() {
-            message
+        let (message, known) = if self.reap_with(None, true).await.is_some() {
+            (message, known)
         } else {
             abandon(self);
-            format!("{message}; {ABANDONED}")
+            (format!("{message}; {ABANDONED}"), false)
         };
         (
-            TransferResult::Failed { message },
+            TransferResult::Failed { message, known },
             TransferChild { ack_tx: None },
         )
     }
@@ -596,6 +610,7 @@ async fn pump(
                 return (
                     TransferResult::Failed {
                         message: format!("test stderr: {e}"),
+                        known: true,
                     },
                     no_child(),
                 )
@@ -611,6 +626,7 @@ async fn pump(
             return (
                 TransferResult::Failed {
                     message: format!("transfer helper spawn failed: {e}"),
+                    known: true,
                 },
                 no_child(),
             )
@@ -925,7 +941,11 @@ async fn events(ev: Events, mut detach: Option<DetachRx>) -> (TransferResult, Tr
     };
     drop(stdout);
     match terminal {
-        Err(message) | Ok(Event::Failed { message, .. }) => owner.fail(message).await,
+        Err(message) => owner.fail(message).await,
+        Ok(Event::Failed {
+            message,
+            recovery_retained,
+        }) => owner.fail_reported(message, !recovery_retained).await,
         Ok(Event::Done {
             committed,
             leaves,
@@ -971,6 +991,7 @@ async fn events(ev: Events, mut detach: Option<DetachRx>) -> (TransferResult, Tr
                 return (
                     TransferResult::Failed {
                         message: format!("Cancellation did not finish cleanly; {ABANDONED}"),
+                        known: false,
                     },
                     no_child(),
                 );
@@ -988,6 +1009,7 @@ async fn events(ev: Events, mut detach: Option<DetachRx>) -> (TransferResult, Tr
                 (
                     TransferResult::Failed {
                         message: message.into(),
+                        known: false,
                     },
                     no_child(),
                 )
@@ -1069,6 +1091,39 @@ mod tests {
         match result {
             TransferResult::Detached(d) => *d,
             other => panic!("expected a detach, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_reported_failure_is_known_only_without_retained_recovery_data() {
+        for retained in [false, true] {
+            let helper = fake::helper(&frames(&[Event::Failed {
+                message: "disk full".into(),
+                recovery_retained: retained,
+            }]));
+            helper.feed(&[]);
+            let result = drake_core::TOKIO.block_on(async {
+                let (_cancel_tx, cancel_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (_detach_tx, detach_rx) = tokio::sync::oneshot::channel();
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    run_with_exe_detachable(
+                        helper.exe.clone(),
+                        Vec::new(),
+                        request(),
+                        Arc::new(Progress::new()),
+                        cancel_rx,
+                        detach_rx,
+                    ),
+                )
+                .await
+                .expect("the pump ends")
+                .0
+            });
+            match result {
+                TransferResult::Failed { known, .. } => assert_eq!(known, !retained),
+                other => panic!("expected a failure, got {other:?}"),
+            }
         }
     }
 

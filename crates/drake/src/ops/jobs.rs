@@ -371,6 +371,10 @@ pub enum WorkerOutcome {
     Failed {
         message: String,
         no_trash: bool,
+        /// Whether the job is known to have changed nothing. False for a
+        /// mutation killed at its deadline without a reply and for a transfer
+        /// whose recovery data may hold committed work.
+        known: bool,
     },
     /// The last window closed and draked took the running job over.
     HandedOver,
@@ -381,6 +385,16 @@ impl WorkerOutcome {
         WorkerOutcome::Failed {
             message: message.into(),
             no_trash: false,
+            known: true,
+        }
+    }
+
+    /// A failure after which what the job changed is unknown.
+    pub(crate) fn unknown(message: impl Into<String>) -> Self {
+        WorkerOutcome::Failed {
+            message: message.into(),
+            no_trash: false,
+            known: false,
         }
     }
 }
@@ -997,7 +1011,7 @@ impl JobManager {
             let outcome = crate::TOKIO
                 .spawn_blocking(move || run_worker(id, &plan, &progress))
                 .await
-                .unwrap_or_else(|_| WorkerOutcome::failed("job worker panicked"));
+                .unwrap_or_else(|_| WorkerOutcome::unknown("job worker panicked"));
             phase.set(JobPhase::Ended);
             drop(live);
             let _ = tx.send(JobMsg::finished(id, outcome, false, #[cfg(feature = "test-hooks")] None)).await;
@@ -1239,11 +1253,15 @@ async fn transfer_outcome(
             ack: Some(ack),
         },
         TransferResult::Cancelled => WorkerOutcome::Cancelled,
-        TransferResult::Failed { message } => WorkerOutcome::failed(message),
+        TransferResult::Failed { message, known } => WorkerOutcome::Failed {
+            message,
+            no_trash: false,
+            known,
+        },
         TransferResult::Detached(detached) => {
             tracing::warn!(job_id = %task.id, "job: a resumed transfer detached again; its helper is stopped");
             drop(detached);
-            WorkerOutcome::failed(
+            WorkerOutcome::unknown(
                 "transfer stopped: detached without a hand-over; check recovery data",
             )
         }
@@ -1300,7 +1318,15 @@ fn run_mutation(id: Uuid, req: crate::ops::mutate_helper::MutationReq) -> Worker
             error,
             no_trash,
         },
-        MutationDone::Err { message, no_trash } => WorkerOutcome::Failed { message, no_trash },
+        MutationDone::Err {
+            message,
+            no_trash,
+            known,
+        } => WorkerOutcome::Failed {
+            message,
+            no_trash,
+            known,
+        },
     }
 }
 
