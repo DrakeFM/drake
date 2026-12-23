@@ -1372,6 +1372,20 @@ impl DrakeWindow {
         })
     }
 
+    /// The folded part that comes back before the sidebar may: a folded
+    /// secondary with tabs waiting for it, else a folded preview.
+    pub(super) fn fold_waiting(&self) -> Option<&'static str> {
+        let imp = self.imp();
+        let panes = imp.panes.borrow();
+        if imp.secondary_folded.get() && !panes.is_split() && !panes.returning().is_empty() {
+            Some("secondary")
+        } else if imp.preview_folded.get() {
+            Some("preview")
+        } else {
+            None
+        }
+    }
+
     #[cfg_attr(not(feature = "test-hooks"), allow(clippy::unused_self))]
     fn note_fold(&self, what: &'static str) {
         tracing::debug!(what, "pane: fold step");
@@ -1427,6 +1441,8 @@ impl DrakeWindow {
                 );
                 self.imp().secondary_folded.set(false);
                 self.note_fold("secondary-forgotten");
+                // The sidebar no longer waits for it.
+                self.decide_sidebar(true);
             }
             super::fold::Step::UnfoldSecondary => {
                 if self.split(false) {

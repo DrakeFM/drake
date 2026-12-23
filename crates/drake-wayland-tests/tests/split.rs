@@ -1878,6 +1878,59 @@ fn split_preview_divider_drag_folds_and_unfolds_the_secondary_live() {
     });
 }
 
+/// Room comes back in the reverse order it ran out: a window widened step
+/// by step after the sidebar and then the secondary folded brings the
+/// secondary back first and the sidebar only after it; no width shows the
+/// sidebar beside a single pane while the secondary waits.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_wider_window_brings_the_secondary_back_before_the_sidebar() {
+    session("split_unfold_order", "shallow", |b| {
+        let limit = wide_split(b)?;
+        let width = |px: i64| u64::try_from(px).unwrap_or(0);
+        b.run.set_window_size(width(limit - 40), 700)?;
+        b.settle_for(
+            "the secondary folds below the limit",
+            std::time::Duration::from_secs(8),
+            |b| {
+                let (split, folded, ..) = fold_state(b)?;
+                Ok(!split && folded)
+            },
+        )?;
+        pause(1.0);
+        let mut seen = Vec::new();
+        let mut px = limit - 40;
+        while px <= (limit + 400).min(1600) {
+            b.run.set_window_size(width(px), 700)?;
+            pause(0.6);
+            let p = panes(b)?;
+            let (split, folded) = (truthy(&p["split"]), truthy(&p["folded"]));
+            let sidebar = !truthy(&p["sidebar_hidden"]);
+            seen.push(json!({"window": px, "split": split, "folded": folded,
+                "sidebar": sidebar, "need": p["need"], "avail": p["avail"]}));
+            if sidebar && !split && folded {
+                b.run.record("order", json!({"steps": seen}))?;
+                b.run.screenshot("unfold-order-failure")?;
+                return Err(Error::Assertion(format!(
+                    "the sidebar came back before the secondary at {px} px: {p}"
+                )));
+            }
+            px += 24;
+        }
+        b.run.record("order", json!({"steps": seen}))?;
+        let p = panes(b)?;
+        let (split, _, steps, ..) = fold_state(b)?;
+        require(
+            split && !truthy(&p["sidebar_hidden"]),
+            format!("both are back in a wide window: {p}"),
+        )?;
+        require(
+            steps == ["fold-secondary", "unfold-secondary"],
+            format!("one fold, one return: {steps:?}"),
+        )
+    });
+}
+
 /// A window narrowed with the preview open folds the preview before a pane.
 #[test]
 #[ignore = "needs the private compositor of cargo xtask test-wayland"]

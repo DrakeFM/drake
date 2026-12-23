@@ -3229,13 +3229,27 @@ impl DrakeWindow {
             .as_ref()
             .map_or(0, width_probe::WidthProbe::last_width);
         let measured_without = imp.sidebar_hidden.get() && !imp.sidebar_hidden_for_theater.get();
-        let fits = min_file_view == 0
+        let mut fits = min_file_view == 0
             || file_view == 0
             || if measured_without {
                 file_view - width - HANDLE_PX >= min_file_view
             } else {
                 file_view >= min_file_view
             };
+        // Room comes back in the reverse order it ran out: a folded part
+        // that waits to come back returns before the sidebar does.
+        if let Some(waiting) = self.fold_waiting().filter(|_| fits && measured_without) {
+            tracing::debug!(
+                waiting,
+                file_view,
+                sidebar = width,
+                min_file_view,
+                need = self.fold_widths().map(|w| w.need),
+                slack = crate::tuning::tabs::UNFOLD_SLACK_PX,
+                "sidebar: stays folded, a folded part comes back first"
+            );
+            fits = false;
+        }
         let show = !theater && fits;
         imp.sidebar_hidden_for_theater.set(!show && fits);
         if imp.sidebar_hidden.get() != show {
