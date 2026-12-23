@@ -825,6 +825,46 @@ mod tests {
     }
 
     #[test]
+    fn a_cancel_from_the_wire_reaches_the_window_with_its_local_id_and_job() {
+        let dir = scratch("cancel");
+        let state = DaemonState::new();
+        let sock = dir.join("w.sock");
+        let server = fake_window(&sock, 7, dir.to_path_buf());
+        let public = block(state.register(10, 7, sock, None));
+        let job = uuid::Uuid::from_u128(42);
+        let line = format!(
+            r#"{{"protocol":{DAEMON_PROTOCOL},"cmd":"Cmd","command":{{"op":"cancel_job","window_id":{public},"id":"{job}"}}}}"#
+        );
+        let reply = block(reply_for(&line, &state, Vec::new()));
+        let got = server.join().expect("fake window").expect("a command");
+        assert!(
+            matches!(got, Command::CancelJob { window_id: 7, id } if id == job),
+            "{got:?}"
+        );
+        assert!(
+            matches!(
+                reply,
+                DaemonReply::Cmd {
+                    result: CommandResult::Text { .. }
+                }
+            ),
+            "{reply:?}"
+        );
+    }
+
+    #[test]
+    fn a_held_cancel_for_an_unknown_job_is_refused_by_name() {
+        let state = DaemonState::new();
+        let job = uuid::Uuid::from_u128(42);
+        let line =
+            format!(r#"{{"protocol":{DAEMON_PROTOCOL},"cmd":"CancelHeldJob","id":"{job}"}}"#);
+        let DaemonReply::Error { message } = block(reply_for(&line, &state, Vec::new())) else {
+            panic!("an unknown held job was cancelled")
+        };
+        assert_eq!(message, format!("draked holds no job {job}"));
+    }
+
+    #[test]
     fn a_snapshot_reports_the_public_id() {
         let dir = scratch("snapshot");
         let state = DaemonState::new();

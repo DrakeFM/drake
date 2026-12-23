@@ -204,18 +204,22 @@ impl Jobs {
         r.entries.iter().map(|e| e.held(now)).collect()
     }
 
+    /// Asks held job `id` to stop; a job already cancelling is asked again.
     pub fn cancel(&self, id: Uuid) -> Result<(), String> {
         let mut r = self.registry();
-        match r.entries.iter_mut().find(|e| e.id == id) {
-            Some(e) => {
-                if e.cancel("CancelHeldJob") {
-                    Ok(())
-                } else {
-                    Err(format!("held job {id} already ended"))
-                }
-            }
-            None => Err(format!("draked holds no job {id}")),
+        let Some(e) = r.entries.iter_mut().find(|e| e.id == id) else {
+            tracing::info!(target: "draked::jobs", job = %id, "cancel refused: no such held job");
+            return Err(format!("draked holds no job {id}"));
+        };
+        if let Status::Ended { outcome, .. } = &e.status {
+            tracing::info!(target: "draked::jobs", job = %id, outcome, "cancel refused: already ended");
+            return Err(format!("held job {id} already ended: {outcome}"));
         }
+        if e.status == Status::Cancelling {
+            tracing::debug!(target: "draked::jobs", job = %id, "cancel repeated");
+        }
+        e.cancel("CancelHeldJob");
+        Ok(())
     }
 
     /// Takes over a helper from a closing window. Once the descriptors are
@@ -851,7 +855,22 @@ mod tests {
         assert_eq!(jobs.cancel(Uuid::from_u128(1)), Ok(()));
         assert!(rx.try_recv().is_ok(), "the pump got the cancel");
         assert!(matches!(jobs.list()[0].state, HeldState::Cancelling));
-        assert!(jobs.cancel(Uuid::from_u128(2)).is_err(), "already ended");
-        assert!(jobs.cancel(Uuid::from_u128(3)).is_err(), "unknown");
+        assert_eq!(
+            jobs.cancel(Uuid::from_u128(1)),
+            Ok(()),
+            "a repeat is no error"
+        );
+        assert!(rx.try_recv().is_ok(), "a repeat reaches the pump again");
+        assert_eq!(
+            jobs.cancel(Uuid::from_u128(2)),
+            Err(format!(
+                "held job {} already ended: done",
+                Uuid::from_u128(2)
+            ))
+        );
+        assert_eq!(
+            jobs.cancel(Uuid::from_u128(3)),
+            Err(format!("draked holds no job {}", Uuid::from_u128(3)))
+        );
     }
 }

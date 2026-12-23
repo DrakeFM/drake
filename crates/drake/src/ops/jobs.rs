@@ -483,6 +483,17 @@ impl JobMsg {
     }
 }
 
+/// What [`JobManager::cancel`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelRequest {
+    Requested,
+    /// The job was already asked to stop.
+    Repeated,
+    /// Its pump has ended; its result waits for the fold.
+    Ended,
+    Unknown,
+}
+
 pub struct JobHandle {
     pub id: Uuid,
     pub kind: JobKind,
@@ -655,16 +666,28 @@ impl JobManager {
         self.jobs.values()
     }
 
-    pub fn cancel(&self, id: Uuid) -> bool {
-        match self.jobs.get(&id) {
-            Some(h) => {
-                h.progress.request_cancel();
-                if let Some(cancel) = &h.cancel {
-                    let _ = cancel.send(());
-                }
-                true
-            }
-            None => false,
+    /// Asks job `id` to stop. A job asked before is asked again: the
+    /// request is idempotent. A job whose pump has ended keeps its result.
+    pub fn cancel(&self, id: Uuid) -> CancelRequest {
+        let Some(h) = self.jobs.get(&id) else {
+            tracing::info!(job_id = %id, "job: cancel refused, no such job");
+            return CancelRequest::Unknown;
+        };
+        if h.phase.get() == JobPhase::Ended {
+            tracing::info!(job_id = %id, "job: cancel refused, its pump already ended");
+            return CancelRequest::Ended;
+        }
+        let repeated = h.progress.is_cancelled();
+        h.progress.request_cancel();
+        if let Some(cancel) = &h.cancel {
+            let _ = cancel.send(());
+        }
+        if repeated {
+            tracing::debug!(job_id = %id, "job: cancel repeated");
+            CancelRequest::Repeated
+        } else {
+            tracing::info!(job_id = %id, phase = ?h.phase.get(), "job: cancel requested");
+            CancelRequest::Requested
         }
     }
 
@@ -1405,5 +1428,31 @@ mod claim_tests {
             .claims(id),
             [Claim::write("/s")]
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cancel_reaches_a_live_job_and_leaves_an_ended_one_alone() {
+        let mut jobs = JobManager::new();
+        let live = Uuid::from_u128(1);
+        let ended = Uuid::from_u128(2);
+        jobs.track_synthetic(live, JobKind::Copy);
+        jobs.track_synthetic(ended, JobKind::Copy);
+        jobs.jobs[&ended].phase.set(JobPhase::Ended);
+
+        assert_eq!(jobs.cancel(live), CancelRequest::Requested);
+        assert!(jobs.jobs[&live].progress.is_cancelled());
+        assert_eq!(jobs.cancel(live), CancelRequest::Repeated);
+
+        assert_eq!(jobs.cancel(ended), CancelRequest::Ended);
+        assert!(
+            !jobs.jobs[&ended].progress.is_cancelled(),
+            "an ended job's result is not marked cancelled"
+        );
+        assert_eq!(jobs.cancel(Uuid::from_u128(3)), CancelRequest::Unknown);
     }
 }

@@ -304,13 +304,18 @@ pub fn dispatch(core: &Rc<RefCell<WindowCore>>, cmd: Command) -> CommandResult {
         Command::ModeTransition { action, .. } => mode_transition(core, &action),
 
         Command::CancelJob { id, .. } => {
-            let c = core.borrow();
-            if c.jobs.cancel(id) {
-                CommandResult::Text {
+            use crate::ops::jobs::CancelRequest;
+            match core.borrow().jobs.cancel(id) {
+                CancelRequest::Requested => CommandResult::Text {
                     text: format!("cancelling job {id}"),
-                }
-            } else {
-                CommandResult::error(format!("no such job: {id}"))
+                },
+                CancelRequest::Repeated => CommandResult::Text {
+                    text: format!("job {id} is already cancelling"),
+                },
+                CancelRequest::Ended => CommandResult::error(format!(
+                    "job {id} already ended; its result is being applied"
+                )),
+                CancelRequest::Unknown => CommandResult::error(format!("no such job: {id}")),
             }
         }
         Command::ListJobs { .. } => CommandResult::Text {
