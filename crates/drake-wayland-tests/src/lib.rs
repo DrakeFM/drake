@@ -484,6 +484,19 @@ pub fn window_rect(tree: &Value, pid: u32) -> Option<&Value> {
         .find_map(|child| window_rect(child, pid))
 }
 
+/// Focuses the Drake window of process `pid` as soon as the compositor has
+/// mapped it, for at most `timeout`. A process can answer on its sockets
+/// before its toplevel is in the tree, and until then `swaymsg [pid=…] focus`
+/// matches no window and fails.
+pub fn focus_window(pid: u32, timeout: Duration) -> Result<()> {
+    wait_until(
+        &format!("the window of process {pid} is mapped"),
+        timeout,
+        || Ok(window_rect(&sway_tree()?, pid).is_some()),
+    )?;
+    swaymsg(&[&format!("[pid={pid}]"), "focus"])
+}
+
 /// The median of `samples`: the mean of the middle two for an even count.
 pub fn median(samples: &[f64]) -> f64 {
     let mut sorted = samples.to_vec();

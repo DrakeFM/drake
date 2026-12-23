@@ -52,9 +52,9 @@ mod graceful_stop {
     use std::time::{Duration, Instant};
 
     use harness::{
-        array, binaries, evidence_root, exchange, finish_evidence, json, output_with_timeout,
-        require, require_wayland, sway_tree, swaymsg, truthy, wait_until, window_socket, Binaries,
-        Error, Hangfs, Result, Run, DEFAULT_WAIT,
+        array, binaries, evidence_root, exchange, finish_evidence, focus_window, json,
+        output_with_timeout, require, require_wayland, sway_tree, truthy, wait_until,
+        window_socket, Binaries, Error, Hangfs, Result, Run, DEFAULT_WAIT,
     };
     use rustix::process::{Pid, Signal};
     use serde_json::Value;
@@ -380,8 +380,7 @@ mod graceful_stop {
     }
 
     fn focus(run: &mut Run) -> Result<()> {
-        let criterion = format!("[pid={}]", run.app_pid()?);
-        swaymsg(&[&criterion, "focus"])?;
+        focus_window(run.app_pid()?, DEFAULT_WAIT)?;
         wait_until("window active", DEFAULT_WAIT, || {
             Ok(truthy(&run.inspect()?["keys"]["active"]))
         })
