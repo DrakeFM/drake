@@ -657,6 +657,127 @@ mod lifecycle {
             assert_eq!(fs::read(f.path("src/file")).unwrap(), b"NEW");
         }
     }
+    /// A transfer handed over to a holder process (as to `draked`), which is
+    /// then killed. Held after its first leaf and the holder killed first, the
+    /// helper sees its input end and rolls back (`parent-closed`). Released
+    /// after its last leaf, it reports `Done` to the holder, which never
+    /// acknowledges and is killed: the helper keeps its journal and recovery
+    /// offers it, exactly as for a dead window.
+    #[test]
+    fn a_killed_holder_of_a_handed_over_transfer_recovers_as_a_dead_window() {
+        use drake::ops::transfer_helper::client;
+        for (occurrence, before_ack) in [(1, false), (2, true)] {
+            let f = fixture();
+            let id = uuid::Uuid::new_v4();
+            let gate = Gate::new("leaf-committed", None, occurrence, id);
+            let (cancel, cancel_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (detach, detach_rx) = tokio::sync::oneshot::channel();
+            let request = client::TransferRequest {
+                id,
+                kind: drake::core::JobKind::Copy,
+                sources: vec![f.path("src/file"), f.path("src/second")],
+                dest: f.path("dst"),
+                conflict: drake::core::ConflictPolicy::Overwrite,
+                cohort: None,
+            };
+            let task = drake::TOKIO.spawn(client::run_with_exe_detachable(
+                exe(),
+                gate.env(&f),
+                request,
+                Arc::new(drake::ops::transfer::Progress::new()),
+                cancel_rx,
+                detach_rx,
+            ));
+            let end = Instant::now() + DEADLINE;
+            let (stream, pid) = loop {
+                match gate.listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_read_timeout(Some(DEADLINE)).unwrap();
+                        let mut line = String::new();
+                        BufReader::new(&stream).read_line(&mut line).unwrap();
+                        let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        assert_eq!(event["occurrence"], occurrence);
+                        break (
+                            stream,
+                            u32::try_from(event["pid"].as_u64().unwrap()).unwrap(),
+                        );
+                    }
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < end =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    other => panic!("leaf {occurrence}: {other:?}"),
+                }
+            };
+            let asked = detach.send(());
+            let (result, _) = await_one(task).unwrap();
+            assert!(
+                asked.is_ok(),
+                "leaf {occurrence}: the pump ended before the detach: {result:?}"
+            );
+            let client::TransferResult::Detached(detached) = result else {
+                panic!("leaf {occurrence}: expected a detach, got {result:?}");
+            };
+            assert_eq!(detached.parts.pid(), Some(pid));
+            // The holder keeps the helper's input and output open, as draked
+            // does, and never reads or acknowledges.
+            let fds = detached.parts.fds();
+            let mut holder = Command::new("sleep")
+                .arg("600")
+                .stdin(Stdio::from(fds.stdout.try_clone_to_owned().unwrap()))
+                .stdout(Stdio::from(fds.stdin.try_clone_to_owned().unwrap()))
+                .spawn()
+                .unwrap();
+            detached.release();
+            drop(cancel);
+            if before_ack {
+                release(stream);
+                let end = Instant::now() + DEADLINE;
+                while !fs::read(journal(&f, id)).is_ok_and(|raw| raw.ends_with(b"done\0\0")) {
+                    assert!(Instant::now() < end, "the helper never recorded done");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                holder.kill().unwrap();
+                holder.wait().unwrap();
+            } else {
+                holder.kill().unwrap();
+                holder.wait().unwrap();
+                release(stream);
+            }
+            let end = Instant::now() + DEADLINE;
+            loop {
+                let exited = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+                    Ok(stat) => stat
+                        .rsplit_once(") ")
+                        .is_some_and(|(_, rest)| rest.starts_with('Z')),
+                    Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                };
+                if exited {
+                    break;
+                }
+                assert!(
+                    Instant::now() < end,
+                    "leaf {occurrence}: the helper did not exit"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if before_ack {
+                scan(&f, id, 1);
+                assert_eq!(fs::read(f.path("dst/file")).unwrap(), b"NEW");
+                recovered(&f, id, "revert");
+                assert_eq!(fs::read(f.path("dst/file")).unwrap(), b"OLD");
+                assert!(!f.path("dst/second").exists());
+            } else {
+                assert_eq!(fs::read(f.path("dst/file")).unwrap(), b"OLD");
+                assert!(!f.path("dst/second").exists());
+                scan(&f, id, 0);
+                assert!(!journal(&f, id).exists());
+            }
+            assert_eq!(fs::read(f.path("src/file")).unwrap(), b"NEW");
+        }
+    }
+
     #[test]
     fn lost_window_releases_scopes_only_after_worker_exit() {
         let f = fixture();
