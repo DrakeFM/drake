@@ -9,6 +9,9 @@
 //!   retired and the next start finds nothing to recover.
 //! - `trash_handed_over`: a trash batch of six files held after its second
 //!   file. Handed over; released, `draked` trashes the other four.
+//! - `undo_handed_over`: the undo of a move out of a hangfs mount, held in
+//!   its blocked write back into it. Handed over; released, `draked` finishes
+//!   the undo, acknowledges it and its journal is retired.
 //! - `two_jobs_handed_over`: the held copy and the held trash at one close.
 //! - `daemon_stop_rolls_back`: a handed-over held copy, then SIGTERM to
 //!   `draked`: it cancels the copy, which rolls back once released; `draked`
@@ -408,6 +411,51 @@ mod close_running {
                 &job,
             )?;
             require(left_in(&dir)?.is_empty(), "files left after the batch")?;
+            next_start_clean(s)
+        });
+    }
+
+    #[test]
+    #[ignore = "needs the private compositor of cargo xtask test-wayland"]
+    fn undo_handed_over() {
+        session("undo", true, &[], |s| {
+            let fsroot = s.run.root.join("fuse");
+            fs::create_dir(&fsroot)?;
+            let mut hangfs = Hangfs::with_threshold(&fsroot, &s.binaries, Some("1"))?;
+            hangfs.release();
+            let original = hangfs.backing.join("moved synthetic.bin");
+            File::create(&original)?.set_len(COPY_BYTES)?;
+            let id = s.run.job(
+                "move",
+                json!({"sources": [path_text(&hangfs.mount.join("moved synthetic.bin"))],
+                       "destination": path_text(&s.run.a), "conflict": "overwrite"}),
+            )?;
+            s.run.terminal(&id, "ok")?;
+            require(!original.exists(), "the forward move left its source")?;
+            hangfs.arm()?;
+            let undo = s.run.window_job("undo", Value::Null)?;
+            hangfs.reached()?;
+            s.run.held_row(&undo, true)?;
+            s.fs = Some(hangfs);
+            handed_over(s, &undo)?;
+            require(held(s, &undo)?["kind"] == "reversal", "not a reversal")?;
+            release_copy(s);
+            let job = until_held_ended(s, &undo)?;
+            require(
+                job["failed"] == false && text(&job["outcome"], "outcome")?.starts_with("done"),
+                &job,
+            )?;
+            require(
+                fs::metadata(&original)?.len() == COPY_BYTES,
+                "the undo did not move the file back",
+            )?;
+            require(
+                !s.run.a.join("moved synthetic.bin").exists(),
+                "the undo left the moved file",
+            )?;
+            wait_until("reversal journal retired after the Ack", secs(10), || {
+                Ok(journals(&s.run)?.is_empty())
+            })?;
             next_start_clean(s)
         });
     }
