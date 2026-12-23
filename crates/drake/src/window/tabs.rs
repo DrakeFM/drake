@@ -235,6 +235,84 @@ thread_local! {
         std::cell::RefCell::default();
 }
 
+/// The width of every tab the notebook's header shows, in strip order.
+#[cfg(feature = "test-hooks")]
+pub(super) fn strip_tab_widths(notebook: &gtk4::Notebook) -> Vec<i32> {
+    let Some(header) = std::iter::successors(notebook.first_child(), gtk4::Widget::next_sibling)
+        .find(|w| w.css_name() == "header")
+        .filter(gtk4::prelude::WidgetExt::is_mapped)
+    else {
+        return Vec::new();
+    };
+    let Some(tabs) = std::iter::successors(header.first_child(), gtk4::Widget::next_sibling)
+        .find(|w| w.css_name() == "tabs")
+    else {
+        return Vec::new();
+    };
+    std::iter::successors(tabs.first_child(), gtk4::Widget::next_sibling)
+        .filter(|w| w.css_name() == "tab" && w.is_mapped())
+        .map(|w| w.width())
+        .collect()
+}
+
+/// How many text runs the notebook's header draws: one per tab whose entry
+/// is painted, as the strip looks on screen.
+#[cfg(feature = "test-hooks")]
+pub(super) fn strip_drawn_labels(notebook: &gtk4::Notebook) -> Option<usize> {
+    let header = std::iter::successors(notebook.first_child(), gtk4::Widget::next_sibling)
+        .find(|w| w.css_name() == "header")
+        .filter(gtk4::prelude::WidgetExt::is_mapped)?;
+    Some(drawn_texts(&header))
+}
+
+/// How many text runs `widget` draws.
+#[cfg(feature = "test-hooks")]
+pub(super) fn drawn_texts(header: &gtk4::Widget) -> usize {
+    use gtk4::gsk::{self, RenderNodeType};
+    fn count(node: &gsk::RenderNode) -> usize {
+        let one = |n: gsk::RenderNode| count(&n);
+        match node.node_type() {
+            RenderNodeType::TextNode => 1,
+            RenderNodeType::ContainerNode => node
+                .downcast_ref::<gsk::ContainerNode>()
+                .map_or(0, |c| (0..c.n_children()).map(|i| one(c.child(i))).sum()),
+            RenderNodeType::TransformNode => node
+                .downcast_ref::<gsk::TransformNode>()
+                .map_or(0, |n| one(n.child())),
+            RenderNodeType::ClipNode => node
+                .downcast_ref::<gsk::ClipNode>()
+                .map_or(0, |n| one(n.child())),
+            RenderNodeType::RoundedClipNode => node
+                .downcast_ref::<gsk::RoundedClipNode>()
+                .map_or(0, |n| one(n.child())),
+            RenderNodeType::OpacityNode => node
+                .downcast_ref::<gsk::OpacityNode>()
+                .map_or(0, |n| one(n.child())),
+            RenderNodeType::DebugNode => node
+                .downcast_ref::<gsk::DebugNode>()
+                .map_or(0, |n| one(n.child())),
+            RenderNodeType::ColorMatrixNode => node
+                .downcast_ref::<gsk::ColorMatrixNode>()
+                .map_or(0, |n| one(n.child())),
+            RenderNodeType::ShadowNode => node
+                .downcast_ref::<gsk::ShadowNode>()
+                .map_or(0, |n| one(n.child())),
+            RenderNodeType::BlurNode => node
+                .downcast_ref::<gsk::BlurNode>()
+                .map_or(0, |n| one(n.child())),
+            _ => 0,
+        }
+    }
+    let paintable = gtk4::WidgetPaintable::new(Some(header));
+    let snapshot = gtk4::Snapshot::new();
+    paintable.snapshot(
+        &snapshot,
+        f64::from(header.width()),
+        f64::from(header.height()),
+    );
+    snapshot.to_node().map_or(0, |n| count(&n))
+}
+
 #[cfg(feature = "test-hooks")]
 fn record_strip_frame(notebook: &gtk4::Notebook) {
     let Some(header) = std::iter::successors(notebook.first_child(), gtk4::Widget::next_sibling)
@@ -360,7 +438,180 @@ fn strip_spot(notebook: &gtk4::Notebook, x: f64, y: f64) -> String {
     "strip end".to_owned()
 }
 
+/// Where a tab dropped at `x` of `header` goes among `pane`'s tabs other
+/// than `dragged`: after every tab whose middle lies left of `x`.
+fn strip_drop_index(pane: &Pane, dragged: &Rc<Tab>, header: &gtk4::Widget, x: f64) -> usize {
+    pane.tabs()
+        .iter()
+        .filter(|t| !Rc::ptr_eq(t, dragged))
+        .filter_map(|t| {
+            let entry = t.strip_entry.borrow().clone()?;
+            let tab_widget = entry.parent()?;
+            tab_widget.compute_bounds(header)
+        })
+        .filter(|b| f64::from(b.x() + b.width() / 2.0) < x)
+        .count()
+}
+
 impl DrakeWindow {
+    /// Tab drops on `pane`'s strip are Drake's: GTK's own drop target on the
+    /// tabs, which would move the page between notebooks behind the model's
+    /// back, comes off, and a target on the strip hands the tab and the drop
+    /// position to the pane model. A drop on the pane's list is the pane
+    /// region's (see `setup_pane_region`).
+    fn take_tab_drops(&self, pane: &Rc<Pane>, notebook: &gtk4::Notebook) {
+        let Some(header) =
+            std::iter::successors(notebook.first_child(), gtk4::Widget::next_sibling)
+                .find(|w| w.css_name() == "header")
+        else {
+            return;
+        };
+        if let Some(tabs) = std::iter::successors(header.first_child(), gtk4::Widget::next_sibling)
+            .find(|w| w.css_name() == "tabs")
+        {
+            let controllers = tabs.observe_controllers();
+            let own: Vec<gtk4::DropTarget> = (0..controllers.n_items())
+                .filter_map(|i| controllers.item(i).and_downcast::<gtk4::DropTarget>())
+                .collect();
+            for target in own {
+                tabs.remove_controller(&target);
+            }
+        }
+        let drop = gtk4::DropTarget::new(
+            gtk4::NotebookPage::static_type(),
+            gtk4::gdk::DragAction::MOVE,
+        );
+        let win = self.downgrade();
+        let weak_pane = Rc::downgrade(pane);
+        let weak_header = header.downgrade();
+        drop.connect_drop(move |_, value, x, y| {
+            let (Some(win), Some(pane), Some(header)) =
+                (win.upgrade(), weak_pane.upgrade(), weak_header.upgrade())
+            else {
+                return false;
+            };
+            let Ok(page) = value.get::<gtk4::NotebookPage>() else {
+                return false;
+            };
+            let child = page.child();
+            let Some(tab) = win
+                .imp()
+                .panes
+                .borrow()
+                .all_tabs()
+                .into_iter()
+                .find(|t| t.page.borrow().as_ref() == Some(&child))
+            else {
+                return false;
+            };
+            let index = strip_drop_index(&pane, &tab, &header, x);
+            tracing::debug!(tab = tab.id.raw(), pane = ?pane.role, x, y, index, "tab drag: drop on the strip");
+            // The move waits until the drag has finished with the page.
+            let win = win.downgrade();
+            let role = pane.role;
+            let tab_ref = TabRef::of(&tab);
+            glib::idle_add_local_once(move || {
+                let (Some(win), Some(tab)) = (win.upgrade(), tab_ref.open()) else {
+                    return;
+                };
+                let from = win.imp().panes.borrow().pane_of(&tab).map(|p| p.role);
+                if from == Some(role) {
+                    win.reorder_tab_to(&tab, index);
+                } else {
+                    win.move_tab_to(&tab, role, super::pane::Place::At(index));
+                }
+            });
+            true
+        });
+        header.add_controller(drop);
+    }
+
+    /// Moves `tab` to `index` of its pane's strip: the model first, then the
+    /// notebook follows.
+    pub(super) fn reorder_tab_to(&self, tab: &Rc<Tab>, index: usize) {
+        let Some(pane) = self.imp().panes.borrow().pane_of(tab) else {
+            return;
+        };
+        pane.reorder(tab, index);
+        let reshaping = self.imp().reshaping.replace(true);
+        self.sync_pages(&pane);
+        self.imp().reshaping.set(reshaping);
+        self.check_panes_match("reorder");
+    }
+
+    /// Watches every tab drag from its start: when it has finished, the
+    /// strips are laid out again (see [`Self::relayout_strips`]). A
+    /// cancelled drag is finished here: GTK 4.24's notebook cleans up only
+    /// on `dnd-finished` and after a cancel stays in its detach state,
+    /// where it does not draw its shown tab; emitting the signal runs that
+    /// cleanup. The watch sits on the window, which a tab drag enters as
+    /// soon as it begins.
+    pub(super) fn watch_tab_drags(&self) {
+        let motion = gtk4::DropControllerMotion::new();
+        let win = self.downgrade();
+        let watched: Rc<std::cell::RefCell<Option<glib::WeakRef<gtk4::gdk::Drag>>>> = Rc::default();
+        motion.connect_enter(move |c, _, _| {
+            let Some(drag) = c.drop().and_then(|d| d.drag()) else {
+                return;
+            };
+            if !drag
+                .formats()
+                .contains_type(gtk4::NotebookPage::static_type())
+            {
+                return;
+            }
+            if watched
+                .borrow()
+                .as_ref()
+                .and_then(glib::WeakRef::upgrade)
+                .is_some_and(|w| w == drag)
+            {
+                return;
+            }
+            watched.replace(Some(drag.downgrade()));
+            tracing::debug!("tab drag: begins");
+            drag.connect_cancel(|drag, reason| {
+                tracing::debug!(?reason, "tab drag: cancelled, its strip ends the drag");
+                drag.emit_by_name::<()>("dnd-finished", &[]);
+            });
+            drag.connect_drop_performed(|_| tracing::debug!("tab drag: drop performed"));
+            let win = win.clone();
+            drag.connect_dnd_finished(move |_| {
+                tracing::debug!("tab drag: finished");
+                let Some(win) = win.upgrade() else {
+                    return;
+                };
+                win.relayout_strips();
+                // Once more after the move a drop queued; that idle runs
+                // before this one.
+                let win = win.downgrade();
+                glib::idle_add_local_full(glib::Priority::LOW, move || {
+                    if let Some(win) = win.upgrade() {
+                        win.relayout_strips();
+                    }
+                    glib::ControlFlow::Break
+                });
+            });
+        });
+        self.add_controller(motion);
+    }
+
+    /// Lays every strip entry out again once a tab drag has ended. After a
+    /// drag, GTK 4.24 can leave the dragged tab at the place it had while
+    /// following the pointer, with its entry drawing nothing, until the
+    /// strip is laid out again: the strip shows a gap and the next tab
+    /// stretched over it.
+    fn relayout_strips(&self) {
+        tracing::debug!("tab drag: strips laid out again");
+        for pane in self.imp().panes.borrow().all() {
+            for tab in pane.tabs() {
+                if let Some(entry) = tab.strip_entry.borrow().as_ref() {
+                    entry.queue_resize();
+                }
+            }
+        }
+    }
+
     /// Logs everything a tab drag does to `pane`'s notebook: presses and
     /// releases on it, a drag passing over it, and the pages GTK adds,
     /// removes, reorders and switches. After each page change the model and
@@ -495,8 +746,8 @@ impl DrakeWindow {
         notebook.set_hexpand(true);
         notebook.set_vexpand(true);
         notebook.set_focus_on_click(false);
-        notebook.set_group_name(Some("drake-tabs"));
         silence_notebook_keys(&notebook);
+        self.take_tab_drops(pane, &notebook);
 
         let plus = gtk4::Button::from_icon_name("list-add-symbolic");
         plus.add_css_class("flat");
@@ -564,16 +815,6 @@ impl DrakeWindow {
                     return;
                 };
                 let old = pane.active();
-                let detached = old
-                    .page
-                    .borrow()
-                    .as_ref()
-                    .is_none_or(|p| nb.page_num(p).is_none());
-                if detached {
-                    // A tab dragged out of this strip: the move settles both panes.
-                    tracing::debug!(pane = ?pane.role, active = old.id.raw(), "tab drag: shown page changed after the active tab's page left");
-                    return;
-                }
                 let Some(new) = pane
                     .tabs()
                     .into_iter()
@@ -608,43 +849,9 @@ impl DrakeWindow {
                     .into_iter()
                     .find(|t| t.page.borrow().as_ref() == Some(child));
                 if let Some(tab) = tab {
-                    pane.reorder(&tab, index as usize);
-                    tracing::debug!(tab = tab.id.raw(), index, "tab: reordered");
+                    tracing::debug!(tab = tab.id.raw(), index, "tab: reordered in its strip");
+                    win.reorder_tab_to(&tab, index as usize);
                 }
-            });
-        }
-        {
-            let win = self.downgrade();
-            let role = pane.role;
-            notebook.connect_page_added(move |_, child, index| {
-                let Some(win) = win.upgrade() else {
-                    return;
-                };
-                if win.imp().reshaping.get() {
-                    return;
-                }
-                let tab = win.imp().panes.borrow().all().into_iter().find_map(|p| {
-                    p.tabs()
-                        .into_iter()
-                        .find(|t| t.page.borrow().as_ref() == Some(child))
-                        .filter(|_| p.role != role)
-                });
-                let Some(tab) = tab else {
-                    return;
-                };
-                // A tab dropped here from the other strip; GTK has moved its
-                // page. The panes settle once the drag has finished.
-                tracing::debug!(tab = tab.id.raw(), to = ?role, index, "tab drag: GTK moved the page here, model move queued");
-                let win = win.downgrade();
-                let tab_ref = TabRef::of(&tab);
-                glib::idle_add_local_once(move || {
-                    let (Some(win), Some(tab)) = (win.upgrade(), tab_ref.open()) else {
-                        tracing::debug!(to = ?role, "tab drag: queued move dropped, the tab is gone");
-                        return;
-                    };
-                    let place = super::pane::Place::At(index as usize);
-                    win.move_tab_to(&tab, role, place);
-                });
             });
         }
         self.log_notebook_drags(pane, &notebook);

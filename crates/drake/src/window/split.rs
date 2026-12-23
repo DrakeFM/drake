@@ -34,6 +34,73 @@ pub(super) fn region_name(role: PaneRole) -> &'static str {
     }
 }
 
+/// The ids of the tabs whose pages `pane`'s notebook holds, in its order;
+/// `null` for a page no tab owns. The Wayland suites compare it with the
+/// model.
+#[cfg(feature = "test-hooks")]
+fn page_tabs(pane: &Rc<Pane>, all: &[Rc<Tab>]) -> Vec<Option<u64>> {
+    let Some(notebook) = pane.notebook.borrow().clone() else {
+        return Vec::new();
+    };
+    (0..notebook.n_pages())
+        .map(|i| {
+            notebook
+                .nth_page(Some(i))
+                .and_then(|child| page_owner(&child, all))
+        })
+        .collect()
+}
+
+/// The id of the tab whose page `pane`'s notebook shows.
+#[cfg(feature = "test-hooks")]
+fn current_page_tab(pane: &Rc<Pane>, all: &[Rc<Tab>]) -> Option<u64> {
+    let notebook = pane.notebook.borrow().clone()?;
+    let child = notebook.nth_page(notebook.current_page())?;
+    page_owner(&child, all)
+}
+
+/// Each page's strip entry as the notebook holds it: whose tab it is,
+/// whether the notebook's label for the page is that tab's own entry,
+/// whether the entry is visible and mapped, and its text.
+#[cfg(feature = "test-hooks")]
+fn page_labels(pane: &Rc<Pane>, all: &[Rc<Tab>]) -> Vec<serde_json::Value> {
+    let Some(notebook) = pane.notebook.borrow().clone() else {
+        return Vec::new();
+    };
+    (0..notebook.n_pages())
+        .filter_map(|i| notebook.nth_page(Some(i)))
+        .map(|child| {
+            let tab = all.iter().find(|t| t.page.borrow().as_ref() == Some(&child));
+            let label = notebook.tab_label(&child);
+            let own = tab.is_some_and(|t| t.strip_entry.borrow().as_ref() == label.as_ref());
+            serde_json::json!({
+                "tab": tab.map(|t| t.id.raw()),
+                "own": own,
+                "visible": label.as_ref().is_some_and(gtk4::prelude::WidgetExt::is_visible),
+                "mapped": label.as_ref().is_some_and(gtk4::prelude::WidgetExt::is_mapped),
+                "text": tab.and_then(|t| t.strip_label.borrow().as_ref().map(|l| l.text().to_string())),
+                "title": tab.map(|t| super::tabs::tab_title(&t.dir_model.current_path())),
+                "tab_widget": label.as_ref().and_then(gtk4::prelude::WidgetExt::parent).map(|w| serde_json::json!({
+                    "css": w.css_name().to_string(),
+                    "child_visible": w.is_child_visible(),
+                    "mapped": w.is_mapped(),
+                    "classes": w.css_classes().iter().map(ToString::to_string).collect::<Vec<_>>(),
+                    "bounds": w.compute_bounds(&notebook).map(|b| [b.x(), b.y(), b.width(), b.height()]),
+                    "opacity": w.opacity(),
+                    "texts": super::tabs::drawn_texts(&w),
+                })),
+            })
+        })
+        .collect()
+}
+
+#[cfg(feature = "test-hooks")]
+fn page_owner(child: &gtk4::Widget, all: &[Rc<Tab>]) -> Option<u64> {
+    all.iter()
+        .find(|t| t.page.borrow().as_ref() == Some(child))
+        .map(|t| t.id.raw())
+}
+
 /// The notebook that holds `page`, if any.
 fn owning_notebook(page: &gtk4::Widget) -> Option<gtk4::Notebook> {
     std::iter::successors(page.parent(), gtk4::Widget::parent)
@@ -93,6 +160,7 @@ impl DrakeWindow {
         split.set_shrink_start_child(false);
         split.set_shrink_end_child(false);
         self.watch_pane_divider(&split);
+        self.watch_tab_drags();
 
         let host = gtk4::Overlay::new();
         host.set_child(Some(&split));
@@ -506,7 +574,7 @@ impl DrakeWindow {
 
     /// Brings `pane`'s notebook to the pane's tabs, in order, showing its
     /// active tab. A page still in the other notebook leaves it first.
-    fn sync_pages(&self, pane: &Rc<Pane>) {
+    pub(super) fn sync_pages(&self, pane: &Rc<Pane>) {
         let Some(notebook) = pane.notebook.borrow().clone() else {
             return;
         };
@@ -626,15 +694,6 @@ impl DrakeWindow {
         }
         let moved = self.reshape(|p| p.move_tab(tab, to, place), FocusAfter::Pane(to));
         tracing::debug!(tab = tab.id.raw(), to = ?to, ?place, moved, "tab: moved to the other pane");
-        if !moved {
-            // A refused drag leaves the page where GTK put it: bring it back.
-            let panes: Vec<Rc<Pane>> = self.imp().panes.borrow().all();
-            let reshaping = self.imp().reshaping.replace(true);
-            for pane in &panes {
-                self.sync_pages(pane);
-            }
-            self.imp().reshaping.set(reshaping);
-        }
         moved
     }
 
@@ -747,6 +806,7 @@ impl DrakeWindow {
     #[cfg(feature = "test-hooks")]
     pub(super) fn validation_panes(&self) -> serde_json::Value {
         let panes = self.imp().panes.borrow();
+        let all = panes.all_tabs();
         let pane_json = |pane: &Rc<Pane>| {
             let rect = pane
                 .strip_probe
@@ -766,6 +826,11 @@ impl DrakeWindow {
                 "accent": pane.notebook.borrow().as_ref().is_some_and(|nb| nb.has_css_class("focused-pane")),
                 "strip_shown": pane.notebook.borrow().as_ref().is_some_and(gtk4::Notebook::shows_tabs),
                 "pages": pane.notebook.borrow().as_ref().map_or(0, gtk4::Notebook::n_pages),
+                "page_tabs": page_tabs(pane, &all),
+                "current_page_tab": current_page_tab(pane, &all),
+                "page_labels": page_labels(pane, &all),
+                "drawn_labels": pane.notebook.borrow().as_ref().and_then(super::tabs::strip_drawn_labels),
+                "tab_widths": pane.notebook.borrow().as_ref().map(super::tabs::strip_tab_widths),
                 "rect": rect,
             })
         };

@@ -418,6 +418,395 @@ fn split_tab_moves_by_drag() {
     });
 }
 
+/// Whether every pane's notebook shows exactly the model's tabs, in its
+/// order, with the model's active tab as the shown page; while its strip
+/// shows, every page has its own strip entry, visible and mapped, naming
+/// its folder, and no tab is wider than the cap. The accent line marks the
+/// focused pane only.
+fn widgets_match_model(p: &Value) -> std::result::Result<(), String> {
+    let focused = p["focused"].as_str().unwrap_or_default().to_lowercase();
+    for pane in ["primary", "secondary"] {
+        if p[pane].is_null() {
+            continue;
+        }
+        let model: Vec<Option<u64>> = ids(p, pane).into_iter().map(Some).collect();
+        let pages: Vec<Option<u64>> = p[pane]["page_tabs"]
+            .as_array()
+            .map_or_else(Vec::new, |a| a.iter().map(Value::as_u64).collect());
+        if pages != model {
+            return Err(format!("{pane}: pages {pages:?}, model {model:?}"));
+        }
+        if p[pane]["current_page_tab"].as_u64() != active_id(p, pane) {
+            return Err(format!(
+                "{pane}: shown page {}, active tab {:?}",
+                p[pane]["current_page_tab"],
+                active_id(p, pane)
+            ));
+        }
+        if truthy(&p[pane]["strip_shown"]) {
+            for label in p[pane]["page_labels"].as_array().into_iter().flatten() {
+                let ok = truthy(&label["own"])
+                    && truthy(&label["visible"])
+                    && truthy(&label["mapped"])
+                    && label["text"] == label["title"];
+                if !ok {
+                    return Err(format!("{pane}: strip entry {label}"));
+                }
+            }
+            if p[pane]["drawn_labels"].as_u64() != Some(model.len() as u64) {
+                return Err(format!(
+                    "{pane}: the strip draws {} entries for {} tabs",
+                    p[pane]["drawn_labels"],
+                    model.len()
+                ));
+            }
+            let widths: Vec<i64> = p[pane]["tab_widths"]
+                .as_array()
+                .map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_i64).collect());
+            if widths.len() != model.len() || widths.iter().any(|w| *w > 180) {
+                return Err(format!(
+                    "{pane}: tab widths {widths:?} for {} tabs",
+                    model.len()
+                ));
+            }
+        }
+        if truthy(&p[pane]["accent"]) != (pane == focused) {
+            return Err(format!(
+                "{pane}: accent {} with focus on {focused}",
+                p[pane]["accent"]
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Settles until the widgets match the model, failing with the last
+/// difference.
+fn settle_widgets(b: &mut Bindings, what: &str) -> Result<Value> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        let p = panes(b)?;
+        let last = match widgets_match_model(&p) {
+            Ok(()) => return Ok(p),
+            Err(e) => e,
+        };
+        if std::time::Instant::now() > deadline {
+            b.run.record("widgets-differ", json!({"panes": p}))?;
+            b.run.screenshot("widgets-differ")?;
+            return Err(Error::Assertion(format!("{what}: {last}")));
+        }
+        pause(0.2);
+    }
+}
+
+/// The tab with `id` in a pane's tab list.
+fn tab_json<'a>(p: &'a Value, pane: &str, id: u64) -> Option<&'a Value> {
+    p[pane]["tabs"]
+        .as_array()?
+        .iter()
+        .find(|t| t["id"].as_u64() == Some(id))
+}
+
+/// A point on a pane's strip over the middle of its tab `index`.
+fn tab_point(p: &Value, pane: &str, index: usize) -> (f64, f64) {
+    let widths: Vec<f64> = p[pane]["tab_widths"]
+        .as_array()
+        .map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_f64).collect());
+    let left: f64 = widths.iter().take(index).sum();
+    let own = widths.get(index).copied().unwrap_or(180.0);
+    strip_point(p, pane, 32.0 + left + own / 2.0)
+}
+
+/// A tab dragged with the pointer onto the middle of the other pane's strip
+/// moves there in the model and in the widgets alike: both notebooks show
+/// exactly their pane's tabs, the moved tab is the target's active tab at
+/// the drop position with its home there, its pane is focused and its width
+/// stays capped.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_tab_drag_onto_strip_keeps_widgets_and_model_together() {
+    session("split_drag_strip", "shallow", |b| {
+        let a = b.run.a.clone();
+        b.run.set_window_size(1600, 800)?;
+        b.run.goto(&a)?;
+        b.focus_file_view()?;
+        chord(&["ctrl"], "t")?;
+        chord(&["ctrl"], "t")?;
+        b.settle("three tabs", |b| Ok(ids(&panes(b)?, "primary").len() == 3))?;
+        chord(&["ctrl"], "p")?;
+        b.settle("split", split)?;
+        chord(&["ctrl"], "t")?;
+        b.settle("two tabs in the secondary", |b| {
+            Ok(ids(&panes(b)?, "secondary").len() == 2)
+        })?;
+        pause(0.6);
+        let p = settle_widgets(b, "before the drag")?;
+        b.run.record("before-drag", json!({"panes": p}))?;
+        let moved = ids(&p, "primary")[1];
+        let secondary_before = ids(&p, "secondary");
+        let _pointer = HeldPointer::hold()?;
+
+        // From the primary's middle tab onto the secondary's strip where
+        // its first tab ends and its second begins.
+        let from = tab_point(&p, "primary", 1);
+        let first = p["secondary"]["tab_widths"][0].as_f64().unwrap_or(180.0);
+        let to = strip_point(&p, "secondary", 32.0 + first - 4.0);
+        drag_window(&mut b.run, from, to)?;
+        b.settle_for(
+            "the tab dropped on the other strip moves there",
+            std::time::Duration::from_secs(5),
+            |b| Ok(ids(&panes(b)?, "secondary").contains(&moved)),
+        )?;
+        let p = settle_widgets(b, "after the drag")?;
+        b.run.screenshot("split-drag-strip")?;
+        b.run.record("after-drag", json!({"panes": p}))?;
+        require(
+            !ids(&p, "primary").contains(&moved)
+                && ids(&p, "secondary").len() == secondary_before.len() + 1
+                && ids(&p, "secondary")[0] == secondary_before[0],
+            format!("the tab went between the secondary's tabs: {p}"),
+        )?;
+        require(
+            active_id(&p, "secondary") == Some(moved) && p["focused"] == "Secondary",
+            format!("the moved tab is active and its pane focused: {p}"),
+        )?;
+        require(
+            tab_json(&p, "secondary", moved).map(|t| t["home"].clone()) == Some(json!("Secondary")),
+            format!("the moved tab's home is the secondary: {p}"),
+        )
+    });
+}
+
+/// A drag that takes a pane down to one tab hides its strip; when a
+/// dragged tab brings it back to two, the strip shows both tabs with their
+/// own entries, visible, named and capped, and matches the model; the same
+/// holds the other way round.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_strip_hidden_by_a_drag_shows_every_tab_again() {
+    session("split_drag_strip_hides", "shallow", |b| {
+        let a = b.run.a.clone();
+        b.run.set_window_size(1600, 800)?;
+        b.run.goto(&a)?;
+        b.focus_file_view()?;
+        chord(&["ctrl"], "t")?;
+        b.settle("two tabs", |b| Ok(ids(&panes(b)?, "primary").len() == 2))?;
+        chord(&["ctrl"], "p")?;
+        b.settle("split", split)?;
+        chord(&["ctrl"], "t")?;
+        b.settle("two tabs in the secondary", |b| {
+            Ok(ids(&panes(b)?, "secondary").len() == 2)
+        })?;
+        pause(0.6);
+        let p = settle_widgets(b, "before the drags")?;
+        b.run.record("before-drags", json!({"panes": p}))?;
+        let _pointer = HeldPointer::hold()?;
+
+        // Each round drags one tab across onto the other pane's strip (or
+        // its list while that strip is hidden), so the panes go 2|2, 3|1,
+        // 2|2, 1|3, 2|2: each strip hides once and shows again.
+        let rounds = [
+            ("secondary", "primary"),
+            ("primary", "secondary"),
+            ("primary", "secondary"),
+            ("secondary", "primary"),
+        ];
+        for (round, (from_pane, to_pane)) in rounds.iter().enumerate() {
+            let p = panes(b)?;
+            // The first tab, which is not the active one: the press shows it
+            // before the drag begins, as a hand drag of a background tab does.
+            let from_ids = ids(&p, from_pane);
+            let index = 0;
+            let moved = from_ids[index];
+            let from = tab_point(&p, from_pane, index);
+            let to = if truthy(&p[*to_pane]["strip_shown"]) {
+                let widths: f64 = p[*to_pane]["tab_widths"]
+                    .as_array()
+                    .map_or(0.0, |a| a.iter().filter_map(Value::as_f64).sum());
+                strip_point(&p, to_pane, 32.0 + widths + 40.0)
+            } else {
+                list_point(&p, to_pane)
+            };
+            let mut landed = false;
+            for _ in 0..2 {
+                pause(1.0);
+                drag_window(&mut b.run, from, to)?;
+                landed = b
+                    .settle_for(
+                        "the dragged tab moves",
+                        std::time::Duration::from_secs(4),
+                        |b| Ok(ids(&panes(b)?, to_pane).contains(&moved)),
+                    )
+                    .is_ok();
+                if landed {
+                    break;
+                }
+            }
+            require(
+                landed,
+                format!("round {round}: tab {moved} reached the {to_pane}"),
+            )?;
+            let p = settle_widgets(b, &format!("round {round}, {from_pane} to {to_pane}"))?;
+            b.run
+                .record(&format!("round-{round}"), json!({"panes": p}))?;
+            require(
+                active_id(&p, to_pane) == Some(moved),
+                format!("round {round}: the moved tab is active: {p}"),
+            )?;
+        }
+        b.run.screenshot("split-drag-strip-hides")?;
+        Ok(())
+    });
+}
+
+/// The hand-test sequence: the primary's active tab dragged onto the
+/// single-tab secondary leaves the primary one tab and hides its strip;
+/// the secondary's other tab, clicked and then dragged back, shows the
+/// primary's strip again with both tabs' entries.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_drag_back_into_a_single_tab_pane_shows_both_entries() {
+    session("split_drag_back", "shallow", |b| {
+        let a = b.run.a.clone();
+        b.run.set_window_size(1600, 800)?;
+        b.run.goto(&a)?;
+        b.focus_file_view()?;
+        chord(&["ctrl"], "t")?;
+        b.settle("two tabs", |b| Ok(ids(&panes(b)?, "primary").len() == 2))?;
+        chord(&["ctrl"], "p")?;
+        b.settle("split", split)?;
+        pause(0.6);
+        let p = settle_widgets(b, "before the drags")?;
+        let _pointer = HeldPointer::hold()?;
+        let first = ids(&p, "primary")[0];
+        let moved = ids(&p, "primary")[1];
+        let from = tab_point(&p, "primary", 1);
+        drag_window(&mut b.run, from, list_point(&p, "secondary"))?;
+        b.settle_for(
+            "the primary's active tab reaches the secondary",
+            std::time::Duration::from_secs(5),
+            |b| Ok(ids(&panes(b)?, "secondary").contains(&moved)),
+        )?;
+        let p = settle_widgets(b, "after the first drag")?;
+        b.run.record("first-drag", json!({"panes": p}))?;
+        require(
+            ids(&p, "primary") == [first] && !truthy(&p["primary"]["strip_shown"]),
+            format!("the primary is down to one tab without a strip: {p}"),
+        )?;
+
+        // Click the secondary's other tab, then drag it to the primary.
+        let back = ids(&p, "secondary")[0];
+        let at = tab_point(&p, "secondary", 0);
+        click_window(&mut b.run, at.0, at.1)?;
+        b.settle("the clicked tab shows", |b| {
+            Ok(active_id(&panes(b)?, "secondary") == Some(back))
+        })?;
+        pause(0.8);
+        let p = panes(b)?;
+        drag_window(
+            &mut b.run,
+            tab_point(&p, "secondary", 0),
+            list_point(&p, "primary"),
+        )?;
+        b.settle_for(
+            "the clicked tab reaches the primary",
+            std::time::Duration::from_secs(5),
+            |b| Ok(ids(&panes(b)?, "primary").contains(&back)),
+        )?;
+        let p = settle_widgets(b, "after the drag back")?;
+        b.run.screenshot("split-drag-back")?;
+        b.run.record("drag-back", json!({"panes": p}))?;
+        require(
+            ids(&p, "primary") == [first, back],
+            format!("the primary holds its first tab and the dragged one: {p}"),
+        )
+    });
+}
+
+/// A tab drag released where nothing takes a tab (the header bar), or on
+/// its own pane's list, changes nothing, and the strip it came from goes on
+/// drawing every tab, the dragged one included.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_tab_drag_released_nowhere_keeps_every_tab_drawn() {
+    session("split_drag_nowhere", "shallow", |b| {
+        let a = b.run.a.clone();
+        b.run.set_window_size(1600, 800)?;
+        b.run.goto(&a)?;
+        b.focus_file_view()?;
+        chord(&["ctrl"], "t")?;
+        chord(&["ctrl"], "t")?;
+        b.settle("three tabs", |b| Ok(ids(&panes(b)?, "primary").len() == 3))?;
+        chord(&["ctrl"], "p")?;
+        b.settle("split", split)?;
+        pause(0.6);
+        let p = settle_widgets(b, "before the drag")?;
+        let before = ids(&p, "primary");
+        let _pointer = HeldPointer::hold()?;
+        let from = tab_point(&p, "primary", 1);
+        let nowhere = (from.0, 8.0);
+        drag_window(&mut b.run, from, nowhere)?;
+        pause(1.0);
+        let p = settle_widgets(b, "after the drag released on the header bar")?;
+        b.run.record("released", json!({"panes": p}))?;
+        require(
+            ids(&p, "primary") == before,
+            format!("a drag released on the header bar moves nothing: {p}"),
+        )?;
+        let at = tab_point(&p, "primary", 0);
+        click_window(&mut b.run, at.0, at.1)?;
+        b.settle("the clicked tab shows", |b| {
+            Ok(active_id(&panes(b)?, "primary") == Some(before[0]))
+        })?;
+        let p = settle_widgets(b, "after a click on another tab")?;
+        let from = tab_point(&p, "primary", 1);
+        drag_window(&mut b.run, from, list_point(&p, "primary"))?;
+        pause(1.0);
+        let p = settle_widgets(b, "after a drag onto its own list")?;
+        require(
+            ids(&p, "primary") == before,
+            format!("a drag onto its own list moves nothing: {p}"),
+        )?;
+        b.run.screenshot("split-drag-nowhere")?;
+        b.run.record("clicked", json!({"panes": p}))
+    });
+}
+
+/// A tab dragged along its own strip reorders it: the model takes the new
+/// order and the notebook shows it, the dragged tab still active.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_tab_drag_within_its_strip_reorders() {
+    session("split_drag_reorder", "shallow", |b| {
+        let a = b.run.a.clone();
+        b.run.set_window_size(1600, 800)?;
+        b.run.goto(&a)?;
+        b.focus_file_view()?;
+        chord(&["ctrl"], "t")?;
+        chord(&["ctrl"], "t")?;
+        b.settle("three tabs", |b| Ok(ids(&panes(b)?, "primary").len() == 3))?;
+        pause(0.6);
+        let p = settle_widgets(b, "before the drag")?;
+        let before = ids(&p, "primary");
+        let _pointer = HeldPointer::hold()?;
+        let from = tab_point(&p, "primary", 0);
+        let to = tab_point(&p, "primary", 2);
+        drag_window(&mut b.run, from, (to.0 + 40.0, to.1))?;
+        b.settle_for(
+            "the first tab goes to the end",
+            std::time::Duration::from_secs(4),
+            |b| Ok(ids(&panes(b)?, "primary").last() == Some(&before[0])),
+        )?;
+        let p = settle_widgets(b, "after the reorder")?;
+        b.run.record("reordered", json!({"panes": p}))?;
+        require(
+            ids(&p, "primary") == [before[1], before[2], before[0]]
+                && active_id(&p, "primary") == Some(before[0]),
+            format!("the dragged tab is last and active: {p}"),
+        )
+    });
+}
+
 /// The panes' fold state: whether split, the secondary folded, the fold
 /// steps so far, and the widths the decision reads.
 fn fold_state(b: &mut Bindings) -> Result<(bool, bool, Vec<String>, i64, i64)> {
