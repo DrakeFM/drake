@@ -2,6 +2,7 @@
 
 mod assets;
 mod install;
+mod target;
 mod wayland;
 
 use std::path::Path;
@@ -385,10 +386,19 @@ fn build(options: &[String]) -> bool {
             return false;
         }
     };
-    cargo_all(&build_steps(flavour))
-        && ["drake-fsio", "draked", "drake-mcp"]
-            .iter()
-            .all(|name| gui_free(&Path::new("target/release").join(name)))
+    if !cargo_all(&build_steps(flavour)) {
+        return false;
+    }
+    let release = match target::release_dir() {
+        Ok(release) => release,
+        Err(e) => {
+            eprintln!("xtask: {e}");
+            return false;
+        }
+    };
+    ["drake-fsio", "draked", "drake-mcp"]
+        .iter()
+        .all(|name| gui_free(&release.join(name)))
 }
 
 fn report(result: std::io::Result<()>) -> bool {

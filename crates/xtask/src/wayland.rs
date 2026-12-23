@@ -200,7 +200,13 @@ pub(crate) fn test_wayland(filter: &[String]) -> bool {
     ]) {
         return false;
     }
-    let absolute = |p: &str| std::path::absolute(p).unwrap_or_else(|_| PathBuf::from(p));
+    let release = match crate::target::release_dir() {
+        Ok(release) => release,
+        Err(e) => {
+            eprintln!("xtask: {e}");
+            return false;
+        }
+    };
     // An argument naming a suite file selects that suite; any other filters test names.
     let (mut suites, names): (Vec<String>, Vec<&String>) = {
         let (suites, names): (Vec<&String>, Vec<&String>) = filter
@@ -246,9 +252,9 @@ pub(crate) fn test_wayland(filter: &[String]) -> bool {
             .env("WLR_LIBINPUT_NO_DEVICES", "1")
             .env("WAYLAND_DISPLAY", "wayland-1")
             .env("SWAYSOCK", &swaysock)
-            .env("DRAKE_WAYLAND_DRAKE", absolute("target/release/drake"))
-            .env("DRAKE_WAYLAND_DRAKED", absolute("target/release/draked"))
-            .env("DRAKE_WAYLAND_FSIO", absolute("target/release/drake-fsio"))
+            .env("DRAKE_WAYLAND_DRAKE", release.join("drake"))
+            .env("DRAKE_WAYLAND_DRAKED", release.join("draked"))
+            .env("DRAKE_WAYLAND_FSIO", release.join("drake-fsio"))
             .status();
         drop(compositor);
         match status {

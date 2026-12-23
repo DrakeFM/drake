@@ -61,12 +61,9 @@ pub(crate) fn install() -> io::Result<()> {
     fs::create_dir_all(&dirs.bin)?;
     // drake-fsio first: a running drake pins its helper by inode, and a newly started
     // drake must never find a half-written helper.
+    let release = crate::target::release_dir()?;
     for name in ["drake-fsio", "drake"] {
-        replace_file(
-            &Path::new("target/release").join(name),
-            &dirs.bin.join(name),
-            0o755,
-        )?;
+        replace_file(&release.join(name), &dirs.bin.join(name), 0o755)?;
     }
     println!("Installed drake, drake-fsio into {}", dirs.bin.display());
 
@@ -192,12 +189,9 @@ const SERVICE: &str = "draked.service";
 /// running daemon is the one just built. `install` must have run first.
 pub(crate) fn install_daemon() -> io::Result<()> {
     let dirs = Dirs::of_user()?;
+    let release = crate::target::release_dir()?;
     for name in ["draked", "drake-mcp"] {
-        replace_file(
-            &Path::new("target/release").join(name),
-            &dirs.bin.join(name),
-            0o755,
-        )?;
+        replace_file(&release.join(name), &dirs.bin.join(name), 0o755)?;
     }
     println!("Installed draked, drake-mcp into {}", dirs.bin.display());
     write_file(&dirs.units.join(SERVICE), DRAKED_SERVICE)?;
