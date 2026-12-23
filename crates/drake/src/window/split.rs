@@ -679,14 +679,23 @@ impl DrakeWindow {
         } else if self.imp().secondary_folded.replace(false) {
             tracing::debug!("pane: Ctrl+P on the folded secondary, it stays hidden");
         } else {
-            self.split();
+            self.split(true);
         }
     }
 
-    /// Shows the secondary: its home tabs come back, or it opens with one
-    /// tab on the active tab's folder. It takes focus.
-    pub(crate) fn split(&self) -> bool {
+    /// Shows the secondary: its home tabs come back; without them, with
+    /// `move_active` (`Ctrl+P`) and two tabs or more in the primary, the
+    /// primary's active tab moves there; otherwise it opens with one tab on
+    /// the active tab's folder. It takes focus. A secondary coming back
+    /// after a fold passes `move_active` false: unfolding does not take a
+    /// tab away from the primary.
+    pub(crate) fn split(&self, move_active: bool) -> bool {
         self.imp().secondary_folded.set(false);
+        if move_active && self.imp().panes.borrow().split_moves_active() {
+            let tab = self.imp().panes.borrow().primary().active();
+            tracing::debug!(tab = tab.id.raw(), "pane: split takes the active tab along");
+            return self.move_tab_to(&tab, PaneRole::Secondary, Place::AfterActive);
+        }
         let Some(folder) = self.tab_folder(&self.imp().shown_tab()) else {
             return false;
         };
@@ -1083,7 +1092,7 @@ impl DrakeWindow {
                 }
             }
             super::fold::Step::UnfoldSecondary => {
-                if self.split() {
+                if self.split(false) {
                     self.note_fold("unfold-secondary");
                 } else {
                     self.imp().secondary_folded.set(false);

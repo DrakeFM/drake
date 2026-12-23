@@ -520,6 +520,13 @@ impl Panes {
         self.all().iter().any(|p| Rc::ptr_eq(&p.active(), tab))
     }
 
+    /// Whether showing the secondary by `Ctrl+P` takes the primary's active
+    /// tab along: no tab waits to return to the secondary and the primary
+    /// keeps a tab.
+    pub fn split_moves_active(&self) -> bool {
+        self.secondary.is_none() && self.returning().is_empty() && self.primary.len() > 1
+    }
+
     /// The primary's tabs whose home is the secondary, in their order.
     pub fn returning(&self) -> Vec<Rc<Tab>> {
         self.primary
@@ -896,6 +903,26 @@ mod tests {
             Rc::ptr_eq(&panes.primary().active(), &tabs[1]),
             "the primary shows what it showed before the unsplit"
         );
+    }
+
+    #[test]
+    fn ctrl_p_takes_the_active_tab_along_only_with_tabs_to_spare_and_none_waiting() {
+        let (panes, _) = window_of(1);
+        assert!(!panes.split_moves_active(), "a single tab stays");
+        let (mut panes, tabs) = window_of(2);
+        assert!(panes.split_moves_active());
+        tabs[1].home.set(PaneRole::Secondary);
+        assert!(
+            !panes.split_moves_active(),
+            "waiting tabs come back instead"
+        );
+        tabs[1].home.set(PaneRole::Primary);
+        panes.primary().set_active(&tabs[1]);
+        assert!(panes.move_tab(&tabs[1], PaneRole::Secondary, Place::AfterActive));
+        assert!(!panes.split_moves_active(), "already split");
+        assert!(Rc::ptr_eq(&panes.primary().active(), &tabs[0]));
+        assert_eq!(ids(&secondary_tabs(&panes)), ids(&[Rc::clone(&tabs[1])]));
+        assert_eq!(panes.focused_role(), PaneRole::Secondary);
     }
 
     #[test]

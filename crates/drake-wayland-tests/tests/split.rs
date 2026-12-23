@@ -103,8 +103,8 @@ fn drag_window(run: &mut Run, from: (f64, f64), to: (f64, f64)) -> Result<()> {
     Ok(())
 }
 
-/// `Ctrl+P` shows the secondary with a new tab on the active tab's folder and
-/// focuses it; `Ctrl+P` from the secondary hides it, its tabs behind the
+/// `Ctrl+P` on a single tab shows the secondary with a new tab on the
+/// active tab's folder and focuses it; `Ctrl+P` from the secondary hides it, its tabs behind the
 /// primary's with their home kept and its shown tab in view; the next
 /// `Ctrl+P` restores the same split.
 #[test]
@@ -115,12 +115,6 @@ fn split_and_unsplit_keep_the_tabs_homes() {
         let other = b.run.b.clone();
         b.run.goto(&a)?;
         b.focus_file_view()?;
-        chord(&["ctrl"], "t")?;
-        b.settle("two tabs in the primary, both listed", |b| {
-            let p = panes(b)?;
-            Ok(ids(&p, "primary").len() == 2
-                && p["primary"]["tabs"][1]["path"] == text(&a).as_str())
-        })?;
         let before = panes(b)?;
         let primary_active = active_id(&before, "primary");
         require(!truthy(&before["split"]), "not split at start")?;
@@ -161,7 +155,7 @@ fn split_and_unsplit_keep_the_tabs_homes() {
         let p = panes(b)?;
         let primary = ids(&p, "primary");
         require(
-            primary.len() == 3 && primary.last().copied() == moved,
+            primary.len() == 2 && primary.last().copied() == moved,
             format!("the secondary's tab comes behind the primary's: {p}"),
         )?;
         require(
@@ -169,7 +163,7 @@ fn split_and_unsplit_keep_the_tabs_homes() {
             format!("focus was in the secondary: its tab stays in view: {p}"),
         )?;
         require(
-            p["primary"]["tabs"][2]["home"] == "Secondary",
+            p["primary"]["tabs"][1]["home"] == "Secondary",
             format!("the moved tab keeps its home: {p}"),
         )?;
         b.settle("focus lands in the primary's list", |b| {
@@ -188,7 +182,7 @@ fn split_and_unsplit_keep_the_tabs_homes() {
             format!("the home tab goes back to the secondary: {p}"),
         )?;
         require(
-            ids(&p, "primary").len() == 2 && active_id(&p, "primary") == primary_active,
+            ids(&p, "primary").len() == 1 && active_id(&p, "primary") == primary_active,
             format!("the primary shows what it showed before: {p}"),
         )?;
         b.run.record("split-homes", json!({"panes": p}))
@@ -346,9 +340,11 @@ fn split_tab_moves_by_drag() {
         b.run.set_window_size(1400, 800)?;
         b.run.goto(&a)?;
         b.focus_file_view()?;
-        chord(&["ctrl"], "t")?;
-        chord(&["ctrl"], "t")?;
-        b.settle("three tabs", |b| Ok(ids(&panes(b)?, "primary").len() == 3))?;
+        for _ in 0..3 {
+            chord(&["ctrl"], "t")?;
+        }
+        b.settle("four tabs", |b| Ok(ids(&panes(b)?, "primary").len() == 4))?;
+        // Ctrl+P takes the active tab along: three tabs stay.
         chord(&["ctrl"], "p")?;
         b.settle("split", split)?;
         chord(&["ctrl"], "t")?;
@@ -530,9 +526,11 @@ fn split_tab_drag_onto_strip_keeps_widgets_and_model_together() {
         b.run.set_window_size(1600, 800)?;
         b.run.goto(&a)?;
         b.focus_file_view()?;
-        chord(&["ctrl"], "t")?;
-        chord(&["ctrl"], "t")?;
-        b.settle("three tabs", |b| Ok(ids(&panes(b)?, "primary").len() == 3))?;
+        for _ in 0..3 {
+            chord(&["ctrl"], "t")?;
+        }
+        b.settle("four tabs", |b| Ok(ids(&panes(b)?, "primary").len() == 4))?;
+        // Ctrl+P takes the active tab along: three tabs stay.
         chord(&["ctrl"], "p")?;
         b.settle("split", split)?;
         chord(&["ctrl"], "t")?;
@@ -590,7 +588,9 @@ fn split_strip_hidden_by_a_drag_shows_every_tab_again() {
         b.run.goto(&a)?;
         b.focus_file_view()?;
         chord(&["ctrl"], "t")?;
-        b.settle("two tabs", |b| Ok(ids(&panes(b)?, "primary").len() == 2))?;
+        chord(&["ctrl"], "t")?;
+        b.settle("three tabs", |b| Ok(ids(&panes(b)?, "primary").len() == 3))?;
+        // Ctrl+P takes the active tab along: two tabs stay.
         chord(&["ctrl"], "p")?;
         b.settle("split", split)?;
         chord(&["ctrl"], "t")?;
@@ -672,7 +672,9 @@ fn split_drag_back_into_a_single_tab_pane_shows_both_entries() {
         b.run.goto(&a)?;
         b.focus_file_view()?;
         chord(&["ctrl"], "t")?;
-        b.settle("two tabs", |b| Ok(ids(&panes(b)?, "primary").len() == 2))?;
+        chord(&["ctrl"], "t")?;
+        b.settle("three tabs", |b| Ok(ids(&panes(b)?, "primary").len() == 3))?;
+        // Ctrl+P takes the active tab along: two tabs stay.
         chord(&["ctrl"], "p")?;
         b.settle("split", split)?;
         pause(0.6);
@@ -734,9 +736,11 @@ fn split_tab_drag_released_nowhere_keeps_every_tab_drawn() {
         b.run.set_window_size(1600, 800)?;
         b.run.goto(&a)?;
         b.focus_file_view()?;
-        chord(&["ctrl"], "t")?;
-        chord(&["ctrl"], "t")?;
-        b.settle("three tabs", |b| Ok(ids(&panes(b)?, "primary").len() == 3))?;
+        for _ in 0..3 {
+            chord(&["ctrl"], "t")?;
+        }
+        b.settle("four tabs", |b| Ok(ids(&panes(b)?, "primary").len() == 4))?;
+        // Ctrl+P takes the active tab along: three tabs stay.
         chord(&["ctrl"], "p")?;
         b.settle("split", split)?;
         pause(0.6);
@@ -803,6 +807,78 @@ fn split_tab_drag_within_its_strip_reorders() {
             ids(&p, "primary") == [before[1], before[2], before[0]]
                 && active_id(&p, "primary") == Some(before[0]),
             format!("the dragged tab is last and active: {p}"),
+        )
+    });
+}
+
+/// `Ctrl+P` on a single pane with two tabs moves the active tab into the
+/// new secondary, which becomes its home; the primary shows its neighbour
+/// and focus follows. Hidden and shown again, the secondary brings that tab
+/// back and the primary's active tab stays. With one tab, `Ctrl+P` opens
+/// the secondary with a new tab.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_ctrl_p_takes_the_active_tab_along() {
+    session("split_takes_tab", "shallow", |b| {
+        let a = b.run.a.clone();
+        b.run.goto(&a)?;
+        b.focus_file_view()?;
+        chord(&["ctrl"], "p")?;
+        b.settle("one tab splits with a new tab", |b| {
+            let p = panes(b)?;
+            Ok(truthy(&p["split"])
+                && ids(&p, "primary").len() == 1
+                && ids(&p, "secondary").len() == 1)
+        })?;
+        chord(&["ctrl"], "p")?;
+        b.settle("unsplit", |b| Ok(!split(b)?))?;
+        // The returning tab comes back; nothing else moves.
+        let before = ids(&panes(b)?, "primary");
+        chord(&["ctrl"], "p")?;
+        b.settle("the waiting tab returns", |b| {
+            let p = panes(b)?;
+            Ok(truthy(&p["split"]) && ids(&p, "secondary") == [before[1]])
+        })?;
+        chord(&["ctrl"], "p")?;
+        b.settle("unsplit again", |b| Ok(!split(b)?))?;
+        // Close the waiting tab so none is left: Ctrl+W on it.
+        let p = panes(b)?;
+        require(
+            active_id(&p, "primary") == Some(before[1]),
+            format!("the secondary's tab is shown after the unsplit: {p}"),
+        )?;
+        chord(&["ctrl"], "w")?;
+        b.settle(
+            "one tab left",
+            |b| Ok(ids(&panes(b)?, "primary").len() == 1),
+        )?;
+        chord(&["ctrl"], "t")?;
+        b.settle("two tabs, none waiting", |b| {
+            Ok(ids(&panes(b)?, "primary").len() == 2)
+        })?;
+        let p = panes(b)?;
+        let (first, active) = (ids(&p, "primary")[0], active_id(&p, "primary"));
+        require(active != Some(first), format!("the new tab is active: {p}"))?;
+        chord(&["ctrl"], "p")?;
+        b.settle("Ctrl+P takes the active tab along", |b| {
+            let p = panes(b)?;
+            Ok(truthy(&p["split"])
+                && ids(&p, "primary") == [first]
+                && ids(&p, "secondary")
+                    .iter()
+                    .map(|i| Some(*i))
+                    .collect::<Vec<_>>()
+                    == [active])
+        })?;
+        let p = settle_widgets(b, "after the split")?;
+        b.run.record("takes-tab", json!({"panes": p}))?;
+        require(
+            p["focused"] == "Secondary"
+                && active
+                    .and_then(|id| tab_json(&p, "secondary", id))
+                    .map(|t| t["home"].clone())
+                    == Some(json!("Secondary")),
+            format!("focus and home follow the tab: {p}"),
         )
     });
 }
@@ -1028,7 +1104,9 @@ fn split_close_and_reopen_across_panes() {
         b.run.goto(&a)?;
         b.focus_file_view()?;
         chord(&["ctrl"], "t")?;
-        b.settle("two tabs", |b| Ok(ids(&panes(b)?, "primary").len() == 2))?;
+        chord(&["ctrl"], "t")?;
+        b.settle("three tabs", |b| Ok(ids(&panes(b)?, "primary").len() == 3))?;
+        // Ctrl+P takes the active tab along into the secondary.
         chord(&["ctrl"], "p")?;
         b.settle("split, secondary focused", |b| {
             Ok(split(b)? && b.key("focus_region")? == "file-view-secondary")
@@ -1125,14 +1203,15 @@ fn split_tabs_addressed_over_the_window_socket() {
         b.run.goto(&a)?;
         b.focus_file_view()?;
         chord(&["ctrl"], "t")?;
-        b.settle("two tabs in the primary, both listed", |b| {
+        chord(&["ctrl"], "t")?;
+        b.settle("three tabs in the primary, all listed", |b| {
             let p = panes(b)?;
-            Ok(ids(&p, "primary").len() == 2
-                && p["primary"]["tabs"][1]["path"] == text(&a).as_str())
+            Ok(ids(&p, "primary").len() == 3
+                && p["primary"]["tabs"][2]["path"] == text(&a).as_str())
         })?;
         let p = panes(b)?;
         let background = ids(&p, "primary")[0];
-        let primary_active = active_id(&p, "primary").unwrap_or_default();
+        // Ctrl+P takes the active tab along into the secondary.
         chord(&["ctrl"], "p")?;
         b.settle("split, the secondary focused and listed", |b| {
             let p = panes(b)?;
@@ -1142,6 +1221,7 @@ fn split_tabs_addressed_over_the_window_socket() {
         })?;
         let p = panes(b)?;
         let secondary = active_id(&p, "secondary").unwrap_or_default();
+        let primary_active = active_id(&p, "primary").unwrap_or_default();
         let window = b.run.window_id()?;
 
         let s = state_of(b, &window, None)?;
