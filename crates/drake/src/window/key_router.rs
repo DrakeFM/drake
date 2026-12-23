@@ -45,6 +45,7 @@ fn phase(hit: Hit) -> Phase {
 impl DrakeWindow {
     pub(super) fn install_key_router(&self) {
         self.attach_key_route(self.upcast_ref(), true);
+        crate::window::focus::keep_focus_attached(self.upcast_ref());
 
         self.connect_is_active_notify(|win| {
             if !win.is_active() {

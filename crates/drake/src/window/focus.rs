@@ -578,3 +578,99 @@ pub fn flash_region(ring: &gtk4::Widget) {
         gtk4::glib::ControlFlow::Break
     });
 }
+
+/// Moves the window's focus off a widget the moment it leaves the window.
+///
+/// GTK keeps a removed focus widget as the window's focus until the next
+/// frame's after-paint phase (`_gtk_window_unset_focus_and_default`), and a
+/// key arriving in that gap is aimed at the detached widget: its propagation
+/// chain no longer reaches the window, so no controller sees the key and it
+/// is lost. A list row rebound under the focus (`items_changed` on the row)
+/// opens that gap for a whole frame.
+///
+/// The focused widget's `unrealize` is the first sign of removal; its
+/// ancestors are still attached then. A high-priority idle, which runs before
+/// the next input event is dispatched, hands the focus to the nearest of
+/// them still in the window, as GTK would one frame later.
+pub fn keep_focus_attached(win: &gtk4::Window) {
+    type Watch = Option<(
+        gtk4::glib::WeakRef<gtk4::Widget>,
+        gtk4::glib::SignalHandlerId,
+    )>;
+    let watch: Rc<RefCell<Watch>> = Rc::default();
+    win.connect_notify_local(Some("focus-widget"), move |win, _| {
+        if let Some((old, id)) = watch.borrow_mut().take() {
+            if let Some(old) = old.upgrade() {
+                old.disconnect(id);
+            }
+        }
+        let Some(focus) = GtkWindowExt::focus(win) else {
+            return;
+        };
+        let weak_win = win.downgrade();
+        let id = focus.connect_unrealize(move |widget| {
+            let Some(win) = weak_win.upgrade() else {
+                return;
+            };
+            if GtkWindowExt::focus(&win).as_ref() != Some(widget) {
+                return;
+            }
+            let mut ancestors = Vec::new();
+            let mut cur = widget.parent();
+            while let Some(c) = cur {
+                cur = c.parent();
+                ancestors.push(c.downgrade());
+            }
+            let widget = widget.downgrade();
+            let win = win.downgrade();
+            gtk4::glib::idle_add_local_full(gtk4::glib::Priority::HIGH, move || {
+                rehome_detached_focus(&win, &widget, &ancestors);
+                gtk4::glib::ControlFlow::Break
+            });
+        });
+        *watch.borrow_mut() = Some((focus.downgrade(), id));
+    });
+}
+
+fn rehome_detached_focus(
+    win: &gtk4::glib::WeakRef<gtk4::Window>,
+    widget: &gtk4::glib::WeakRef<gtk4::Widget>,
+    ancestors: &[gtk4::glib::WeakRef<gtk4::Widget>],
+) {
+    let (Some(win), Some(widget)) = (win.upgrade(), widget.upgrade()) else {
+        return;
+    };
+    if GtkWindowExt::focus(&win).as_ref() != Some(&widget) {
+        return;
+    }
+    let in_window = |w: &gtk4::Widget| {
+        w.root()
+            .is_some_and(|r| r.upcast_ref::<gtk4::Widget>() == win.upcast_ref::<gtk4::Widget>())
+    };
+    if in_window(&widget) {
+        return;
+    }
+    let landed = ancestors
+        .iter()
+        .filter_map(gtk4::glib::WeakRef::upgrade)
+        .find(|a| in_window(a) && a.is_visible() && a.grab_focus());
+    let landed = match landed {
+        Some(a) => Some(a),
+        None => win
+            .child_focus(gtk4::DirectionType::TabForward)
+            .then(|| GtkWindowExt::focus(&win))
+            .flatten(),
+    };
+    tracing::debug!(
+        removed = widget.type_().name(),
+        landed = landed.as_ref().map(|w| w.type_().name()),
+        focus = GtkWindowExt::focus(&win).map(|w| w.type_().name()),
+        "focus: removed focus widget left the window, focus moved to an attached widget"
+    );
+    if GtkWindowExt::focus(&win).is_some_and(|f| !in_window(&f)) {
+        tracing::warn!(
+            removed = widget.type_().name(),
+            "focus: the window's focus is still a widget outside the window; keys are lost until GTK moves it"
+        );
+    }
+}
