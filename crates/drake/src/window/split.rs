@@ -102,7 +102,7 @@ fn page_owner(child: &gtk4::Widget, all: &[Rc<Tab>]) -> Option<u64> {
 }
 
 /// Logs a warning when `pane`'s strip, shown, still does not lay out and
-/// draw an entry for every tab 30 frames from now. A strip that has just
+/// draw an entry for every tab in view 30 frames from now. A strip that has just
 /// appeared or changed takes a few frames to lay its entries out.
 fn check_strip_drawn_later(pane: &Rc<Pane>, why: &'static str) {
     const FRAMES: u32 = 30;
@@ -120,8 +120,20 @@ fn check_strip_drawn_later(pane: &Rc<Pane>, why: &'static str) {
         if super::tabs::tab_drag_running() || !notebook.shows_tabs() || !notebook.is_mapped() {
             return glib::ControlFlow::Break;
         }
-        let unlaid: Vec<u64> = pane
+        // A strip with more tabs than fit scrolls: GTK hides the tabs
+        // scrolled out of view, and only the tabs it shows are checked.
+        let in_view: Vec<Rc<Tab>> = pane
             .tabs()
+            .into_iter()
+            .filter(|t| {
+                t.strip_entry
+                    .borrow()
+                    .as_ref()
+                    .and_then(gtk4::prelude::WidgetExt::parent)
+                    .is_none_or(|tab| tab.is_child_visible())
+            })
+            .collect();
+        let unlaid: Vec<u64> = in_view
             .iter()
             .filter(|t| {
                 t.strip_entry
@@ -132,7 +144,7 @@ fn check_strip_drawn_later(pane: &Rc<Pane>, why: &'static str) {
             .map(|t| t.id.raw())
             .collect();
         let drawn = super::tabs::strip_drawn_labels(notebook);
-        if unlaid.is_empty() && drawn.is_none_or(|d| d == pane.len()) {
+        if unlaid.is_empty() && drawn.is_none_or(|d| d == in_view.len()) {
             return glib::ControlFlow::Break;
         }
         if frames.get() < FRAMES {
@@ -143,9 +155,12 @@ fn check_strip_drawn_later(pane: &Rc<Pane>, why: &'static str) {
             pane = ?pane.role,
             ?unlaid,
             ?drawn,
+            in_view = in_view.len(),
             tabs = pane.len(),
             "pane: strip does not show every tab"
         );
+        #[cfg(feature = "test-hooks")]
+        STRIP_WARNINGS.with(|w| w.set(w.get() + 1));
         glib::ControlFlow::Break
     });
 }
@@ -156,6 +171,8 @@ thread_local! {
     /// sidebar shows and how wide it is, and each pane's width.
     static LAYOUT_FRAMES: std::cell::RefCell<std::collections::VecDeque<serde_json::Value>> =
         std::cell::RefCell::default();
+    /// How often "pane: strip does not show every tab" was logged.
+    static STRIP_WARNINGS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Frames recorded so far, the first one counted as 1.
     static LAYOUT_FRAME_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -1122,6 +1139,7 @@ impl DrakeWindow {
             "ratio": self.imp().split_ratio.get(),
             "layout_frames": LAYOUT_FRAMES.with(|f| f.borrow().iter().cloned().collect::<Vec<_>>()),
             "layout_frame_count": LAYOUT_FRAME_COUNT.with(std::cell::Cell::get),
+            "strip_warnings": STRIP_WARNINGS.with(std::cell::Cell::get),
             "secondary_root_visible": self.imp().secondary_root.borrow().as_ref().is_some_and(gtk4::prelude::WidgetExt::is_visible),
         })
     }

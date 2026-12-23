@@ -1147,6 +1147,46 @@ fn split_after_a_merge_ctrl_p_gives_the_secondary_its_share() {
     });
 }
 
+/// A strip with more tabs than fit scrolls; the tabs scrolled out of view
+/// are not taken for undrawn ones: opening, switching and closing tabs in
+/// an overflowing strip logs no "strip does not show every tab".
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_overflowing_strip_raises_no_warning() {
+    session("split_strip_overflow", "shallow", |b| {
+        let a = b.run.a.clone();
+        b.run.set_window_size(1600, 800)?;
+        b.run.goto(&a)?;
+        b.focus_file_view()?;
+        chord(&["ctrl"], "p")?;
+        b.settle("split", split)?;
+        chord(&["shift"], "F6")?;
+        b.settle("focus in the primary", |b| Ok(focused(b)? == "Primary"))?;
+        for _ in 0..29 {
+            chord(&["ctrl"], "t")?;
+        }
+        b.settle("thirty tabs in the primary", |b| {
+            Ok(ids(&panes(b)?, "primary").len() == 30)
+        })?;
+        for _ in 0..4 {
+            chord(&["ctrl"], "Tab")?;
+        }
+        chord(&["ctrl"], "w")?;
+        pause(1.5);
+        let p = panes(b)?;
+        b.run.record("overflow", json!({"panes": p}))?;
+        let shown = p["primary"]["tab_widths"].as_array().map_or(0, Vec::len);
+        require(
+            shown > 0 && shown < ids(&p, "primary").len(),
+            format!("the strip overflows: {shown} tabs in view: {p}"),
+        )?;
+        require(
+            p["strip_warnings"] == 0,
+            format!("no strip warning: {}", p["strip_warnings"]),
+        )
+    });
+}
+
 /// The panes' fold state: whether split, the secondary folded, the fold
 /// steps so far, and the widths the decision reads.
 fn fold_state(b: &mut Bindings) -> Result<(bool, bool, Vec<String>, i64, i64)> {
