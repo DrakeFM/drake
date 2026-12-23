@@ -1341,7 +1341,7 @@ impl DrakeWindow {
             let win = self.downgrade();
             preview_btn.connect_clicked(move |_| {
                 if let Some(win) = win.upgrade() {
-                    win.toggle_preview();
+                    win.user_toggle_preview();
                 }
             });
         }

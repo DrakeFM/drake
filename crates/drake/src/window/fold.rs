@@ -83,6 +83,52 @@ pub(super) fn decide(w: Widths, cause: Cause) -> Step {
     Step::Stay
 }
 
+/// What `Ctrl+P` does on one pane, decided on the widths before anything
+/// changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SplitPlan {
+    /// Both panes fit (the sidebar folding first if it must).
+    Show,
+    /// Both panes fit once the preview folds: it folds, then they show.
+    FoldPreviewFirst,
+    /// Two panes do not fit even without the preview: nothing changes.
+    TooNarrow,
+}
+
+/// The plan for showing the secondary on `w` (one pane shown): the
+/// explicit action wins over the preview, the sidebar folds before either.
+pub(super) fn plan_split(w: Widths) -> SplitPlan {
+    if w.avail >= w.need {
+        SplitPlan::Show
+    } else if w.preview_shown && w.avail.saturating_add(w.preview) >= w.need {
+        SplitPlan::FoldPreviewFirst
+    } else {
+        SplitPlan::TooNarrow
+    }
+}
+
+/// What opening the preview does, decided on the widths before anything
+/// changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PreviewPlan {
+    /// The preview opens beside what shows.
+    Open,
+    /// Two panes and the preview do not fit: the secondary folds, then the
+    /// preview opens.
+    FoldSecondaryFirst,
+}
+
+/// The plan for opening the preview on `w` (the preview hidden): the
+/// explicit action wins over the secondary, the sidebar folds before
+/// either.
+pub(super) fn plan_preview(w: Widths) -> PreviewPlan {
+    if w.split && w.avail.saturating_sub(w.preview) < w.need {
+        PreviewPlan::FoldSecondaryFirst
+    } else {
+        PreviewPlan::Open
+    }
+}
+
 fn unfold_preview(w: Widths) -> Step {
     let left = w.avail.saturating_sub(w.preview);
     if left >= w.need.saturating_add(w.slack) {
@@ -94,7 +140,31 @@ fn unfold_preview(w: Widths) -> Step {
 
 #[cfg(test)]
 mod tests {
-    use super::{decide, Cause, Step, Widths};
+    use super::{decide, plan_preview, plan_split, Cause, PreviewPlan, SplitPlan, Step, Widths};
+
+    #[test]
+    fn ctrl_p_folds_the_preview_only_when_two_panes_need_its_room() {
+        let one = |avail, preview_shown| Widths {
+            split: false,
+            preview_shown,
+            ..split(avail)
+        };
+        assert_eq!(plan_split(one(505, true)), SplitPlan::Show);
+        assert_eq!(plan_split(one(400, true)), SplitPlan::FoldPreviewFirst);
+        assert_eq!(plan_split(one(200, true)), SplitPlan::TooNarrow);
+        assert_eq!(plan_split(one(400, false)), SplitPlan::TooNarrow);
+    }
+
+    #[test]
+    fn opening_the_preview_folds_the_secondary_only_when_both_do_not_fit() {
+        assert_eq!(plan_preview(split(805)), PreviewPlan::Open);
+        assert_eq!(plan_preview(split(804)), PreviewPlan::FoldSecondaryFirst);
+        let one = Widths {
+            split: false,
+            ..split(100)
+        };
+        assert_eq!(plan_preview(one), PreviewPlan::Open);
+    }
 
     fn split(avail: i32) -> Widths {
         Widths {

@@ -12,7 +12,7 @@ use gtk4::subclass::prelude::*;
 use std::rc::Rc;
 
 use super::pane::{Pane, PaneRole, Panes, Place, Tab};
-use super::DrakeWindow;
+use super::{strings, DrakeWindow};
 use crate::core::window_core::TabView;
 
 /// Where keyboard focus goes once the panes are rearranged.
@@ -723,11 +723,65 @@ impl DrakeWindow {
         let split = self.imp().panes.borrow().is_split();
         if split {
             self.unsplit();
-        } else if self.imp().secondary_folded.replace(false) {
-            tracing::debug!("pane: Ctrl+P on the folded secondary, it stays hidden");
-        } else {
-            self.split(true);
+            return;
         }
+        // The explicit action wins: decided on the widths before anything
+        // changes, so nothing shows that a fold would take away again.
+        let plan = self.fold_widths().map(|w| (w, super::fold::plan_split(w)));
+        tracing::debug!(
+            ?plan,
+            folded = self.imp().secondary_folded.get(),
+            "pane: Ctrl+P plans the split"
+        );
+        match plan.map(|(_, p)| p) {
+            Some(super::fold::SplitPlan::TooNarrow) => {
+                self.show_status_message(
+                    strings::MSG_TOO_NARROW_FOR_TWO_PANES,
+                    tracing::Level::INFO,
+                );
+            }
+            Some(super::fold::SplitPlan::FoldPreviewFirst) => {
+                self.toggle_preview();
+                self.imp().preview_folded.set(true);
+                self.note_fold("fold-preview");
+                self.split(true);
+            }
+            Some(super::fold::SplitPlan::Show) | None => {
+                self.split(true);
+            }
+        }
+    }
+
+    /// `preview.toggle` by the user (key or button): closing the preview
+    /// lets a secondary it folded come back; opening it folds the secondary
+    /// first when two panes and the preview do not fit, decided on the
+    /// widths before anything changes.
+    pub(crate) fn user_toggle_preview(&self) {
+        let open = self.preview_paned_in_use().is_some();
+        if open {
+            tracing::debug!(
+                secondary_folded = self.imp().secondary_folded.get(),
+                "preview: closed by the user"
+            );
+            self.toggle_preview();
+            self.schedule_fold_decision();
+            return;
+        }
+        let plan = self
+            .fold_widths()
+            .map(|w| (w, super::fold::plan_preview(w)));
+        tracing::debug!(?plan, "preview: opening planned");
+        if matches!(
+            plan,
+            Some((_, super::fold::PreviewPlan::FoldSecondaryFirst))
+        ) {
+            let keep_shown = self.focus_inside(self.imp().secondary_root.borrow().as_ref());
+            if self.reshape(|p| p.hide_secondary(keep_shown).is_some(), FocusAfter::Keep) {
+                self.imp().secondary_folded.set(true);
+                self.note_fold("fold-secondary");
+            }
+        }
+        self.toggle_preview();
     }
 
     /// Shows the secondary: its home tabs come back; without them, with
@@ -1020,7 +1074,7 @@ impl DrakeWindow {
             }
         }
         let position = paned.position();
-        if (position - wanted).abs() <= 4 || imp.pane_divider_warned.get() == position {
+        if (position - wanted).abs() <= 8 || imp.pane_divider_warned.get() == position {
             return;
         }
         imp.pane_divider_warned.set(position);
@@ -1288,11 +1342,10 @@ impl DrakeWindow {
         } else {
             let primary = imp.panes.borrow().primary();
             let chrome = Self::pane_chrome(&primary);
+            // The secondary would show a returning tab, else the active tab
+            // or a new tab on its folder, which lays out alike.
             let returning = imp.panes.borrow().returning().into_iter().next();
-            let second = match returning {
-                Some(tab) => Self::tab_min(&tab, chrome),
-                None => crate::config::get().sidebar.min_file_view_px,
-            };
+            let second = Self::tab_min(&returning.unwrap_or_else(|| primary.active()), chrome);
             Self::pane_min(&primary)
                 .saturating_add(second)
                 .saturating_add(self.split_handle())

@@ -1187,6 +1187,149 @@ fn split_overflowing_strip_raises_no_warning() {
     });
 }
 
+fn preview_open(b: &mut Bindings) -> Result<bool> {
+    Ok(truthy(&b.key("preview_visible")?))
+}
+
+/// The painted frames after frame `after`.
+fn frames_after(p: &Value, after: u64) -> Vec<Value> {
+    p["layout_frames"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| f["n"].as_u64() > Some(after))
+        .cloned()
+        .collect()
+}
+
+/// Whether the secondary, once painted, stays painted in `frames`.
+fn secondary_never_withdrawn(frames: &[Value]) -> bool {
+    let shown: Vec<bool> = frames
+        .iter()
+        .map(|f| f["secondary"].as_i64() > Some(0))
+        .collect();
+    shown.windows(2).all(|w| !w[0] || w[1])
+}
+
+/// Whether the secondary is painted in none of `frames`.
+fn secondary_never_painted(frames: &[Value]) -> bool {
+    frames.iter().all(|f| f["secondary"].as_i64() <= Some(0))
+}
+
+/// In a window too narrow for two panes beside the preview the last
+/// explicit action wins, every time: `Ctrl+P` folds the preview and shows
+/// the secondary, `F3` folds the secondary and shows the preview, and back
+/// again; no frame paints the secondary only to take it away, and none
+/// paints it while the preview wins. Closing the preview brings a folded
+/// secondary back; hiding the secondary brings a folded preview back.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_last_explicit_action_wins_over_the_preview() {
+    session("split_vs_preview", "shallow", |b| {
+        let a = b.run.a.clone();
+        b.run.set_window_size(1300, 800)?;
+        b.run.goto(&a)?;
+        b.focus_file_view()?;
+        tap("F3")?;
+        b.settle("the preview opens", preview_open)?;
+        pause(1.0);
+        for round in 0..2 {
+            let before = panes(b)?["layout_frame_count"].as_u64().unwrap_or(0);
+            chord(&["ctrl"], "p")?;
+            b.settle("Ctrl+P: the secondary shows, the preview folds", |b| {
+                let p = panes(b)?;
+                Ok(truthy(&p["split"]) && !preview_open(b)? && truthy(&p["preview_folded"]))
+            })?;
+            pause(1.2);
+            let p = panes(b)?;
+            require(
+                truthy(&p["split"]) && !preview_open(b)?,
+                format!("round {round}: the split stays: {p}"),
+            )?;
+            let frames = frames_after(&p, before);
+            b.run
+                .record(&format!("ctrl-p-{round}"), json!({"frames": frames}))?;
+            require(
+                secondary_never_withdrawn(&frames),
+                format!("round {round}: Ctrl+P never withdraws the secondary: {frames:?}"),
+            )?;
+
+            let before = p["layout_frame_count"].as_u64().unwrap_or(0);
+            tap("F3")?;
+            b.settle("F3: the preview shows, the secondary folds", |b| {
+                let p = panes(b)?;
+                Ok(!truthy(&p["split"]) && truthy(&p["folded"]) && preview_open(b)?)
+            })?;
+            pause(1.2);
+            let p = panes(b)?;
+            require(
+                !truthy(&p["split"]) && preview_open(b)?,
+                format!("round {round}: the preview stays: {p}"),
+            )?;
+            let frames = frames_after(&p, before);
+            b.run
+                .record(&format!("f3-{round}"), json!({"frames": frames}))?;
+            let last_two_panes = frames
+                .iter()
+                .rposition(|f| f["secondary"].as_i64() > Some(0));
+            require(
+                last_two_panes.is_none_or(|i| secondary_never_painted(&frames[i + 1..])),
+                format!("round {round}: F3 never shows the secondary again: {frames:?}"),
+            )?;
+        }
+        // Closing the preview brings the folded secondary back.
+        tap("F3")?;
+        b.settle("closing the preview brings the secondary back", |b| {
+            Ok(truthy(&panes(b)?["split"]) && !preview_open(b)?)
+        })?;
+        // A Ctrl+P fold of the preview, then hiding the secondary, brings the
+        // preview back.
+        tap("F3")?;
+        b.settle("the preview wins again", |b| {
+            Ok(preview_open(b)? && !split(b)?)
+        })?;
+        chord(&["ctrl"], "p")?;
+        b.settle("Ctrl+P wins again", |b| Ok(split(b)? && !preview_open(b)?))?;
+        pause(1.0);
+        chord(&["ctrl"], "p")?;
+        b.settle("hiding the secondary brings the preview back", |b| {
+            Ok(!split(b)? && preview_open(b)?)
+        })
+    });
+}
+
+/// `Ctrl+P` in a window too narrow for two panes even without the preview
+/// shows nothing and says so; no frame paints the secondary.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_too_narrow_for_two_panes_is_refused_with_a_message() {
+    session("split_too_narrow", "shallow", |b| {
+        let a = b.run.a.clone();
+        b.run.set_window_size(900, 800)?;
+        b.run.goto(&a)?;
+        b.focus_file_view()?;
+        pause(1.0);
+        let before = panes(b)?["layout_frame_count"].as_u64().unwrap_or(0);
+        chord(&["ctrl"], "p")?;
+        b.settle("the refusal is shown", |b| {
+            Ok(b.key("status_text")?
+                .as_str()
+                .unwrap_or_default()
+                .contains("too narrow for two panes"))
+        })?;
+        pause(1.0);
+        let p = panes(b)?;
+        let frames = frames_after(&p, before);
+        b.run
+            .record("refused", json!({"panes": p, "frames": frames}))?;
+        require(!truthy(&p["split"]), format!("no split: {p}"))?;
+        require(
+            secondary_never_painted(&frames),
+            format!("the secondary is never painted: {frames:?}"),
+        )
+    });
+}
+
 /// The panes' fold state: whether split, the secondary folded, the fold
 /// steps so far, and the widths the decision reads.
 fn fold_state(b: &mut Bindings) -> Result<(bool, bool, Vec<String>, i64, i64)> {

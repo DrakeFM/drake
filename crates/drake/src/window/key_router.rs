@@ -682,7 +682,7 @@ impl DrakeWindow {
             }
             // binding: preview.toggle (window) — on release of an unchorded tap
             "preview.toggle" => {
-                self.toggle_preview();
+                self.user_toggle_preview();
                 true
             }
             // binding: preview.width.wider / preview.width.narrower (window) — while preview.toggle is held
