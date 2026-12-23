@@ -301,11 +301,23 @@ fn tabs_share_the_strip_and_narrow_tabs_drop_their_close_button() {
             chord(&["ctrl"], "t")?;
             b.settle("one more tab", |b| Ok(count(b)? == n))?;
         }
-        b.settle("nine equal narrow tabs", |b| {
+        // The background tabs share the strip equally; the active tab keeps
+        // its close button and is that much wider.
+        b.settle("nine narrow tabs, the background ones equal", |b| {
             let w = widths(b)?;
-            let min = w.iter().copied().fold(f64::INFINITY, f64::min);
-            let max = w.iter().copied().fold(0.0, f64::max);
-            Ok(w.len() == 9 && max - min <= 2.0 && max < 96.0)
+            let active = usize::try_from(tabs(b)?["active"].as_u64().unwrap_or(0)).unwrap_or(0);
+            let others: Vec<f64> = w
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != active)
+                .map(|(_, w)| *w)
+                .collect();
+            let min = others.iter().copied().fold(f64::INFINITY, f64::min);
+            let max = others.iter().copied().fold(0.0, f64::max);
+            Ok(w.len() == 9
+                && max - min <= 2.0
+                && max < 96.0
+                && w.get(active).is_some_and(|a| *a > max))
         })?;
         let t = tabs(b)?;
         let active = t["active"].as_u64().unwrap_or(0);

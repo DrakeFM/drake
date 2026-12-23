@@ -1332,8 +1332,8 @@ fn split_too_narrow_for_two_panes_is_refused_with_a_message() {
 
 /// A narrow tab other than the active one drops its close button from the
 /// layout: at the narrowest it still shows two letters and the ellipsis
-/// instead of the ellipsis alone, and the active tab keeps its close
-/// button.
+/// instead of the ellipsis alone; the active tab keeps its close button
+/// and as many letters.
 #[test]
 #[ignore = "needs the private compositor of cargo xtask test-wayland"]
 fn split_narrow_tabs_keep_letters_beside_the_ellipsis() {
@@ -1383,9 +1383,11 @@ fn split_narrow_tabs_keep_letters_beside_the_ellipsis() {
             .iter()
             .find(|l| l["tab"].as_u64() == active)
             .ok_or_else(|| Error::Assertion(format!("the active tab is in view: {p}")))?;
+        let fits = own["label_width"].as_i64().unwrap_or(0)
+            >= own["two_chars_px"].as_i64().unwrap_or(i64::MAX);
         require(
-            own["close_visible"] == true,
-            format!("the active tab keeps its close: {own}"),
+            own["close_visible"] == true && fits,
+            format!("the active tab keeps its close and two letters: {own}"),
         )
     });
 }

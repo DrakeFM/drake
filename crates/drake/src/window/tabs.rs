@@ -216,21 +216,15 @@ fn size_strip_for(pane: &Rc<Pane>, delta: i32) {
     }
     let narrow = tab < NARROW_PX;
     let active = pane.active();
-    // A narrow tab without its close button gives its label at least two
-    // wide letters and the ellipsis, and as much as the active tab's entry
-    // asks for, so every tab asks for the same width and they stay equal.
-    let bare_label_min = if narrow {
-        let active_entry = active
-            .strip_entry
-            .borrow()
-            .as_ref()
-            .map_or(0, |e| e.measure(gtk4::Orientation::Horizontal, -1).1);
-        let two_letters = active
+    // In a narrow strip every label holds at least two wide letters and the
+    // ellipsis; the active tab keeps its close button beside that, so it is
+    // that much wider than the others.
+    let narrow_label_min = if narrow {
+        active
             .strip_label
             .borrow()
             .as_ref()
-            .map_or(0, |l| l.create_pango_layout(Some("WW…")).pixel_size().0);
-        two_letters.max(active_entry)
+            .map_or(-1, |l| l.create_pango_layout(Some("WW…")).pixel_size().0)
     } else {
         -1
     };
@@ -251,7 +245,7 @@ fn size_strip_for(pane: &Rc<Pane>, delta: i32) {
             close.set_can_target(!bare);
         }
         if let Some(label) = t.strip_label.borrow().as_ref() {
-            let min = if bare { bare_label_min } else { -1 };
+            let min = narrow_label_min;
             if label.width_request() != min {
                 label.set_size_request(min, -1);
             }
