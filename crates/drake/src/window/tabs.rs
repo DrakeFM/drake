@@ -216,6 +216,24 @@ fn size_strip_for(pane: &Rc<Pane>, delta: i32) {
     }
     let narrow = tab < NARROW_PX;
     let active = pane.active();
+    // A narrow tab without its close button gives its label at least two
+    // wide letters and the ellipsis, and as much as the active tab's entry
+    // asks for, so every tab asks for the same width and they stay equal.
+    let bare_label_min = if narrow {
+        let active_entry = active
+            .strip_entry
+            .borrow()
+            .as_ref()
+            .map_or(0, |e| e.measure(gtk4::Orientation::Horizontal, -1).1);
+        let two_letters = active
+            .strip_label
+            .borrow()
+            .as_ref()
+            .map_or(0, |l| l.create_pango_layout(Some("WW…")).pixel_size().0);
+        two_letters.max(active_entry)
+    } else {
+        -1
+    };
     for t in &tabs {
         let Some(entry) = t.strip_entry.borrow().clone() else {
             continue;
@@ -226,8 +244,17 @@ fn size_strip_for(pane: &Rc<Pane>, delta: i32) {
         } else {
             entry.remove_css_class("narrow");
         }
+        // A narrow tab other than the active one drops its close button
+        // from the layout, so its label gets that room.
         if let Some(close) = entry.last_child() {
+            close.set_visible(!bare);
             close.set_can_target(!bare);
+        }
+        if let Some(label) = t.strip_label.borrow().as_ref() {
+            let min = if bare { bare_label_min } else { -1 };
+            if label.width_request() != min {
+                label.set_size_request(min, -1);
+            }
         }
     }
     tracing::trace!(?shared, count, tab, rest, narrow, "tabs: strip sized");
@@ -1022,7 +1049,8 @@ impl DrakeWindow {
         label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         label.set_single_line_mode(true);
         // A one-character natural width: a tab takes its share from the
-        // strip's layout, never its folder name's length.
+        // strip's layout, never its folder name's length (its minimum is set
+        // by `size_strip`).
         label.set_max_width_chars(1);
         label.set_hexpand(true);
         label.set_xalign(0.0);

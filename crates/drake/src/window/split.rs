@@ -80,6 +80,12 @@ fn page_labels(pane: &Rc<Pane>, all: &[Rc<Tab>]) -> Vec<serde_json::Value> {
                 "mapped": label.as_ref().is_some_and(gtk4::prelude::WidgetExt::is_mapped),
                 "text": tab.and_then(|t| t.strip_label.borrow().as_ref().map(|l| l.text().to_string())),
                 "title": tab.map(|t| super::tabs::tab_title(&t.dir_model.current_path())),
+                "label_width": tab.and_then(|t| t.strip_label.borrow().as_ref().map(gtk4::prelude::WidgetExt::width)),
+                "two_chars_px": tab.and_then(|t| t.strip_label.borrow().as_ref().map(|l| {
+                    let two: String = l.text().chars().take(2).chain(std::iter::once('…')).collect();
+                    l.create_pango_layout(Some(&two)).pixel_size().0
+                })),
+                "close_visible": tab.and_then(|t| t.strip_entry.borrow().as_ref().and_then(gtk4::prelude::WidgetExt::last_child).map(|c| c.is_visible())),
                 "tab_widget": label.as_ref().and_then(gtk4::prelude::WidgetExt::parent).map(|w| serde_json::json!({
                     "css": w.css_name().to_string(),
                     "child_visible": w.is_child_visible(),

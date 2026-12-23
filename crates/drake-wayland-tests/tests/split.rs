@@ -1330,6 +1330,66 @@ fn split_too_narrow_for_two_panes_is_refused_with_a_message() {
     });
 }
 
+/// A narrow tab other than the active one drops its close button from the
+/// layout: at the narrowest it still shows two letters and the ellipsis
+/// instead of the ellipsis alone, and the active tab keeps its close
+/// button.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_narrow_tabs_keep_letters_beside_the_ellipsis() {
+    session("split_narrow_tabs", "shallow", |b| {
+        let a = b.run.a.clone();
+        let long = a.join("Documents archive");
+        std::fs::create_dir_all(&long)?;
+        std::fs::write(long.join("notes.txt"), "notes\n")?;
+        b.run.set_window_size(1600, 800)?;
+        b.run.goto(&long)?;
+        b.focus_file_view()?;
+        chord(&["ctrl"], "p")?;
+        b.settle("split", split)?;
+        chord(&["shift"], "F6")?;
+        b.settle("focus in the primary", |b| Ok(focused(b)? == "Primary"))?;
+        for _ in 0..24 {
+            chord(&["ctrl"], "t")?;
+        }
+        b.settle("25 tabs in the primary", |b| {
+            Ok(ids(&panes(b)?, "primary").len() == 25)
+        })?;
+        pause(1.5);
+        let p = panes(b)?;
+        b.run.screenshot("split-narrow-tabs")?;
+        b.run.record("narrow-tabs", json!({"panes": p}))?;
+        let active = active_id(&p, "primary");
+        let labels: Vec<&Value> = p["primary"]["page_labels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|l| truthy(&l["mapped"]))
+            .collect();
+        let others: Vec<&&Value> = labels
+            .iter()
+            .filter(|l| l["tab"].as_u64() != active)
+            .collect();
+        require(!others.is_empty(), format!("background tabs in view: {p}"))?;
+        for l in &others {
+            let fits = l["label_width"].as_i64().unwrap_or(0)
+                >= l["two_chars_px"].as_i64().unwrap_or(i64::MAX);
+            require(
+                l["close_visible"] == false && fits,
+                format!("a narrow background tab keeps two letters and drops its close: {l}"),
+            )?;
+        }
+        let own = labels
+            .iter()
+            .find(|l| l["tab"].as_u64() == active)
+            .ok_or_else(|| Error::Assertion(format!("the active tab is in view: {p}")))?;
+        require(
+            own["close_visible"] == true,
+            format!("the active tab keeps its close: {own}"),
+        )
+    });
+}
+
 /// The panes' fold state: whether split, the secondary folded, the fold
 /// steps so far, and the widths the decision reads.
 fn fold_state(b: &mut Bindings) -> Result<(bool, bool, Vec<String>, i64, i64)> {
