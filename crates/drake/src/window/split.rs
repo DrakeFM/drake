@@ -149,11 +149,12 @@ impl DrakeWindow {
                 gtk4::gdk::DragAction::MOVE,
             );
             let win = self.downgrade();
-            drop.connect_drop(move |_, value, _, _| {
+            drop.connect_drop(move |_, value, x, y| {
                 let Some(win) = win.upgrade() else {
                     return false;
                 };
                 let Ok(page) = value.get::<gtk4::NotebookPage>() else {
+                    tracing::debug!(pane = ?role, x, y, "tab drag: drop on the list without a page");
                     return false;
                 };
                 let child = page.child();
@@ -164,12 +165,14 @@ impl DrakeWindow {
                     .all_tabs()
                     .into_iter()
                     .find(|t| t.page.borrow().as_ref() == Some(&child));
+                tracing::debug!(pane = ?role, x, y, tab = tab.as_ref().map(|t| t.id.raw()), "tab drag: drop on the pane's list");
                 if let Some(tab) = tab {
                     // The move waits until the drag has finished with the page.
                     let win = win.downgrade();
                     let tab_ref = super::tabs::TabRef::of(&tab);
                     glib::idle_add_local_once(move || {
                         if let (Some(win), Some(tab)) = (win.upgrade(), tab_ref.open()) {
+                            tracing::debug!(tab = tab.id.raw(), to = ?role, "tab drag: queued list drop runs");
                             win.move_tab_to(&tab, role, Place::End);
                         }
                     });
@@ -379,7 +382,80 @@ impl DrakeWindow {
             secondary = imp.panes.borrow().secondary().map_or(0, |p| p.len()),
             "pane: rearranged"
         );
+        self.check_panes_match("reshape");
         true
+    }
+
+    /// Logs a warning for every pane whose notebook disagrees with the
+    /// model: other pages or another order than its tabs, or another page
+    /// shown than its active tab. A tab drag passes through such states for
+    /// a moment; one that is still there after the drag is a fault.
+    pub(super) fn check_panes_match(&self, why: &str) {
+        let panes = self.imp().panes.borrow();
+        let all = panes.all_tabs();
+        let owner = |child: &gtk4::Widget| -> Option<u64> {
+            all.iter()
+                .find(|t| t.page.borrow().as_ref() == Some(child))
+                .map(|t| t.id.raw())
+        };
+        for pane in panes.all() {
+            let Some(notebook) = pane.notebook.borrow().clone() else {
+                continue;
+            };
+            let pages: Vec<Option<u64>> = (0..notebook.n_pages())
+                .map(|i| notebook.nth_page(Some(i)).and_then(|c| owner(&c)))
+                .collect();
+            let model: Vec<Option<u64>> = pane.tab_ids().into_iter().map(Some).collect();
+            let shown = notebook
+                .nth_page(notebook.current_page())
+                .and_then(|c| owner(&c));
+            let active = pane.active().id.raw();
+            if pages != model || shown != Some(active) {
+                tracing::warn!(
+                    why,
+                    pane = ?pane.role,
+                    ?model,
+                    ?pages,
+                    active,
+                    ?shown,
+                    "pane: notebook and model disagree"
+                );
+            }
+        }
+        // A notebook of a hidden secondary that still holds pages.
+        if panes.secondary().is_none() {
+            if let Some(root) = self.imp().secondary_slot.borrow().as_ref() {
+                let mut stack: Vec<gtk4::Widget> = vec![root.clone().upcast()];
+                while let Some(w) = stack.pop() {
+                    if let Some(nb) = w.downcast_ref::<gtk4::Notebook>() {
+                        if nb.n_pages() > 0 {
+                            tracing::warn!(
+                                why,
+                                pages = nb.n_pages(),
+                                "pane: hidden secondary's notebook holds pages"
+                            );
+                        }
+                        continue;
+                    }
+                    stack.extend(std::iter::successors(
+                        w.first_child(),
+                        gtk4::Widget::next_sibling,
+                    ));
+                }
+            }
+        }
+    }
+
+    /// [`Self::check_panes_match`] once the main loop is idle, so a change
+    /// that settles in a following idle is checked after it.
+    pub(super) fn check_panes_match_later(&self, why: &'static str) {
+        let win = self.downgrade();
+        glib::idle_add_local_full(glib::Priority::LOW, move || {
+            if let Some(win) = win.upgrade() {
+                win.check_panes_match(why);
+            }
+            glib::ControlFlow::Break
+        });
     }
 
     /// The widgets follow the pane model: each notebook holds its pane's
@@ -535,6 +611,19 @@ impl DrakeWindow {
 
     /// Moves `tab` into the pane of `to` at `place`; focus follows it.
     pub(crate) fn move_tab_to(&self, tab: &Rc<Tab>, to: PaneRole, place: Place) -> bool {
+        {
+            let panes = self.imp().panes.borrow();
+            tracing::debug!(
+                tab = tab.id.raw(),
+                from = ?panes.pane_of(tab).map(|p| p.role),
+                to = ?to,
+                ?place,
+                home = ?tab.home.get(),
+                primary = ?panes.primary().tab_ids(),
+                secondary = ?panes.secondary().map(|p| p.tab_ids()),
+                "tab: move requested"
+            );
+        }
         let moved = self.reshape(|p| p.move_tab(tab, to, place), FocusAfter::Pane(to));
         tracing::debug!(tab = tab.id.raw(), to = ?to, ?place, moved, "tab: moved to the other pane");
         if !moved {

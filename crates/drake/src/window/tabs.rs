@@ -311,7 +311,180 @@ pub(crate) fn tab_title(path: &Path) -> String {
     )
 }
 
+/// The tab id of a notebook page, `None` for a page no open tab owns.
+fn page_tab(win: &DrakeWindow, child: &gtk4::Widget) -> Option<u64> {
+    win.imp()
+        .panes
+        .borrow()
+        .all_tabs()
+        .into_iter()
+        .find(|t| t.page.borrow().as_ref() == Some(child))
+        .map(|t| t.id.raw())
+}
+
+/// Where (`x`, `y`) of `notebook` is, for the drag log: a tab of the strip
+/// by its index, the + button, the strip's empty end, or the pages below.
+#[allow(clippy::cast_possible_truncation)] // widget coordinates fit an f32
+fn strip_spot(notebook: &gtk4::Notebook, x: f64, y: f64) -> String {
+    let point = gtk4::graphene::Point::new(x as f32, y as f32);
+    let header = std::iter::successors(notebook.first_child(), gtk4::Widget::next_sibling)
+        .find(|w| w.css_name() == "header")
+        .filter(gtk4::prelude::WidgetExt::is_mapped);
+    let Some(header) = header else {
+        return "pages (no strip)".to_owned();
+    };
+    let inside = |w: &gtk4::Widget| {
+        w.compute_bounds(notebook)
+            .is_some_and(|b| b.contains_point(&point))
+    };
+    if !inside(&header) {
+        return "pages".to_owned();
+    }
+    let tabs = std::iter::successors(header.first_child(), gtk4::Widget::next_sibling)
+        .find(|w| w.css_name() == "tabs");
+    if let Some(tabs) = tabs {
+        let entries = std::iter::successors(tabs.first_child(), gtk4::Widget::next_sibling)
+            .filter(|w| w.css_name() == "tab" && w.is_visible());
+        for (i, tab) in entries.enumerate() {
+            if inside(&tab) {
+                return format!("strip tab {i}");
+            }
+        }
+    }
+    if notebook
+        .action_widget(gtk4::PackType::Start)
+        .is_some_and(|w| inside(&w))
+    {
+        return "strip +".to_owned();
+    }
+    "strip end".to_owned()
+}
+
 impl DrakeWindow {
+    /// Logs everything a tab drag does to `pane`'s notebook: presses and
+    /// releases on it, a drag passing over it, and the pages GTK adds,
+    /// removes, reorders and switches. After each page change the model and
+    /// the notebooks are compared once the main loop is idle.
+    #[allow(clippy::cast_possible_truncation)] // widget coordinates fit an f32
+    fn log_notebook_drags(&self, pane: &Rc<Pane>, notebook: &gtk4::Notebook) {
+        let role = pane.role;
+        {
+            let watch = gtk4::EventControllerLegacy::new();
+            watch.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            watch.connect_event(move |c, event| {
+                use gtk4::gdk::EventType;
+                let kind = match event.event_type() {
+                    EventType::ButtonPress => "press",
+                    EventType::ButtonRelease => "release",
+                    _ => return glib::Propagation::Proceed,
+                };
+                if let (Some(nb), Some((x, y))) = (
+                    c.widget().and_downcast::<gtk4::Notebook>(),
+                    event.position(),
+                ) {
+                    let native = nb.native();
+                    let (x, y) = native
+                        .and_then(|n| {
+                            let (sx, sy) = n.surface_transform();
+                            n.compute_point(&nb, &gtk4::graphene::Point::new((x - sx) as f32, (y - sy) as f32))
+                        })
+                        .map_or((x, y), |p| (f64::from(p.x()), f64::from(p.y())));
+                    tracing::debug!(pane = ?role, kind, x, y, spot = strip_spot(&nb, x, y), "tab drag: pointer on the notebook");
+                }
+                glib::Propagation::Proceed
+            });
+            notebook.add_controller(watch);
+        }
+        {
+            let motion = gtk4::DropControllerMotion::new();
+            let last = Rc::new(std::cell::RefCell::new(String::new()));
+            let nb = notebook.downgrade();
+            let seen = Rc::clone(&last);
+            motion.connect_enter(move |c, x, y| {
+                let Some(nb) = nb.upgrade() else { return };
+                let spot = strip_spot(&nb, x, y);
+                let formats = c.drop().map(|d| d.formats().to_str().to_string());
+                tracing::debug!(pane = ?role, x, y, %spot, ?formats, "tab drag: drag enters the notebook");
+                seen.replace(spot);
+            });
+            let nb = notebook.downgrade();
+            let seen = Rc::clone(&last);
+            motion.connect_motion(move |_, x, y| {
+                let Some(nb) = nb.upgrade() else { return };
+                let spot = strip_spot(&nb, x, y);
+                if *seen.borrow() != spot {
+                    tracing::debug!(pane = ?role, x, y, %spot, "tab drag: drag moves over the notebook");
+                    seen.replace(spot);
+                }
+            });
+            let seen = Rc::clone(&last);
+            motion.connect_leave(move |_| {
+                tracing::debug!(pane = ?role, "tab drag: drag leaves the notebook");
+                seen.borrow_mut().clear();
+            });
+            notebook.add_controller(motion);
+        }
+        let win = self.downgrade();
+        notebook.connect_page_added(move |nb, child, index| {
+            let Some(win) = win.upgrade() else { return };
+            tracing::debug!(
+                pane = ?role,
+                tab = page_tab(&win, child),
+                page = ?child.as_ptr(),
+                index,
+                pages = nb.n_pages(),
+                reshaping = win.imp().reshaping.get(),
+                "notebook: page added"
+            );
+            win.check_panes_match_later("notebook page added");
+        });
+        let win = self.downgrade();
+        notebook.connect_page_removed(move |nb, child, index| {
+            let Some(win) = win.upgrade() else { return };
+            tracing::debug!(
+                pane = ?role,
+                tab = page_tab(&win, child),
+                page = ?child.as_ptr(),
+                index,
+                pages = nb.n_pages(),
+                reshaping = win.imp().reshaping.get(),
+                "notebook: page removed"
+            );
+            win.check_panes_match_later("notebook page removed");
+        });
+        let win = self.downgrade();
+        notebook.connect_page_reordered(move |_, child, index| {
+            let Some(win) = win.upgrade() else { return };
+            tracing::debug!(
+                pane = ?role,
+                tab = page_tab(&win, child),
+                index,
+                reshaping = win.imp().reshaping.get(),
+                "notebook: page reordered"
+            );
+            win.check_panes_match_later("notebook page reordered");
+        });
+        let win = self.downgrade();
+        notebook.connect_switch_page(move |_, child, index| {
+            let Some(win) = win.upgrade() else { return };
+            tracing::debug!(
+                pane = ?role,
+                tab = page_tab(&win, child),
+                index,
+                reshaping = win.imp().reshaping.get(),
+                "notebook: switch page"
+            );
+            win.check_panes_match_later("notebook switch page");
+        });
+        let win = self.downgrade();
+        notebook.connect_create_window(move |_, child| {
+            if let Some(win) = win.upgrade() {
+                tracing::debug!(pane = ?role, tab = page_tab(&win, child), "notebook: create-window (tab dropped outside any notebook)");
+            }
+            None
+        });
+    }
+
     /// The pane's strip and pages: a notebook whose tabs show only while the
     /// pane has two tabs or more (or `tabs.always_show_strip` asks for them).
     pub(super) fn build_notebook(&self, pane: &Rc<Pane>) -> super::width_probe::WidthProbe {
@@ -398,6 +571,7 @@ impl DrakeWindow {
                     .is_none_or(|p| nb.page_num(p).is_none());
                 if detached {
                     // A tab dragged out of this strip: the move settles both panes.
+                    tracing::debug!(pane = ?pane.role, active = old.id.raw(), "tab drag: shown page changed after the active tab's page left");
                     return;
                 }
                 let Some(new) = pane
@@ -460,10 +634,12 @@ impl DrakeWindow {
                 };
                 // A tab dropped here from the other strip; GTK has moved its
                 // page. The panes settle once the drag has finished.
+                tracing::debug!(tab = tab.id.raw(), to = ?role, index, "tab drag: GTK moved the page here, model move queued");
                 let win = win.downgrade();
                 let tab_ref = TabRef::of(&tab);
                 glib::idle_add_local_once(move || {
                     let (Some(win), Some(tab)) = (win.upgrade(), tab_ref.open()) else {
+                        tracing::debug!(to = ?role, "tab drag: queued move dropped, the tab is gone");
                         return;
                     };
                     let place = super::pane::Place::At(index as usize);
@@ -471,6 +647,7 @@ impl DrakeWindow {
                 });
             });
         }
+        self.log_notebook_drags(pane, &notebook);
         #[cfg(feature = "test-hooks")]
         notebook.connect_map(|nb| {
             if let Some(clock) = nb.frame_clock() {

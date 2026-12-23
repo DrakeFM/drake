@@ -346,12 +346,18 @@ impl Pane {
         self.tabs.borrow().iter().find(|t| t.id == id).cloned()
     }
 
+    /// The ids of the tabs in strip order, for the debug log.
+    pub fn tab_ids(&self) -> Vec<u64> {
+        self.tabs.borrow().iter().map(|t| t.id.raw()).collect()
+    }
+
     /// Makes `tab` the shown tab; false when it is not one of this pane's.
     pub fn set_active(&self, tab: &Rc<Tab>) -> bool {
         if self.index_of(tab).is_none() {
             return false;
         }
         self.active.replace(Rc::clone(tab));
+        tracing::debug!(pane = ?self.role, tab = tab.id.raw(), index = self.active_index(), tabs = ?self.tab_ids(), "pane model: active tab set");
         true
     }
 
@@ -359,7 +365,10 @@ impl Pane {
     pub fn insert(&self, index: usize, tab: Rc<Tab>) -> usize {
         let mut tabs = self.tabs.borrow_mut();
         let at = index.min(tabs.len());
+        let id = tab.id.raw();
         tabs.insert(at, tab);
+        drop(tabs);
+        tracing::debug!(pane = ?self.role, tab = id, index = at, active = self.active.borrow().id.raw(), tabs = ?self.tab_ids(), "pane model: tab inserted");
         at
     }
 
@@ -380,6 +389,7 @@ impl Pane {
         let shown = Rc::clone(tabs.get(next)?);
         drop(tabs);
         self.active.replace(shown);
+        tracing::debug!(pane = ?self.role, tab = tab.id.raw(), index, active = self.active.borrow().id.raw(), tabs = ?self.tab_ids(), "pane model: tab removed");
         Some(index)
     }
 
@@ -392,6 +402,8 @@ impl Pane {
         let moved = tabs.remove(from);
         let at = index.min(tabs.len());
         tabs.insert(at, moved);
+        drop(tabs);
+        tracing::debug!(pane = ?self.role, tab = tab.id.raw(), from, index = at, tabs = ?self.tab_ids(), "pane model: tab reordered");
         true
     }
 }
@@ -642,6 +654,18 @@ impl Panes {
         target.set_active(tab);
         tab.home.set(to);
         self.focused = to;
+        tracing::debug!(
+            tab = tab.id.raw(),
+            from = ?from.role,
+            to = ?to,
+            ?place,
+            home = ?tab.home.get(),
+            target_tabs = ?target.tab_ids(),
+            source_tabs = ?from.tab_ids(),
+            source_active = from.active().id.raw(),
+            secondary = self.secondary.is_some(),
+            "pane model: tab moved"
+        );
         true
     }
 }
