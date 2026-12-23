@@ -795,7 +795,8 @@ impl DrakeWindow {
     /// primary's active tab moves there; otherwise it opens with one tab on
     /// the active tab's folder. It takes focus. A secondary coming back
     /// after a fold passes `move_active` false: unfolding does not take a
-    /// tab away from the primary.
+    /// tab away from the primary (and with no tab waiting it does not come
+    /// back at all, see `decide_folds`).
     pub(crate) fn split(&self, move_active: bool) -> bool {
         tracing::debug!(
             move_active,
@@ -1403,6 +1404,16 @@ impl DrakeWindow {
                     self.imp().secondary_folded.set(true);
                     self.note_fold("fold-secondary");
                 }
+            }
+            super::fold::Step::UnfoldSecondary
+                if self.imp().panes.borrow().returning().is_empty() =>
+            {
+                // No tab waits for the secondary: it does not come back.
+                tracing::debug!(
+                    "pane: fold step: the folded secondary has no tabs waiting, it stays hidden"
+                );
+                self.imp().secondary_folded.set(false);
+                self.note_fold("secondary-forgotten");
             }
             super::fold::Step::UnfoldSecondary => {
                 if self.split(false) {

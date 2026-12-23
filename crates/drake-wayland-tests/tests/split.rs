@@ -1390,6 +1390,63 @@ fn split_narrow_tabs_keep_letters_beside_the_ellipsis() {
     });
 }
 
+/// A folded secondary whose tabs were all closed meanwhile does not come
+/// back when there is room again: no pane opens with a fresh tab.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_folded_secondary_without_tabs_stays_hidden() {
+    session("split_fold_forgotten", "shallow", |b| {
+        let limit = wide_split(b)?;
+        let width = |px: i64| u64::try_from(px).unwrap_or(0);
+        b.run.set_window_size(width(limit - 40), 700)?;
+        b.settle_for(
+            "the secondary folds",
+            std::time::Duration::from_secs(8),
+            |b| {
+                let (split, folded, ..) = fold_state(b)?;
+                Ok(!split && folded)
+            },
+        )?;
+        // Close every tab whose home is the secondary.
+        for _ in 0..4 {
+            let p = panes(b)?;
+            let waiting: Vec<u64> = p["primary"]["tabs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|t| t["home"] == "Secondary")
+                .filter_map(|t| t["id"].as_u64())
+                .collect();
+            let Some(&first) = waiting.first() else {
+                break;
+            };
+            for _ in 0..4 {
+                if active_id(&panes(b)?, "primary") == Some(first) {
+                    break;
+                }
+                chord(&["ctrl"], "Tab")?;
+                pause(0.3);
+            }
+            require(
+                active_id(&panes(b)?, "primary") == Some(first),
+                "the waiting tab shows",
+            )?;
+            chord(&["ctrl"], "w")?;
+            b.settle("the waiting tab closes", |b| {
+                Ok(!ids(&panes(b)?, "primary").contains(&first))
+            })?;
+        }
+        b.run.set_window_size(1600, 700)?;
+        pause(2.0);
+        let p = panes(b)?;
+        b.run.record("forgotten", json!({"panes": p}))?;
+        require(
+            !truthy(&p["split"]) && !truthy(&p["folded"]),
+            format!("no secondary comes back without tabs: {p}"),
+        )
+    });
+}
+
 /// The panes' fold state: whether split, the secondary folded, the fold
 /// steps so far, and the widths the decision reads.
 fn fold_state(b: &mut Bindings) -> Result<(bool, bool, Vec<String>, i64, i64)> {
