@@ -7,6 +7,7 @@ use crate::ops::transfer::Progress;
 use drake_core::command::{ConflictPolicy, JobKind};
 
 use super::wire::{Command, Event};
+use crate::ops::child_control::Exit;
 
 const CANCEL_GRACE: Duration = crate::tuning::jobs::CANCEL_GRACE;
 
@@ -104,7 +105,7 @@ pub async fn run_with_exe_observed(
 }
 
 struct Owner {
-    child: tokio::process::Child,
+    child: crate::ops::child_control::ChildControl,
     progress: Arc<Progress>,
     id: uuid::Uuid,
     killed: bool,
@@ -154,9 +155,9 @@ impl Owner {
         &mut self,
         mut deadline: Option<tokio::time::Instant>,
         observe_quit: bool,
-    ) -> Option<std::process::ExitStatus> {
+    ) -> Option<Exit> {
         enum Attempt {
-            Exited(std::process::ExitStatus),
+            Exited(Exit),
             Transient,
             Deadline,
             Doomed,
@@ -241,7 +242,9 @@ impl Owner {
                         let _ = gate.await;
                     }
                     #[cfg(feature = "test-hooks")]
-                    if let Some(sender) = self.observation.reaped.take() {
+                    if let (Some(sender), Exit::Status(status)) =
+                        (self.observation.reaped.take(), status)
+                    {
                         let _ = sender.send(status);
                     }
                     return Some(status);
@@ -385,8 +388,7 @@ async fn pump(
     cmd.arg("--transfer-job")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     #[cfg(feature = "test-hooks")]
     if let Some((_, path)) = env.iter().find(|(key, _)| key == "DRAKE_TEST_STDERR") {
         match tokio::fs::File::create(path).await {
@@ -406,7 +408,7 @@ async fn pump(
     cmd.envs(env);
     #[cfg(feature = "test-hooks")]
     cmd.env("DRAKE_TEST_JOB_ID", request.id.to_string());
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
             return (
@@ -417,6 +419,8 @@ async fn pump(
             )
         }
     };
+    let (child_stdin, child_stdout, child_stderr) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take());
     #[cfg(feature = "test-hooks")]
     let observation = match spawned {
         Some(observer) => {
@@ -439,7 +443,7 @@ async fn pump(
         None => Observation::default(),
     };
     let mut owner = Owner {
-        child,
+        child: crate::ops::child_control::ChildControl::spawned(child),
         progress: progress.clone(),
         id: request.id,
         killed: false,
@@ -449,7 +453,7 @@ async fn pump(
         #[cfg(feature = "test-hooks")]
         observation,
     };
-    if let Some(stderr) = owner.child.stderr.take() {
+    if let Some(stderr) = child_stderr {
         drake_core::TOKIO.spawn(async move {
             use tokio::io::AsyncBufReadExt;
             let mut lines = tokio::io::BufReader::new(stderr).lines();
@@ -459,21 +463,17 @@ async fn pump(
         });
     }
     #[cfg(feature = "test-hooks")]
-    match owner.observation.fault {
-        Some(ClientFault::MissingStdin) => {
-            owner.child.stdin.take();
-        }
-        Some(ClientFault::MissingStdout) => {
-            owner.child.stdout.take();
-        }
-        _ => (),
-    }
-    let Some(mut stdin) = owner.child.stdin.take() else {
+    let (child_stdin, child_stdout) = match owner.observation.fault {
+        Some(ClientFault::MissingStdin) => (None, child_stdout),
+        Some(ClientFault::MissingStdout) => (child_stdin, None),
+        _ => (child_stdin, child_stdout),
+    };
+    let Some(mut stdin) = child_stdin else {
         return owner
             .fail("transfer helper stdin unavailable; check recovery data".into())
             .await;
     };
-    let Some(stdout) = owner.child.stdout.take() else {
+    let Some(stdout) = child_stdout else {
         return owner
             .fail("transfer helper stdout unavailable; check recovery data".into())
             .await;

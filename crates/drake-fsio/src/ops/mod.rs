@@ -1,4 +1,5 @@
 pub mod bookmarks;
+pub mod child_control;
 #[cfg(feature = "test-hooks")]
 pub mod crash_test;
 pub mod deadlines;

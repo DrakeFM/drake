@@ -10,6 +10,7 @@ use tokio::time::Instant;
 use super::check::{self, Probe, Verdict};
 use super::report::{InFlight, OperandReport, OperandStatus, TrashEnd, TrashReport};
 use super::wire::{self, Code, Control, EndReason, Frame, FrameParser, OpState, Operand, Tracker};
+use crate::ops::child_control::{ChildControl, Exit};
 use crate::ops::transfer::Progress;
 
 pub type CancelRx = tokio::sync::mpsc::UnboundedReceiver<()>;
@@ -199,9 +200,8 @@ async fn pump(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
         .envs(cfg.env.iter().cloned());
-    let mut child = match cmd.spawn() {
+    let mut spawned = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             return report(
@@ -213,7 +213,8 @@ async fn pump(
             )
         }
     };
-    if let Some(stderr) = child.stderr.take() {
+    let (child_stdin, child_stdout) = (spawned.stdin.take(), spawned.stdout.take());
+    if let Some(stderr) = spawned.stderr.take() {
         drake_core::TOKIO.spawn(async move {
             use tokio::io::AsyncBufReadExt;
             let mut lines = tokio::io::BufReader::new(stderr).lines();
@@ -222,7 +223,8 @@ async fn pump(
             }
         });
     }
-    let (Some(stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+    let mut child = ChildControl::spawned(spawned);
+    let (Some(stdin), Some(mut stdout)) = (child_stdin, child_stdout) else {
         return settle(
             cfg,
             job,
@@ -351,7 +353,7 @@ async fn pump(
 async fn settle(
     cfg: Config,
     job: uuid::Uuid,
-    mut child: tokio::process::Child,
+    mut child: ChildControl,
     mut stdout: Option<tokio::process::ChildStdout>,
     mut parser: FrameParser,
     mut tracker: Tracker,
@@ -441,10 +443,7 @@ async fn settle(
 }
 
 #[cfg_attr(not(feature = "test-hooks"), allow(unused_variables))]
-async fn wait_exit(
-    job: uuid::Uuid,
-    child: &mut tokio::process::Child,
-) -> std::io::Result<std::process::ExitStatus> {
+async fn wait_exit(job: uuid::Uuid, child: &mut ChildControl) -> std::io::Result<Exit> {
     #[cfg(feature = "test-hooks")]
     while test_hooks::reap_stalled(job) {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -457,7 +456,7 @@ async fn wait_exit(
 }
 
 #[cfg_attr(not(feature = "test-hooks"), allow(unused_variables))]
-fn start_kill(job: uuid::Uuid, child: &mut tokio::process::Child) -> bool {
+fn start_kill(job: uuid::Uuid, child: &mut ChildControl) -> bool {
     #[cfg(feature = "test-hooks")]
     if test_hooks::kill_fails(job) {
         return false;

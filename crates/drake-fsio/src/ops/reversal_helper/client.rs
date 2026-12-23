@@ -318,7 +318,7 @@ enum Reaped {
 }
 
 struct Owner {
-    child: tokio::process::Child,
+    child: crate::ops::child_control::ChildControl,
     progress: Arc<Progress>,
     id: Uuid,
     journal_id: Uuid,
@@ -357,10 +357,10 @@ impl Owner {
     }
 
     async fn wait_once(
-        child: &mut tokio::process::Child,
+        child: &mut crate::ops::child_control::ChildControl,
         id: Uuid,
         backoff: Duration,
-    ) -> Option<std::process::ExitStatus> {
+    ) -> Option<crate::ops::child_control::Exit> {
         #[cfg(feature = "test-hooks")]
         while test_hooks::STALL_REAP.load(std::sync::atomic::Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -381,7 +381,7 @@ impl Owner {
         observe_quit: bool,
     ) -> Reaped {
         enum Step {
-            Wait(Option<std::process::ExitStatus>),
+            Wait(Option<crate::ops::child_control::Exit>),
             Deadline,
             Doomed,
             Grace,
@@ -543,8 +543,7 @@ async fn pump(
     cmd.arg("--reversal-job")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     let idle = compensation_idle(&env);
     cmd.envs(env);
     #[cfg(feature = "test-hooks")]
@@ -555,7 +554,7 @@ async fn pump(
             cmd.env("DRAKE_TEST_WAYLAND_REVERSAL", name);
         }
     }
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
             return (
@@ -572,8 +571,10 @@ async fn pump(
     if let (Some(tx), Some(pid)) = (spawned, child.id()) {
         let _ = tx.send(pid);
     }
-    let mut owner = Owner {
-        child,
+    let (child_stdin, child_stdout, child_stderr) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let owner = Owner {
+        child: crate::ops::child_control::ChildControl::spawned(child),
         progress: progress.clone(),
         id: request.id,
         journal_id: request.retry.unwrap_or(request.id),
@@ -582,7 +583,7 @@ async fn pump(
         kill: KillState::NotSent,
         killed_at: None,
     };
-    if let Some(stderr) = owner.child.stderr.take() {
+    if let Some(stderr) = child_stderr {
         drake_core::TOKIO.spawn(async move {
             use tokio::io::AsyncBufReadExt;
             let mut lines = tokio::io::BufReader::new(stderr).lines();
@@ -591,14 +592,14 @@ async fn pump(
             }
         });
     }
-    let Some(mut stdin) = owner.child.stdin.take() else {
+    let Some(mut stdin) = child_stdin else {
         return owner
             .fail(ReversalResult::Protocol {
                 message: "reversal helper stdin unavailable".into(),
             })
             .await;
     };
-    let Some(mut stdout) = owner.child.stdout.take() else {
+    let Some(mut stdout) = child_stdout else {
         return owner
             .fail(ReversalResult::Protocol {
                 message: "reversal helper stdout unavailable".into(),
