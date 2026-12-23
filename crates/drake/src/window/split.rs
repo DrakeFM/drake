@@ -1323,12 +1323,6 @@ impl DrakeWindow {
         if file_view <= 0 {
             return None;
         }
-        let sidebar = imp
-            .sidebar_paned
-            .borrow()
-            .as_ref()
-            .filter(|p| p.start_child().is_some_and(|s| s.is_visible()))
-            .map_or(0, |p| p.position() + super::split_handle_px(p));
         let paned = self.preview_paned_in_use();
         #[allow(clippy::cast_possible_truncation)] // a share of a pixel width
         let preview = match &paned {
@@ -1361,7 +1355,10 @@ impl DrakeWindow {
             secondary_folded: imp.secondary_folded.get(),
             preview_shown: paned.is_some(),
             preview_folded: imp.preview_folded.get(),
-            avail: file_view + sidebar,
+            // The row less the preview: the same as the file view and the
+            // sidebar once laid out, and already right while a change the
+            // window made a moment ago is not.
+            avail: if paned.is_some() { row - preview } else { row },
             preview,
             need,
             slack: crate::tuning::tabs::UNFOLD_SLACK_PX,
