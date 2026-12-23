@@ -183,7 +183,7 @@ fn fold_batch(batch: FoldBatch) {
             let had_info = !entry.info().is_empty();
             if entry.set_meta(stat.size, stat.mtime) && had_info {
                 super::file_info::release(&stat.path, owner);
-                entry.set_info(String::new());
+                entry.clear_info();
                 if entry.info_bound() {
                     super::file_info::request(&entry, owner);
                 }

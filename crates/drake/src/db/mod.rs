@@ -42,8 +42,9 @@ fn create_ui_state(conn: &Connection) -> Result<()> {
     )
 }
 
-/// Rows stored under another version are cache misses; bump it when the info format or wording changes.
-pub const FILE_INFO_VERSION: i64 = 2;
+/// Rows stored under another version are cache misses; bump it when the
+/// stored value form (`file_info::Info::encode`) or what is extracted changes.
+pub const FILE_INFO_VERSION: i64 = 3;
 
 /// SQLite integers are signed; sizes beyond `i64::MAX` saturate, the same way on load and save.
 fn size_key(size: u64) -> i64 {

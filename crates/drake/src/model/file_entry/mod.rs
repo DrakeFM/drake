@@ -192,7 +192,7 @@ impl FileEntry {
             "name" => Key::Text(imp.sort_key.borrow().clone()),
             "folder" => Key::Text(imp.folder_key.borrow().clone()),
             "type" => Key::Text(imp.type_text.borrow().to_lowercase()),
-            "info" => Key::Text(imp.info.borrow().to_lowercase()),
+            "info" => Key::Info(imp.info_key.get()),
             "git" => Key::Text(imp.git_symbol.borrow().clone()),
             "acl" => Key::Text(imp.access_text.borrow().clone()),
             _ => Key::Text(String::new()),
@@ -210,6 +210,23 @@ impl FileEntry {
 
     pub(crate) fn with_path<R>(&self, f: impl FnOnce(&Path) -> R) -> R {
         f(&self.imp().path.borrow())
+    }
+
+    /// Shows and keys an Info value; `None` once read with nothing to show,
+    /// which the cell holds as a blank so the entry is not read again.
+    pub(crate) fn set_file_info(&self, info: Option<super::file_info::Info>) {
+        self.imp()
+            .info_key
+            .set(info.map_or_else(Default::default, super::file_info::Info::sort_key));
+        self.set_info(info.map_or_else(|| " ".to_string(), super::file_info::Info::text));
+    }
+
+    /// Forgets the Info value, so the next bind reads it again.
+    pub(crate) fn clear_info(&self) {
+        self.imp()
+            .info_key
+            .set(super::file_info::InfoKey::default());
+        self.set_info(String::new());
     }
 
     pub(crate) fn info_bound(&self) -> bool {
@@ -389,6 +406,43 @@ mod tests {
         assert!(file.set_meta(4096, 1_700_000_000));
         assert_eq!(file.size(), 4096);
         assert_eq!(file.size_text(), "4.0 KiB");
+    }
+
+    #[test]
+    fn the_info_column_sorts_by_the_typed_value() {
+        use super::super::file_info::Info;
+        let key = |info: Option<Info>| {
+            let e = entry("/r/x", DType::File);
+            e.set_file_info(info);
+            e.sort_key_of("info").0
+        };
+        let items = |count| {
+            Some(Info::Items {
+                count,
+                capped: false,
+            })
+        };
+        assert!(key(items(9)) < key(items(10)), "9 items before 10 items");
+        assert!(
+            key(Some(Info::Duration { secs: 222 })) < key(Some(Info::Duration { secs: 5025 })),
+            "3:42 min before 1:23:45 h"
+        );
+        assert!(
+            key(Some(Info::Pixels {
+                width: 800,
+                height: 600
+            })) < key(Some(Info::Pixels {
+                width: 1920,
+                height: 1080
+            })),
+            "800 × 600 before 1920 × 1080"
+        );
+        assert!(key(None) < key(items(0)), "no value first");
+        let cleared = entry("/r/y", DType::File);
+        cleared.set_file_info(items(5));
+        cleared.clear_info();
+        assert_eq!(cleared.sort_key_of("info").0, key(None));
+        assert_eq!(cleared.info(), "");
     }
 
     #[test]

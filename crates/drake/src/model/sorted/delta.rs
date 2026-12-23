@@ -7,6 +7,7 @@ pub(crate) enum Key {
     Text(String),
     Size(u64),
     Time(i64),
+    Info(crate::model::file_info::InfoKey),
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

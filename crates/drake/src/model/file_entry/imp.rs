@@ -48,6 +48,7 @@ pub struct FileEntry {
     pub path: RefCell<std::path::PathBuf>,
     pub meta_loaded: std::cell::Cell<bool>,
     pub info_bound: std::cell::Cell<u32>,
+    pub info_key: std::cell::Cell<crate::model::file_info::InfoKey>,
     pub is_dot: std::cell::Cell<bool>,
     #[property(get, set, nullable)]
     pub thumbnail: RefCell<Option<gdk4::Texture>>,

@@ -1260,8 +1260,7 @@ pub const MSG_IMAGE_UNREADABLE: &str = "Image can't be read (unsupported format 
 pub const MSG_PDF_CHILD_DIED: &str = "PDF preview failed (the renderer stopped unexpectedly).";
 pub const MSG_PDF_RENDER_TIMED_OUT: &str = "PDF preview failed (a page took too long to render).";
 
-// The info strings below are cached in SQLite; a wording change needs a bump of
-// `db::FILE_INFO_VERSION`.
+// The Info column's texts; its cache keeps values, so their wording may change freely.
 
 pub const INFO_ONE_ITEM: &str = "1 item";
 pub const INFO_ONE_LINE: &str = "1 line";
@@ -1283,7 +1282,7 @@ pub fn info_lines_capped(grouped: &str) -> String {
     format!("> {grouped} lines")
 }
 
-pub fn info_dimensions_px(w: usize, h: usize) -> String {
+pub fn info_dimensions_px(w: u64, h: u64) -> String {
     format!("{w} × {h} px")
 }
 
