@@ -23,7 +23,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use drake_core::command::{Command, CommandResult, ViewKind};
-use drake_core::ipc::{request, DaemonReply, RequestError, WindowInfo, WireCmd};
+use drake_core::ipc::{
+    request, DaemonReply, HeldJob, HeldState, RequestError, WindowInfo, WireCmd,
+};
 use drake_core::state::{PaneRole, StateView};
 
 #[derive(Clone)]
@@ -57,6 +59,17 @@ impl Manager {
         }
         let ids: Vec<u32> = self.list_windows().await?.iter().map(|w| w.id).collect();
         pick_window(&ids)
+    }
+
+    async fn held_jobs(&self) -> Result<Vec<HeldJob>, String> {
+        match request(&WireCmd::ListHeldJobs)
+            .await
+            .map_err(request_failed)?
+        {
+            DaemonReply::HeldJobs { jobs } => Ok(jobs),
+            DaemonReply::Error { message } => Err(message),
+            _ => Err("unexpected reply from draked".into()),
+        }
     }
 
     async fn dispatch(&self, command: Command) -> CommandResult {
@@ -242,6 +255,42 @@ fn format_state(s: &StateView) -> String {
     }
     out.push('\n');
     out.push_str(&format_panes(s));
+    out
+}
+
+/// draked's jobs, one line each: id, kind, state, progress and label.
+fn format_held_jobs(jobs: &[HeldJob]) -> String {
+    if jobs.is_empty() {
+        return "draked holds no jobs".into();
+    }
+    let mut out = String::from("held by draked:");
+    for job in jobs {
+        let state = match &job.state {
+            HeldState::Running => "running".to_string(),
+            HeldState::Cancelling => "cancelling".to_string(),
+            HeldState::Ended {
+                outcome,
+                failed,
+                secs_ago,
+            } => format!(
+                "{} {secs_ago} s ago: {outcome}",
+                if *failed { "failed" } else { "ended" }
+            ),
+        };
+        let p = &job.progress;
+        let _ = write!(
+            out,
+            "\n{} {} [{}] {} — {}/{} items, {}/{} bytes",
+            job.id,
+            job.kind.name(),
+            state,
+            job.label,
+            p.items,
+            p.total_items,
+            p.bytes,
+            p.total_bytes
+        );
+    }
     out
 }
 
@@ -453,22 +502,49 @@ impl DrakeServer {
         }
     }
 
+    /// A window's jobs; without `window_id` also the jobs draked holds,
+    /// handed over by a closed last window, and only those when no window is
+    /// open.
     #[tool]
     async fn list_jobs(&self, params: Parameters<OptWindowIdParam>) -> String {
-        let window_id = match self.manager.window(params.0.window_id).await {
-            Ok(id) => id,
-            Err(e) => return format!("error: {e}"),
+        if let Some(window_id) = params.0.window_id {
+            return match self.run(Command::ListJobs { window_id }).await {
+                Ok(r) => format_result(&r),
+                Err(e) => format!("error: {e}"),
+            };
+        }
+        let windows: Vec<u32> = match self.manager.list_windows().await {
+            Ok(windows) => windows.into_iter().map(|w| w.id).collect(),
+            Err(message) => return format!("error: {message}"),
         };
-        match self.run(Command::ListJobs { window_id }).await {
-            Ok(r) => format_result(&r),
-            Err(e) => format!("error: {e}"),
+        let held = match self.manager.held_jobs().await {
+            Ok(jobs) => format_held_jobs(&jobs),
+            Err(message) => format!("error: {message}"),
+        };
+        match windows.as_slice() {
+            [] => held,
+            [only] => {
+                let window = match self.run(Command::ListJobs { window_id: *only }).await {
+                    Ok(r) => format_result(&r),
+                    Err(e) => format!("error: {e}"),
+                };
+                format!("window {only}:\n{window}\n{held}")
+            }
+            several => {
+                let list: Vec<String> = several.iter().map(u32::to_string).collect();
+                format!(
+                    "{held}\n{} drake windows are open (ids {}); pass window_id for a window's jobs",
+                    several.len(),
+                    list.join(", ")
+                )
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{format_panes, format_state, pick_window};
+    use super::{format_held_jobs, format_panes, format_state, pick_window};
     use drake_core::state::{PaneRole, PaneView, StateView, TabInfo};
     use std::path::PathBuf;
 
@@ -523,6 +599,47 @@ mod tests {
         let text = format_state(&split_state());
         assert!(text.contains("tab:        3\ncwd:        /b"), "{text}");
         assert!(text.ends_with("secondary pane:\n * tab=3 cwd=/b"), "{text}");
+    }
+
+    #[test]
+    fn held_jobs_list_their_state_progress_and_label() {
+        use drake_core::ipc::{HeldJob, HeldKind, HeldProgress, HeldState, JobOrigin};
+        let job = |n: u128, state| HeldJob {
+            id: uuid::Uuid::from_u128(n),
+            kind: HeldKind::Transfer,
+            label: "Copy a.bin to /d".into(),
+            paths: Vec::new(),
+            progress: HeldProgress {
+                bytes: 5,
+                items: 0,
+                total_bytes: 10,
+                total_items: 1,
+            },
+            state,
+            origin: JobOrigin {
+                pid: 1,
+                window: 1,
+                build: "b".into(),
+            },
+        };
+        assert_eq!(format_held_jobs(&[]), "draked holds no jobs");
+        let text = format_held_jobs(&[
+            job(1, HeldState::Running),
+            job(
+                2,
+                HeldState::Ended {
+                    outcome: "no space left".into(),
+                    failed: true,
+                    secs_ago: 7,
+                },
+            ),
+        ]);
+        assert!(text.starts_with("held by draked:"), "{text}");
+        assert!(
+            text.contains("transfer [running] Copy a.bin to /d — 0/1 items, 5/10 bytes"),
+            "{text}"
+        );
+        assert!(text.contains("[failed 7 s ago: no space left]"), "{text}");
     }
 
     #[test]

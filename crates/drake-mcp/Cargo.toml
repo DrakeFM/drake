@@ -19,3 +19,6 @@ rmcp = { version = "1.7", features = ["server", "transport-io", "macros", "schem
 schemars = "1"
 serde.workspace = true
 tokio = { workspace = true, features = ["rt", "macros"] }
+
+[dev-dependencies]
+uuid.workspace = true
