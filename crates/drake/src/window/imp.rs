@@ -256,6 +256,8 @@ pub struct DrakeWindow {
     #[cfg(feature = "test-hooks")]
     pub disposed: Cell<bool>,
     pub preview_width_debounce: RefCell<Option<glib::SourceId>>,
+    /// The preview divider's position when the pending debounce was armed.
+    pub preview_rest_anchor: Cell<i32>,
     pub preview_paned_total: Cell<i32>,
     pub preview_width_applying: Cell<bool>,
     pub sidebar_hidden: Cell<bool>,
@@ -379,6 +381,7 @@ impl Default for DrakeWindow {
             #[cfg(feature = "test-hooks")]
             actions_run: RefCell::new(std::collections::BTreeMap::new()),
             preview_width_debounce: RefCell::new(None),
+            preview_rest_anchor: Cell::new(0),
             preview_paned_total: Cell::new(0),
             preview_width_applying: Cell::new(false),
             sidebar_hidden: Cell::new(false),

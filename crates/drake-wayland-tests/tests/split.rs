@@ -1839,10 +1839,19 @@ fn split_preview_divider_drag_folds_and_unfolds_the_secondary_live() {
         #[allow(clippy::cast_precision_loss)]
         let squeeze = (avail - need + 80) as f64;
         move_pointer((-squeeze, 0.0), 12, 0.03)?;
+        // A hand on a mouse is never quite still: the divider rests with
+        // one-pixel jitter.
+        let jitter = std::cell::Cell::new(1.0_f64);
+        let wobble = || -> Result<()> {
+            let step = jitter.get();
+            jitter.set(-step);
+            move_pointer((step, 0.0), 1, 0.0)
+        };
         b.settle_for(
             "the secondary folds while the divider is held",
             std::time::Duration::from_secs(4),
             |b| {
+                wobble()?;
                 let p = panes(b)?;
                 Ok(!truthy(&p["split"]) && truthy(&p["folded"]))
             },
@@ -1858,6 +1867,7 @@ fn split_preview_divider_drag_folds_and_unfolds_the_secondary_live() {
             "the secondary comes back while the divider is held",
             std::time::Duration::from_secs(4),
             |b| {
+                wobble()?;
                 let p = panes(b)?;
                 Ok(truthy(&p["split"]) && !truthy(&p["folded"]))
             },

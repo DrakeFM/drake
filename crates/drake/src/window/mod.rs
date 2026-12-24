@@ -1975,6 +1975,25 @@ impl DrakeWindow {
                 if imp.preview_width_applying.get() {
                     return;
                 }
+                let position = paned.position();
+                let anchor = imp.preview_rest_anchor.get();
+                let jitter = (position - anchor).abs();
+                if !resized
+                    && jitter <= crate::tuning::layout::REST_JITTER_PX
+                    && !win.preview_dragged_to_end(paned)
+                {
+                    // A held divider within a few pixels of where it settled
+                    // still rests: a pending decision keeps its time, a
+                    // taken one stands.
+                    tracing::debug!(
+                        position,
+                        anchor,
+                        jitter,
+                        pending = imp.preview_width_debounce.borrow().is_some(),
+                        "preview: divider jitter while held, rest kept"
+                    );
+                    return;
+                }
                 if let Some(old) = imp.preview_width_debounce.take() {
                     old.remove();
                 }
@@ -1990,11 +2009,22 @@ impl DrakeWindow {
                     });
                     return;
                 }
+                tracing::debug!(
+                    position,
+                    held = imp.preview_divider_held.get(),
+                    "preview: divider moved, rest timer armed"
+                );
+                imp.preview_rest_anchor.set(position);
                 let id = glib::timeout_add_local_once(preview_width::SAVE_DEBOUNCE, move || {
                     let Some(win) = weak.upgrade() else { return };
                     win.imp().preview_width_debounce.take();
+                    tracing::debug!(
+                        held = win.imp().preview_divider_held.get(),
+                        "preview: divider rested; sidebar and panes decide"
+                    );
                     win.note_preview_width();
                     win.refit_detail();
+                    win.schedule_fold_decision();
                 });
                 *imp.preview_width_debounce.borrow_mut() = Some(id);
             });

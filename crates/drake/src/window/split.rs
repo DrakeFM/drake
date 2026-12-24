@@ -1312,18 +1312,27 @@ impl DrakeWindow {
         }
     }
 
-    /// Something is still moving: the pane divider is held, the sidebar
+    /// What still moves, if anything: the pane divider is held, the sidebar
     /// slides or has not taken its first decision, or the preview's divider
-    /// has moved within the last `[layout] save_debounce`. A preview divider
+    /// has moved within the last `[layout] save_debounce`, jitter of
+    /// `[layout] rest_jitter_px` aside. A preview divider
     /// held still is a width the user chose: the panes are decided on it
     /// while the button is down, at the moment the sidebar is.
-    fn fold_holds(&self) -> bool {
+    fn fold_hold(&self) -> Option<&'static str> {
         let imp = self.imp();
-        imp.pane_divider_held.get()
-            || imp.sidebar_dragging.get()
-            || imp.sidebar_slide.borrow().is_some()
-            || !imp.sidebar_slide_ready.get()
-            || imp.preview_width_debounce.borrow().is_some()
+        if imp.pane_divider_held.get() {
+            Some("pane divider held")
+        } else if imp.sidebar_dragging.get() {
+            Some("sidebar dragged")
+        } else if imp.sidebar_slide.borrow().is_some() {
+            Some("sidebar slides")
+        } else if !imp.sidebar_slide_ready.get() {
+            Some("sidebar not decided yet")
+        } else if imp.preview_width_debounce.borrow().is_some() {
+            Some("preview divider moved within save_debounce")
+        } else {
+            None
+        }
     }
 
     /// Decides the sidebar after a split or unsplit once the file view's
@@ -1377,13 +1386,33 @@ impl DrakeWindow {
         }
         let last = std::cell::Cell::new((-1, -1));
         let stable = std::cell::Cell::new(0_u32);
+        let last_hold = std::cell::Cell::new(None::<&'static str>);
         let id = self.add_tick_callback(move |win, _| {
             if win.theater_on() {
                 win.imp().fold_settle.borrow_mut().take();
                 return glib::ControlFlow::Break;
             }
             let now = (win.file_view_width(), win.preview_row_width().unwrap_or(0));
-            if win.fold_holds() || now != last.get() || now.0 <= 0 {
+            let hold = win.fold_hold();
+            if last_hold.replace(hold) != hold {
+                tracing::debug!(
+                    hold = hold.unwrap_or("nothing"),
+                    preview_divider_held = win.imp().preview_divider_held.get(),
+                    file_view = now.0,
+                    row = now.1,
+                    "pane: fold decision waits on"
+                );
+            }
+            // While the preview divider is held, a hand's jitter of a few
+            // pixels is no movement.
+            let tolerance = if win.imp().preview_divider_held.get() {
+                crate::tuning::layout::REST_JITTER_PX
+            } else {
+                0
+            };
+            let (was_view, was_row) = last.get();
+            let moved = (now.0 - was_view).abs() > tolerance || (now.1 - was_row).abs() > tolerance;
+            if hold.is_some() || moved || now.0 <= 0 {
                 last.set(now);
                 stable.set(0);
                 return glib::ControlFlow::Continue;
