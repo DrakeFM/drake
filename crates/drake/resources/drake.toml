@@ -477,6 +477,12 @@
 # "select.toggle" = "Ctrl+space"
 # "focus.next-group" = "Tab"
 # "focus.previous-group" = "Shift+Tab"
+# "shelf.remove" = "Delete"
+# "shelf.copy-here" = []
+# "shelf.move-here" = []
+# "shelf.copy-all-here" = []
+# "shelf.move-all-here" = []
+# "shelf.clear" = []
 
 [bindings.path-bar]
 # "completion.accept" = "Tab"

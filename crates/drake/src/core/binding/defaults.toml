@@ -150,6 +150,14 @@
 "select.toggle" = "Ctrl+space"
 "focus.next-group" = "Tab"
 "focus.previous-group" = "Shift+Tab"
+# On a shelf item: Delete takes it off the shelf (the file stays). The
+# transfers and Clear are in the shelf's menu (Menu, Shift+F10) and unbound.
+"shelf.remove" = "Delete"
+"shelf.copy-here" = []
+"shelf.move-here" = []
+"shelf.copy-all-here" = []
+"shelf.move-all-here" = []
+"shelf.clear" = []
 
 [path-bar]
 "completion.accept" = "Tab"

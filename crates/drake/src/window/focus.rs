@@ -416,32 +416,112 @@ pub fn step_focus_within(root: &gtk4::Widget, backward: bool) {
     }
 }
 
-pub fn step_list_partition(list: &gtk4::ListBox, backward: bool) {
-    let rows = list_box_rows(list);
+/// The rows of `lists` in order, one sequence, each with whether it opens a
+/// group: the first row of every list and every row with a header.
+fn rows_across(lists: &[gtk4::ListBox]) -> Vec<(gtk4::ListBoxRow, bool)> {
+    let mut out = Vec::new();
+    for list in lists {
+        for (i, row) in list_box_rows(list).into_iter().enumerate() {
+            let head = i == 0 || row.header().is_some();
+            out.push((row, head));
+        }
+    }
+    out
+}
+
+fn focused_row_index(lists: &[gtk4::ListBox], rows: &[(gtk4::ListBoxRow, bool)]) -> Option<usize> {
+    let focused = lists.first()?.root().and_then(|r| r.focus())?;
+    rows.iter()
+        .position(|(r, _)| r.upcast_ref::<gtk4::Widget>() == &focused || focused.is_ancestor(r))
+}
+
+/// The group a group step lands on: the first row of the group after (or
+/// before) the one holding `current`, wrapping. `heads` are the first rows
+/// of the groups, ascending; `None` without groups.
+pub(crate) fn group_step(heads: &[usize], current: Option<usize>, backward: bool) -> Option<usize> {
+    let n = heads.len();
+    if n == 0 {
+        return None;
+    }
+    let part = current
+        .and_then(|c| heads.iter().rposition(|&h| h <= c))
+        .unwrap_or(0);
+    let target = if backward {
+        (part + n - 1) % n
+    } else {
+        (part + 1) % n
+    };
+    heads.get(target).copied()
+}
+
+/// The row a row step lands on among `len` rows, wrapping at the ends.
+pub(crate) fn row_step(len: usize, current: usize, down: bool) -> Option<usize> {
+    if len == 0 || current >= len {
+        return None;
+    }
+    Some(if down {
+        (current + 1) % len
+    } else if current == 0 {
+        len - 1
+    } else {
+        current - 1
+    })
+}
+
+/// Moves focus to the next (or previous) group of rows across `lists`, as
+/// one list: the sidebar's places and the shelf's items.
+pub fn step_list_partition(lists: &[gtk4::ListBox], backward: bool) {
+    let rows = rows_across(lists);
     let heads: Vec<usize> = rows
         .iter()
         .enumerate()
-        .filter(|(i, r)| *i == 0 || r.header().is_some())
+        .filter(|(_, (_, head))| *head)
         .map(|(i, _)| i)
         .collect();
-    if heads.is_empty() {
-        return;
+    let current = focused_row_index(lists, &rows);
+    if let Some(target) = group_step(&heads, current, backward) {
+        let landed = rows[target].0.grab_focus();
+        tracing::debug!(from = ?current, to = target, backward, landed, "focus: group step in the sidebar");
     }
-    let focused = list.root().and_then(|r| r.focus());
-    let cur_row = focused.as_ref().and_then(|f| {
-        rows.iter()
-            .position(|r| r.upcast_ref::<gtk4::Widget>() == f || f.is_ancestor(r))
-    });
-    let cur_part = cur_row
-        .and_then(|ri| heads.iter().rposition(|&h| h <= ri))
-        .unwrap_or(0);
-    let np = heads.len();
-    let target_part = if backward {
-        (cur_part + np - 1) % np
-    } else {
-        (cur_part + 1) % np
+}
+
+/// Moves focus one row down (or up) across `lists`, as one list, wrapping at
+/// its ends. With `native`, GTK moves inside one list itself; Drake steps
+/// only at a list's edge, into the next list or around.
+pub fn step_list_row(lists: &[gtk4::ListBox], down: bool, native: bool) -> bool {
+    let rows = rows_across(lists);
+    let Some(i) = focused_row_index(lists, &rows) else {
+        return false;
     };
-    rows[heads[target_part]].grab_focus();
+    let own = rows[i].0.parent();
+    let own_edge = if down {
+        rows.get(i + 1).is_none_or(|(r, _)| r.parent() != own)
+    } else {
+        i == 0 || rows[i - 1].0.parent() != own
+    };
+    if native && !own_edge {
+        return false;
+    }
+    let Some(target) = row_step(rows.len(), i, down) else {
+        return false;
+    };
+    let landed = rows[target].0.grab_focus();
+    tracing::debug!(
+        from = i,
+        to = target,
+        down,
+        landed,
+        "focus: row step in the sidebar"
+    );
+    if !landed {
+        tracing::warn!(to = target, "focus: a sidebar row refused focus");
+    }
+    true
+}
+
+/// The last row of `list`.
+pub fn last_row(list: &gtk4::ListBox) -> Option<gtk4::ListBoxRow> {
+    list_box_rows(list).pop()
 }
 
 fn list_box_rows(list: &gtk4::ListBox) -> Vec<gtk4::ListBoxRow> {
@@ -454,29 +534,6 @@ fn list_box_rows(list: &gtk4::ListBox) -> Vec<gtk4::ListBoxRow> {
         }
     }
     rows
-}
-
-pub fn step_list_row(list: &gtk4::ListBox, down: bool, native: bool) -> bool {
-    let rows = list_box_rows(list);
-    let focused = list.root().and_then(|r| r.focus());
-    let current = focused.as_ref().and_then(|f| {
-        rows.iter()
-            .position(|r| r.upcast_ref::<gtk4::Widget>() == f || f.is_ancestor(r))
-    });
-    let Some(i) = current else { return false };
-    let edge = if down { i + 1 == rows.len() } else { i == 0 };
-    if native && !edge {
-        return false;
-    }
-    let target = if down {
-        (i + 1) % rows.len()
-    } else if i == 0 {
-        rows.len() - 1
-    } else {
-        i - 1
-    };
-    rows[target].grab_focus();
-    true
 }
 
 pub fn focusable_descendants(root: &gtk4::Widget) -> Vec<gtk4::Widget> {
@@ -672,5 +729,53 @@ fn rehome_detached_focus(
             removed = widget.type_().name(),
             "focus: the window's focus is still a widget outside the window; keys are lost until GTK moves it"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{group_step, row_step};
+
+    #[test]
+    fn row_steps_wrap_at_both_ends_of_the_joined_rows() {
+        // Sidebar rows 0..=4, shelf rows 5..=6, as one sequence.
+        assert_eq!(
+            row_step(7, 4, true),
+            Some(5),
+            "last place → first shelf item"
+        );
+        assert_eq!(
+            row_step(7, 5, false),
+            Some(4),
+            "first shelf item → last place"
+        );
+        assert_eq!(
+            row_step(7, 6, true),
+            Some(0),
+            "last shelf item wraps to the top"
+        );
+        assert_eq!(
+            row_step(7, 0, false),
+            Some(6),
+            "top wraps to the last shelf item"
+        );
+        assert_eq!(row_step(0, 0, true), None);
+        assert_eq!(row_step(3, 3, true), None, "a position outside the rows");
+    }
+
+    #[test]
+    fn group_steps_take_the_shelf_as_one_more_group() {
+        // Favourites from 0, places from 2, the shelf from 5.
+        let heads = [0, 2, 5];
+        assert_eq!(group_step(&heads, Some(3), false), Some(5));
+        assert_eq!(group_step(&heads, Some(6), false), Some(0));
+        assert_eq!(group_step(&heads, Some(5), true), Some(2));
+        assert_eq!(group_step(&heads, Some(0), true), Some(5));
+        assert_eq!(
+            group_step(&heads, None, false),
+            Some(2),
+            "no focus counts as the first group"
+        );
+        assert_eq!(group_step(&[], Some(1), false), None);
     }
 }

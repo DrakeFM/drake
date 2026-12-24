@@ -622,6 +622,9 @@ pub const LBL_SHELF_COPY_HERE: &str = "Copy here";
 pub const LBL_SHELF_MOVE_HERE: &str = "Move here";
 pub const LBL_SHELF_CLEAR: &str = "Clear";
 pub const LBL_SHELF_REMOVE: &str = "Remove from shelf";
+pub const LBL_SHELF_COPY_ALL_HERE: &str = "Copy all here";
+pub const LBL_SHELF_MOVE_ALL_HERE: &str = "Move all here";
+pub const LBL_SHELF_CLEAR_MENU: &str = "Clear shelf…";
 pub const MSG_SHELF_EMPTY_HINT: &str = "Drop files here";
 pub const MSG_SHELF_CLEAR_DETAIL: &str = "The files stay where they are.";
 

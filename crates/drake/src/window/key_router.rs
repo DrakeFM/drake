@@ -304,11 +304,25 @@ impl DrakeWindow {
                     .is_some_and(super::preview::PreviewPanel::content_has_focus)),
             #[cfg(not(feature = "preview-rich"))]
             "copy.selection" => Unavailable,
-            _ if DRAKE.scope_def(hit.scope).name == "sidebar" => yes(self.focus_widget_class()
-                == WidgetClass::ListBoxRow
-                && (name(hit) != "menu.context"
-                    || gtk4::prelude::GtkWindowExt::focus(self)
-                        .is_some_and(|w| w.has_css_class("favorite-row")))),
+            _ if DRAKE.scope_def(hit.scope).name == "sidebar" => {
+                let on_row = self.focus_widget_class() == WidgetClass::ListBoxRow;
+                let on_shelf = self.focused_shelf_item().is_some();
+                yes(on_row
+                    && match name(hit) {
+                        "menu.context" => {
+                            on_shelf
+                                || gtk4::prelude::GtkWindowExt::focus(self)
+                                    .is_some_and(|w| w.has_css_class("favorite-row"))
+                        }
+                        // A shelf item is no place: it is not opened or selected.
+                        "confirm" | "select.toggle" => !on_shelf,
+                        action if action.starts_with("shelf.") => self.shelf_action_applies(action),
+                        _ => true,
+                    })
+            }
+            // Delete on a shelf item never reaches the files behind the shelf,
+            // also with `shelf.remove` unbound.
+            "file.trash" if self.focused_shelf_item().is_some() => Unavailable,
             "media.play-pause" => yes(not_text && super::preview::media_toggle_registered()),
             "select.grow.left"
             | "select.grow.right"
@@ -826,6 +840,14 @@ impl DrakeWindow {
             // binding: file.trash (window)
             "file.trash" => {
                 self.trash_selected();
+                true
+            }
+            // binding: copy (window) — a shelf item copies its own path
+            "copy" if self.focused_shelf_item().is_some() => {
+                if let Some(path) = self.focused_shelf_item() {
+                    tracing::debug!(path = %path.display(), "shelf: copy the focused item");
+                    self.copy_paths(vec![path]);
+                }
                 true
             }
             // binding: copy / cut / paste (window) — files, not text: a sidebar

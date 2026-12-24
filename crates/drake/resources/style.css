@@ -289,6 +289,11 @@ paned.shelf-split.shelf-empty > separator:hover {
 .shelf-row-actions .shelf-button {
     padding: 0 6px;
 }
+/* A shelf item with keyboard focus: the sidebar's selected fill, so the
+   row the keys act on reads like a focused place. */
+.shelf-row:focus-visible {
+    background-color: var(--bg-selected);
+}
 
 /* Drag-and-drop: the folder row/cell currently under the pointer during a
    drag. Only folders (valid drop targets) get this — files never do, because

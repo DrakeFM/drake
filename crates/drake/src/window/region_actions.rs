@@ -217,15 +217,18 @@ impl DrakeWindow {
         else {
             return false;
         };
+        // The focus cycle runs from the places on into the shelf's items.
+        let mut lists = vec![list.clone()];
+        lists.extend(self.shelf_rows_list());
         match action {
-            // binding: focus.next-group / focus.previous-group (sidebar) — list partitions
+            // binding: focus.next-group / focus.previous-group (sidebar) — list partitions, the shelf one more
             "focus.next-group" | "focus.previous-group" => {
-                super::focus::step_list_partition(&list, action == "focus.previous-group");
+                super::focus::step_list_partition(&lists, action == "focus.previous-group");
                 true
             }
-            // binding: move.up / move.down (sidebar) — wrap at the ends
+            // binding: move.up / move.down (sidebar) — wrap at the ends, through the shelf
             "move.up" | "move.down" => {
-                super::focus::step_list_row(&list, action == "move.down", native)
+                super::focus::step_list_row(&lists, action == "move.down", native)
             }
             // binding: move.left / move.right (sidebar) — contain horizontal motion
             "move.left" | "move.right" => true,
@@ -247,9 +250,20 @@ impl DrakeWindow {
                 }
                 true
             }
-            // binding: menu.context (sidebar) — favourite rows only
-            "menu.context" => gtk4::prelude::GtkWindowExt::focus(self)
-                .is_some_and(|f| super::sidebar::open_favorite_menu(&f)),
+            // binding: menu.context (sidebar) — favourite rows and shelf items
+            "menu.context" => {
+                if let Some(path) = self.focused_shelf_item() {
+                    self.present_shelf_menu_at_focus(path);
+                    return true;
+                }
+                gtk4::prelude::GtkWindowExt::focus(self)
+                    .is_some_and(|f| super::sidebar::open_favorite_menu(&f))
+            }
+            // binding: shelf.remove / shelf.copy-here / shelf.move-here (sidebar) — the focused shelf item
+            // binding: shelf.copy-all-here / shelf.move-all-here / shelf.clear (sidebar) — the whole shelf
+            action if action.starts_with("shelf.") => {
+                self.run_shelf_action(action, self.focused_shelf_item())
+            }
             _ => false,
         }
     }

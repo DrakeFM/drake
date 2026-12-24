@@ -1212,6 +1212,212 @@ fn sidebar_region() {
     });
 }
 
+/// The focused shelf item's path; empty off the shelf.
+fn shelf_item(b: &mut Bindings) -> Result<String> {
+    Ok(b.key("shelf_item")?.as_str().unwrap_or_default().to_owned())
+}
+
+fn shelf_len(b: &mut Bindings) -> Result<usize> {
+    Ok(b.run.inspect()?["shelf"].as_array().map_or(0, Vec::len))
+}
+
+/// The shelf in the sidebar's focus cycle: Down from the last place enters
+/// its items and Up leaves them, Tab takes it as one more group, the ends
+/// wrap; Ctrl+C copies an item, Delete takes it off the shelf (never to the
+/// trash), the menu runs the same actions, and an emptied shelf hands focus
+/// back to the places.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn shelf_keyboard() {
+    let stock = |run: &mut harness::Run| -> Result<()> {
+        let dir = run.root.join("home/.local/state/drake");
+        fs::create_dir_all(&dir)?;
+        let mut bytes = Vec::new();
+        for path in [
+            run.a.join("plain.txt"),
+            run.a.join("café.txt"),
+            run.b.join("B-only.txt"),
+        ] {
+            bytes.extend_from_slice(path.as_os_str().as_encoded_bytes());
+            bytes.push(0);
+        }
+        fs::write(dir.join("shelf"), bytes)?;
+        Ok(())
+    };
+    bindings_support::session_prepared("shelf_keyboard", MODE, stock, |b| {
+        let (plain, cafe, b_only) = (
+            path_text(&b.run.a.join("plain.txt")),
+            path_text(&b.run.a.join("café.txt")),
+            path_text(&b.run.b.join("B-only.txt")),
+        );
+        b.settle("the shelf is loaded", |b| Ok(shelf_len(b)? == 3))?;
+        b.focus_window()?;
+        let enter = |b: &mut Bindings| -> Result<()> {
+            b.focus_file_view()?;
+            chord(&["ctrl"], "Left")?;
+            b.settle("sidebar row focused", |b| {
+                let s = b.state()?;
+                Ok(s["scope"] == "sidebar" && s["widget"] == "ListBoxRow")
+            })
+        };
+        let on = |path: &str| {
+            let path = path.to_owned();
+            move |b: &mut Bindings| -> Result<bool> { Ok(shelf_item(b)? == path) }
+        };
+
+        // Down from the last place enters the shelf, Up leaves it again.
+        enter(b)?;
+        tap("End")?;
+        b.settle("last sidebar place", |b| {
+            Ok(sidebar_row(b)? > 0 && shelf_item(b)?.is_empty())
+        })?;
+        let last_place = sidebar_row(b)?;
+        tap("Down")?;
+        b.settle("Down enters the shelf", on(&plain))?;
+        tap("Down")?;
+        b.settle("Down moves inside the shelf", on(&cafe))?;
+        tap("Up")?;
+        b.settle("Up moves inside the shelf", on(&plain))?;
+        tap("Up")?;
+        b.settle("Up leaves the shelf", |b| {
+            Ok(shelf_item(b)?.is_empty() && sidebar_row(b)? == last_place)
+        })?;
+        // The ends wrap through the shelf.
+        tap("Home")?;
+        b.settle("first sidebar row", |b| Ok(sidebar_row(b)? == 0))?;
+        tap("Up")?;
+        b.settle("Up from the top wraps to the last shelf item", on(&b_only))?;
+        tap("Down")?;
+        b.settle("Down from the last shelf item wraps to the top", |b| {
+            Ok(sidebar_row(b)? == 0 && shelf_item(b)?.is_empty())
+        })?;
+        // Tab: the shelf is the sidebar's last group.
+        let mut groups = 0;
+        while shelf_item(b)?.is_empty() {
+            require(groups < 6, "Tab never reached the shelf")?;
+            let before = (sidebar_row(b)?, shelf_item(b)?);
+            tap("Tab")?;
+            b.settle("Tab moves to the next group", |b| {
+                Ok((sidebar_row(b)?, shelf_item(b)?) != before)
+            })?;
+            groups += 1;
+        }
+        require(
+            shelf_item(b)? == plain,
+            "Tab lands on the shelf's first item",
+        )?;
+        tap("Tab")?;
+        b.settle("Tab from the shelf wraps to the first group", |b| {
+            Ok(sidebar_row(b)? == 0 && shelf_item(b)?.is_empty())
+        })?;
+        chord(&["shift"], "Tab")?;
+        b.settle(
+            "Shift+Tab from the first group lands on the shelf",
+            on(&plain),
+        )?;
+        b.run.record(
+            "shelf-focus-cycle",
+            json!({"last_place": last_place, "groups_before_shelf": groups}),
+        )?;
+
+        // Ctrl+C copies the item; Ctrl+X and Ctrl+V own nothing there.
+        chord(&["ctrl"], "c")?;
+        b.settle("Ctrl+C copies the shelf item", |b| {
+            Ok(b.run.inspect()?["snapshot"]["clipboard"]["paths"] == json!([plain]))
+        })?;
+        let (cut0, paste0) = (b.acted("cut")?, b.acted("paste")?);
+        chord(&["ctrl"], "x")?;
+        chord(&["ctrl"], "v")?;
+        pause(0.3);
+        require(
+            b.acted("cut")? == cut0 && b.acted("paste")? == paste0 && shelf_len(b)? == 3,
+            "Ctrl+X or Ctrl+V acted on a shelf item",
+        )?;
+
+        // Delete takes the item off the shelf, the file stays, nothing goes
+        // to the trash; focus moves on to the item now at that index.
+        tap("Down")?;
+        b.settle("on the second item", on(&cafe))?;
+        let trash0 = b.acted("file.trash")?;
+        tap("Delete")?;
+        b.settle("Delete takes the item off the shelf", |b| {
+            Ok(shelf_len(b)? == 2 && shelf_item(b)? == b_only)
+        })?;
+        require(
+            b.run.a.join("café.txt").exists() && b.acted("file.trash")? == trash0,
+            "Delete on a shelf item reached the file",
+        )?;
+        // Unbound, Delete still never trashes from the shelf.
+        b.write_config("[bindings.sidebar]\n\"shelf.remove\" = []\n")?;
+        b.bindings_loaded(&json!({"sidebar": {"shelf.remove": []}}))?;
+        tap("Delete")?;
+        pause(0.3);
+        require(
+            shelf_len(b)? == 2
+                && b.acted("file.trash")? == trash0
+                && b.run.b.join("B-only.txt").exists(),
+            "unbound Delete on a shelf item acted",
+        )?;
+        b.write_config("")?;
+        b.bindings_loaded(&json!({}))?;
+        let remaining = shelf_len(b)?;
+        b.run
+            .record("shelf-keys", json!({"remaining": remaining}))?;
+
+        // The menu: Escape keeps the item; Copy here copies into the
+        // focused pane's folder and, by default, takes the item off.
+        let dest = b.run.dest.clone();
+        b.run.goto(&dest)?;
+        enter(b)?;
+        if shelf_item(b)?.is_empty() {
+            tap("End")?;
+            b.settle("last place", |b| Ok(sidebar_row(b)? == last_place))?;
+            tap("Down")?;
+        }
+        b.settle("back on the shelf", on(&plain))?;
+        park_pointer()?;
+        tap("Menu")?;
+        b.settle("the shelf item's menu opens", |b| {
+            Ok(b.key("scope")? == "menu")
+        })?;
+        pause(0.3); // the popover's surface takes keys a moment after it maps
+        b.run.screenshot_sized("shelf-item-menu", 900, 520)?;
+        tap("Escape")?;
+        b.settle("Escape returns to the shelf item", on(&plain))?;
+        tap("Menu")?;
+        b.settle("the menu opens again", |b| Ok(b.key("scope")? == "menu"))?;
+        pause(0.3);
+        tap("Return")?;
+        b.settle_for(
+            "Copy here copies the item into the pane's folder",
+            Duration::from_secs(15),
+            |b| Ok(dest.join("plain.txt").exists() && shelf_len(b)? == 1),
+        )?;
+        require(
+            b.run.a.join("plain.txt").exists(),
+            "Copy here moved the file",
+        )?;
+        // The last item goes: focus returns to the last place. The sidebar
+        // lands on the shelf item it last had focus on, if any.
+        enter(b)?;
+        if shelf_item(b)?.is_empty() {
+            tap("End")?;
+            b.settle("last place", |b| Ok(sidebar_row(b)? == last_place))?;
+            tap("Down")?;
+        }
+        b.settle("on the last item", on(&b_only))?;
+        tap("Delete")?;
+        b.settle("an emptied shelf hands focus to the last place", |b| {
+            Ok(shelf_len(b)? == 0
+                && b.key("scope")? == "sidebar"
+                && shelf_item(b)?.is_empty()
+                && sidebar_row(b)? == last_place)
+        })?;
+        b.focus_file_view()?;
+        b.run.record("shelf-menu-and-empty", json!({"ok": true}))
+    });
+}
+
 #[test]
 #[ignore = "needs the private compositor of cargo xtask test-wayland"]
 fn header_region() {

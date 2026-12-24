@@ -293,6 +293,8 @@ impl DrakeWindow {
                         .map(super::preview::PreviewPanel::validation_toggles));
                 }
                 state["keys"]["sidebar_hidden"] = json!(self.imp().sidebar_hidden.get());
+                state["keys"]["shelf_item"] = json!(self.focused_shelf_item());
+                state["shelf"] = json!(self.core().borrow().shelf.clone());
                 state["config"]["min_file_view_px"] =
                     json!(crate::config::get().sidebar.min_file_view_px);
                 state["config"]["additive_bulk"] =

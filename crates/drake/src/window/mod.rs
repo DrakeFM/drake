@@ -1617,6 +1617,7 @@ impl DrakeWindow {
             let w3 = self.downgrade();
             let w4 = self.downgrade();
             let w5 = self.downgrade();
+            let w6 = self.downgrade();
             shelf::Shelf::new(shelf::ShelfActions {
                 transfer: Box::new(move |is_move, only| {
                     if let Some(win) = w.upgrade() {
@@ -1645,6 +1646,11 @@ impl DrakeWindow {
                 open_tab: Box::new(move |path| {
                     if let Some(win) = w5.upgrade() {
                         win.open_in_new_tab_if_folder(path);
+                    }
+                }),
+                menu: Box::new(move |item, at, x, y| {
+                    if let Some(win) = w6.upgrade() {
+                        win.present_shelf_menu(item, at, x, y);
                     }
                 }),
             })
@@ -7353,11 +7359,15 @@ impl DrakeWindow {
     }
 
     /// Whether Ctrl+C, Ctrl+X or Ctrl+V (`action`) means something where
-    /// focus is. Two regions own something for these keys: a pane's file
-    /// list (its marks or cursor row, its folder) and a sidebar folder place
-    /// (that folder, which takes no cut). Every other region owns nothing
+    /// focus is. Three places own something for these keys: a pane's file
+    /// list (its marks or cursor row, its folder), a sidebar folder place
+    /// (that folder, which takes no cut) and a shelf item (its path, copied
+    /// only). Every other region owns nothing
     /// for them, so the keys never reach the pane behind it.
     pub(crate) fn clipboard_key_applies(&self, action: &str) -> bool {
+        if self.focused_shelf_item().is_some() {
+            return action == "copy";
+        }
         if let Some(place) = self.focused_sidebar_place() {
             return matches!(place, tabs::SidebarPlace::Folder(_)) && action != "cut";
         }

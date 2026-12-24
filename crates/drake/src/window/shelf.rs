@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -9,6 +10,10 @@ use super::{shelf_height, DrakeWindow, ShelfOrigin, TransferOrigin};
 use crate::core::Command;
 use crate::strings;
 
+/// Opens the shelf's menu: an item's (`Some`) or the empty area's, at a
+/// point of the clicked widget.
+pub type MenuAt = Box<dyn Fn(Option<PathBuf>, &gtk4::Widget, f64, f64)>;
+
 pub struct ShelfActions {
     pub transfer: Box<dyn Fn(bool, Option<PathBuf>)>,
     pub clear: Box<dyn Fn()>,
@@ -16,6 +21,8 @@ pub struct ShelfActions {
     pub add: Box<dyn Fn(Vec<PathBuf>)>,
     /// A middle click on an item: a folder opens in a new tab.
     pub open_tab: Box<dyn Fn(PathBuf)>,
+    /// A right click: the menu of an item or of the empty area.
+    pub menu: MenuAt,
 }
 
 pub struct Shelf {
@@ -26,6 +33,30 @@ pub struct Shelf {
     count: gtk4::Label,
     buttons: [gtk4::Button; 3],
     actions: Rc<ShelfActions>,
+    /// The listed paths, one per row of `list`, in row order.
+    paths: RefCell<Vec<PathBuf>>,
+}
+
+/// Where keyboard focus goes after the shelf's rows were rebuilt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowFocus {
+    /// No shelf row had focus.
+    Untouched,
+    /// Focus stayed in the shelf, on this row.
+    Row(usize),
+    /// The focused row went and no row is left.
+    Lost,
+}
+
+/// The row that takes focus after a rebuild: the row that had it (`had`)
+/// keeps its index, clamped to the new length; nothing is left in an
+/// empty shelf.
+pub fn refocus_row(had: Option<usize>, len: usize) -> RowFocus {
+    match had {
+        None => RowFocus::Untouched,
+        Some(_) if len == 0 => RowFocus::Lost,
+        Some(i) => RowFocus::Row(i.min(len - 1)),
+    }
 }
 
 fn icon_button(icon: &str, label: &str) -> gtk4::Button {
@@ -136,6 +167,19 @@ impl Shelf {
             });
         }
         root.add_controller(drop);
+        {
+            // The empty area's menu: rows claim their own right click first.
+            let menu = gtk4::GestureClick::new();
+            menu.set_button(3);
+            let a = actions.clone();
+            menu.connect_released(move |gesture, _, x, y| {
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
+                if let Some(widget) = gesture.widget() {
+                    (a.menu)(None, &widget, x, y);
+                }
+            });
+            root.add_controller(menu);
+        }
 
         Shelf {
             root,
@@ -145,7 +189,58 @@ impl Shelf {
             count,
             buttons: [copy_btn, move_btn, clear_btn],
             actions,
+            paths: RefCell::new(Vec::new()),
         }
+    }
+
+    pub fn list(&self) -> &gtk4::ListBox {
+        &self.list
+    }
+
+    /// The path of `row` when it is one of the shelf's rows.
+    pub fn path_of_row(&self, row: &gtk4::ListBoxRow) -> Option<PathBuf> {
+        if row.parent().as_ref() != Some(self.list.upcast_ref::<gtk4::Widget>()) {
+            return None;
+        }
+        let index = usize::try_from(row.index()).ok()?;
+        let path = self.paths.borrow().get(index).cloned();
+        if path.is_none() {
+            tracing::warn!(
+                index,
+                rows = self.paths.borrow().len(),
+                "shelf: a row without a path"
+            );
+        }
+        path
+    }
+
+    /// The index of the shelf row that holds keyboard focus.
+    fn focused_index(&self) -> Option<usize> {
+        let focus = self.list.root().and_then(|r| r.focus())?;
+        let row = if let Ok(row) = focus.clone().downcast::<gtk4::ListBoxRow>() {
+            row
+        } else {
+            focus
+                .ancestor(gtk4::ListBoxRow::static_type())?
+                .downcast::<gtk4::ListBoxRow>()
+                .ok()?
+        };
+        if row.parent().as_ref() != Some(self.list.upcast_ref::<gtk4::Widget>()) {
+            return None;
+        }
+        usize::try_from(row.index()).ok()
+    }
+
+    /// Focuses the row at `index`, clamped to the last row.
+    pub fn focus_row(&self, index: usize) -> bool {
+        let len = self.paths.borrow().len();
+        let Some(last) = len.checked_sub(1) else {
+            return false;
+        };
+        let target = i32::try_from(index.min(last)).unwrap_or(i32::MAX);
+        self.list
+            .row_at_index(target)
+            .is_some_and(|row| row.grab_focus())
     }
 
     pub fn widget(&self) -> &gtk4::Box {
@@ -160,13 +255,20 @@ impl Shelf {
         self.content.is_visible()
     }
 
-    pub fn set_items(&self, paths: &[PathBuf]) {
+    /// Lists `paths`; a shelf row that had focus hands it to the row now at
+    /// its index, and the result says where focus went.
+    pub fn set_items(&self, paths: &[PathBuf]) -> RowFocus {
+        if self.paths.borrow().as_slice() == paths {
+            return RowFocus::Untouched;
+        }
+        let had = self.focused_index();
         while let Some(row) = self.list.first_child() {
             self.list.remove(&row);
         }
         for path in paths {
             self.list.append(&item_row(path, &self.actions));
         }
+        *self.paths.borrow_mut() = paths.to_vec();
         self.count.set_text(&if paths.is_empty() {
             strings::MSG_SHELF_EMPTY_HINT.to_string()
         } else {
@@ -176,6 +278,19 @@ impl Shelf {
             b.set_sensitive(!paths.is_empty());
         }
         self.content.set_visible(!paths.is_empty());
+        let focus = refocus_row(had, paths.len());
+        if let RowFocus::Row(i) = focus {
+            let landed = self.focus_row(i);
+            tracing::debug!(had = ?had, row = i, landed, "shelf: focus kept on the row at its index after the rows changed");
+            if !landed {
+                tracing::warn!(
+                    row = i,
+                    rows = paths.len(),
+                    "shelf: the row to keep focus on did not take it"
+                );
+            }
+        }
+        focus
     }
 }
 
@@ -192,10 +307,42 @@ impl DrakeWindow {
     }
 
     pub(super) fn on_shelf_changed(&self, paths: &[PathBuf]) {
-        if let Some(shelf) = self.imp().shelf.borrow().as_ref() {
-            shelf.set_items(paths);
-        }
+        let focus = self
+            .imp()
+            .shelf
+            .borrow()
+            .as_ref()
+            .map_or(RowFocus::Untouched, |shelf| shelf.set_items(paths));
         self.apply_shelf_layout();
+        if focus == RowFocus::Lost {
+            // The shelf emptied under the keyboard: back to the end of the
+            // sidebar's list, where Down from it would have entered the shelf.
+            let landed = self
+                .imp()
+                .sidebar
+                .borrow()
+                .as_ref()
+                .and_then(|s| super::focus::last_row(s.widget()))
+                .is_some_and(|row| row.grab_focus());
+            tracing::debug!(
+                landed,
+                "shelf: emptied with focus on it, focus to the sidebar's last row"
+            );
+        }
+    }
+
+    /// The shelf item that holds keyboard focus.
+    pub(crate) fn focused_shelf_item(&self) -> Option<PathBuf> {
+        let focus = gtk4::prelude::GtkWindowExt::focus(self)?;
+        let row = focus.downcast_ref::<gtk4::ListBoxRow>()?;
+        self.imp().shelf.borrow().as_ref()?.path_of_row(row)
+    }
+
+    /// The shelf's list when it shows rows, for the sidebar's focus cycle.
+    pub(super) fn shelf_rows_list(&self) -> Option<gtk4::ListBox> {
+        let shelf = self.imp().shelf.borrow();
+        let shelf = shelf.as_ref()?;
+        (shelf.is_open() && shelf.list().first_child().is_some()).then(|| shelf.list().clone())
     }
 
     pub(super) fn shelf_transfer(&self, is_move: bool, only: Option<PathBuf>) {
@@ -211,6 +358,165 @@ impl DrakeWindow {
         }
         let after = crate::config::shelf_after(is_move);
         self.copy_or_move_with_conflicts(sources, dest, is_move, TransferOrigin::Shelf(after));
+    }
+
+    /// Runs a `shelf.*` action: on `item` for the ones acting on one entry,
+    /// on the whole shelf for the others. False when there is nothing to act
+    /// on.
+    pub(super) fn run_shelf_action(&self, action: &str, item: Option<PathBuf>) -> bool {
+        let empty = self.core().borrow().shelf.is_empty();
+        tracing::debug!(action, ?item, empty, "shelf: action");
+        match (action, item) {
+            ("shelf.remove", Some(path)) => {
+                self.dispatch(Command::ShelfRemove {
+                    window_id: self.window_id(),
+                    paths: vec![path],
+                });
+                true
+            }
+            ("shelf.copy-here", Some(path)) => {
+                self.shelf_transfer(false, Some(path));
+                true
+            }
+            ("shelf.move-here", Some(path)) => {
+                self.shelf_transfer(true, Some(path));
+                true
+            }
+            ("shelf.copy-all-here", _) if !empty => {
+                self.shelf_transfer(false, None);
+                true
+            }
+            ("shelf.move-all-here", _) if !empty => {
+                self.shelf_transfer(true, None);
+                true
+            }
+            ("shelf.clear", _) if !empty => {
+                self.confirm_shelf_clear();
+                true
+            }
+            (action, item) => {
+                tracing::debug!(action, ?item, empty, "shelf: action has nothing to act on");
+                false
+            }
+        }
+    }
+
+    /// Whether a `shelf.*` action has something to act on where focus is.
+    pub(crate) fn shelf_action_applies(&self, action: &str) -> bool {
+        match action {
+            "shelf.remove" | "shelf.copy-here" | "shelf.move-here" => {
+                self.focused_shelf_item().is_some()
+            }
+            _ => !self.core().borrow().shelf.is_empty(),
+        }
+    }
+
+    /// The menu of the focused shelf item, below its row.
+    pub(super) fn present_shelf_menu_at_focus(&self, item: PathBuf) {
+        let Some(row) = gtk4::prelude::GtkWindowExt::focus(self) else {
+            return;
+        };
+        self.present_shelf_menu(Some(item), &row, 8.0, f64::from(row.height()));
+    }
+
+    /// The shelf's menu: an item's own actions (`item`), then those of the
+    /// whole shelf, at (`x`, `y`) of `at`. The menu's ids are the actions'
+    /// names, so it runs exactly what their keys run.
+    pub(super) fn present_shelf_menu(
+        &self,
+        item: Option<PathBuf>,
+        at: &gtk4::Widget,
+        x: f64,
+        y: f64,
+    ) {
+        use crate::window::popup::list::{List, Row, RowState};
+        use crate::window::popup::menu::Menu;
+
+        let Some(anchor) = self
+            .imp()
+            .shelf
+            .borrow()
+            .as_ref()
+            .map(|s| s.widget().clone())
+        else {
+            return;
+        };
+        let Some(point) = at.compute_point(&anchor, &super::graphene_point(x, y)) else {
+            return;
+        };
+        let empty = self.core().borrow().shelf.is_empty();
+        let whole = |row: Row| {
+            if empty {
+                row.state(RowState::Disabled)
+            } else {
+                row
+            }
+        };
+        // The hints name the keys in the shelf, where the actions run.
+        let row = |id: &str, label: &str| {
+            let row = Row::new(id, label);
+            match crate::window::keys::hint(id, "sidebar") {
+                Some(hint) => row.accel(hint),
+                None => row,
+            }
+        };
+        let mut list = List::menu();
+        if item.is_some() {
+            list = list
+                .row(row("shelf.copy-here", strings::LBL_SHELF_COPY_HERE))
+                .row(row("shelf.move-here", strings::LBL_SHELF_MOVE_HERE))
+                .row(row("shelf.remove", strings::LBL_SHELF_REMOVE))
+                .rule();
+        }
+        list = list
+            .row(whole(row(
+                "shelf.copy-all-here",
+                strings::LBL_SHELF_COPY_ALL_HERE,
+            )))
+            .row(whole(row(
+                "shelf.move-all-here",
+                strings::LBL_SHELF_MOVE_ALL_HERE,
+            )))
+            .row(whole(row("shelf.clear", strings::LBL_SHELF_CLEAR_MENU)));
+        let prior_focus = gtk4::prelude::GtkWindowExt::focus(self);
+        tracing::debug!(
+            window_id = self.window_id(),
+            ?item,
+            empty,
+            "shelf: menu opened"
+        );
+        let win = self.downgrade();
+        let win_close = self.downgrade();
+        Menu::new(list)
+            .on_activate(move |id| {
+                let Some(win) = win.upgrade() else { return };
+                // Runs after the menu closed and focus went back, so a removed
+                // row hands focus on and a confirmation takes it from there.
+                let id = id.to_string();
+                let item = item.clone();
+                let win = win.downgrade();
+                glib::idle_add_local_once(move || {
+                    let Some(win) = win.upgrade().filter(|w| !w.imp().closed.get()) else {
+                        return;
+                    };
+                    tracing::debug!(action = %id, "shelf: menu row chosen");
+                    win.run_shelf_action(&id, item);
+                });
+            })
+            .on_close(move || {
+                let Some(win) = win_close.upgrade() else {
+                    return;
+                };
+                if let Some(w) = prior_focus.as_ref().filter(|w| w.root().is_some()) {
+                    w.grab_focus();
+                } else if prior_focus.is_some() {
+                    tracing::debug!(
+                        window_id = win.window_id(),
+                        "shelf: the focused widget went while the menu was open"
+                    );
+                }
+            })
+            .present(&anchor, f64::from(point.x()), f64::from(point.y()));
     }
 
     pub(super) fn confirm_shelf_clear(&self) {
@@ -526,12 +832,49 @@ fn item_row(path: &std::path::Path, actions: &Rc<ShelfActions>) -> gtk4::ListBox
         });
         overlay.add_controller(middle);
     }
+    {
+        let menu = gtk4::GestureClick::new();
+        menu.set_button(3);
+        let a = actions.clone();
+        let p = path.to_path_buf();
+        menu.connect_released(move |gesture, _, x, y| {
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
+            if let Some(widget) = gesture.widget() {
+                (a.menu)(Some(p.clone()), &widget, x, y);
+            }
+        });
+        overlay.add_controller(menu);
+    }
 
+    // Rows take keyboard focus: the sidebar's focus cycle runs on into them.
+    // Their buttons stay pointer-only; the keys and the menu reach the same
+    // actions.
     let row = gtk4::ListBoxRow::new();
     row.add_css_class("shelf-row");
     row.set_child(Some(&overlay));
     row.set_activatable(false);
-    row.set_focusable(false);
+    row.set_focusable(true);
     row.set_tooltip_text(Some(&path.display().to_string()));
     row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{refocus_row, RowFocus};
+
+    #[test]
+    fn a_rebuilt_shelf_keeps_focus_at_the_index_or_gives_it_up() {
+        assert_eq!(refocus_row(None, 3), RowFocus::Untouched);
+        assert_eq!(
+            refocus_row(Some(1), 3),
+            RowFocus::Row(1),
+            "the next item moves up"
+        );
+        assert_eq!(
+            refocus_row(Some(2), 2),
+            RowFocus::Row(1),
+            "the last item went: the new last"
+        );
+        assert_eq!(refocus_row(Some(0), 0), RowFocus::Lost);
+    }
 }
