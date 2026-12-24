@@ -148,6 +148,13 @@ struct RefreshDiff {
     added: Vec<(OsString, DType)>,
 }
 
+/// How many walk rows one main-loop turn publishes: `size` adapts to the
+/// turn's time and never exceeds `most()`, which is asked before each turn.
+pub(crate) struct Batching<'a> {
+    pub size: &'a mut usize,
+    pub most: &'a dyn Fn() -> usize,
+}
+
 impl DirModel {
     fn begin_load(&self, path: &Path, flat: bool) -> u64 {
         let imp = self.imp();
@@ -248,7 +255,17 @@ impl DirModel {
                 let stop = || crate::SCHEDULER.is_cancelled(id);
                 let flat_batch = |m: &DirModel| m.emit_by_name::<()>("flat-batch", &[]);
                 match model
-                    .append_records(generation, &root, batch, &mut ui_batch, &stop, &flat_batch)
+                    .append_records(
+                        generation,
+                        &root,
+                        batch,
+                        Batching {
+                            size: &mut ui_batch,
+                            most: &|| crate::tuning::listing::WALK_UI_ROWS,
+                        },
+                        &stop,
+                        &flat_batch,
+                    )
                     .await
                 {
                     Appended::Done => {}
@@ -333,10 +350,14 @@ impl DirModel {
         generation: u64,
         root: &Path,
         records: Vec<crate::model::walk_helper::WalkEntry>,
-        ui_batch: &mut usize,
+        batching: Batching<'_>,
         stop: &dyn Fn() -> bool,
         on_batch: &dyn Fn(&DirModel),
     ) -> Appended {
+        let Batching {
+            size: ui_batch,
+            most,
+        } = batching;
         let mut pending = records.into_iter().peekable();
         while pending.peek().is_some() {
             // A ready receive does not yield to GTK; explicitly yield before each update.
@@ -352,6 +373,7 @@ impl DirModel {
                 return Appended::Stopped;
             }
             let t = std::time::Instant::now();
+            *ui_batch = (*ui_batch).clamp(1, most().max(1));
             let mut entries: Vec<FileEntry> = Vec::with_capacity(*ui_batch);
             for w in pending.by_ref().take(*ui_batch) {
                 if w.dtype == DType::Dir {
@@ -394,7 +416,7 @@ impl DirModel {
             if t.elapsed() > std::time::Duration::from_millis(8) {
                 *ui_batch = (*ui_batch / 2).max(1);
             } else if t.elapsed() < std::time::Duration::from_millis(4) {
-                *ui_batch = (*ui_batch * 2).min(crate::tuning::listing::WALK_UI_ROWS);
+                *ui_batch = (*ui_batch * 2).min(most().max(1));
             }
         }
         self.resolve_links();

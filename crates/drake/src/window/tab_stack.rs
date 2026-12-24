@@ -107,21 +107,6 @@ impl DrakeWindow {
         {
             let win = self.downgrade();
             let tab_ref = self.tab_ref();
-            detail_view.connect_sort_refused(move || {
-                if let Some(win) = win.upgrade() {
-                    let Some(_acting) = win.enter(&tab_ref) else {
-                        return;
-                    };
-                    win.show_status_message(
-                        strings::MSG_RECURSIVE_DISCOVERY_ORDER,
-                        tracing::Level::INFO,
-                    );
-                }
-            });
-        }
-        {
-            let win = self.downgrade();
-            let tab_ref = self.tab_ref();
             detail_view.connect_sort_changed(move || {
                 let Some(win) = win.upgrade() else { return };
                 let Some(_acting) = win.enter(&tab_ref) else {
@@ -278,8 +263,15 @@ impl DrakeWindow {
                         if let Some(view) = win.imp().tab().detail_view.borrow().as_ref() {
                             view.cancel_autofit();
                         }
+                        // A sorted hit list's next term places every hit at
+                        // once; a batched re-sort would show them unsorted.
+                        let sorted_hits = win.hit_list_sorted();
                         if let Some(sort) = win.imp().tab().sort_model.borrow().as_ref() {
-                            sort.set_streaming(true);
+                            if sorted_hits {
+                                sort.stop_streaming();
+                            } else {
+                                sort.set_streaming(true);
+                            }
                         }
                     }
                 }),

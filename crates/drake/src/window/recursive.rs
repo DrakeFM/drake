@@ -660,8 +660,29 @@ impl DrakeWindow {
                         w.recursive_rows_added();
                     }
                 };
+                // A sorted hit list places each turn's hits one by one, which
+                // the sorted model does up to its delta budget; beyond it the
+                // hits would show unsorted until a full re-sort.
+                let most_weak = weak.clone();
+                let most = move || {
+                    if most_weak.upgrade().is_some_and(|w| w.hit_list_sorted()) {
+                        crate::tuning::listing::SORT_DELTA_ROWS
+                    } else {
+                        crate::tuning::listing::WALK_UI_ROWS
+                    }
+                };
                 if model
-                    .append_records(view, &root, records, &mut ui_batch, &stop, &on_batch)
+                    .append_records(
+                        view,
+                        &root,
+                        records,
+                        crate::model::dir_model::Batching {
+                            size: &mut ui_batch,
+                            most: &most,
+                        },
+                        &stop,
+                        &on_batch,
+                    )
                     .await
                     == Appended::CountFailed
                 {
@@ -820,6 +841,17 @@ impl DrakeWindow {
             }
             tracing::debug!(target: "drake::recursive", session = run.session.id().0, "recursive: session stopped");
         }
+    }
+
+    /// Whether the shown hit list is sorted by a column, not in discovery
+    /// order.
+    pub(crate) fn hit_list_sorted(&self) -> bool {
+        self.imp()
+            .tab()
+            .detail_view
+            .borrow()
+            .as_ref()
+            .is_some_and(|dv| dv.hit_list() && dv.primary_sort().is_some())
     }
 
     fn recursive_view_layout(&self, hits: bool) {
@@ -1368,6 +1400,10 @@ impl DrakeWindow {
             "walk": status.as_ref().and_then(|s| s.walk.as_ref()).map(|w| format!("{w:?}")),
             "frozen": st.frozen.as_ref().map(|f| serde_json::json!({"hits": f.hits, "complete": f.complete, "term": f.term})),
             "discovery_order": self.imp().tab().dir_model.is_hits(),
+            "hit_sort": self.imp().tab().detail_view.borrow().as_ref()
+                .filter(|dv| dv.hit_list())
+                .and_then(super::views::detail::DetailView::primary_sort)
+                .map(|(key, order)| format!("{key} {order:?}")),
             "held": st.held,
             "over": st.over.is_some(),
             "root": st.origin.as_ref().map(|o| o.root.clone()),
@@ -1572,9 +1608,15 @@ impl DrakeWindow {
                 else {
                     return false;
                 };
-                // Model indices include hidden rows; cursor indices count shown rows.
-                // Remove runs backwards so earlier scanned indices remain valid.
-                let mut removed_before_cursor = 0u32;
+                // Model indices are discovery order and include hidden rows;
+                // the cursor's index is its shown position, sorted or not.
+                // `slot` follows the cursor's shown position through the
+                // removals: each removed row shown above it moves it up, and
+                // once the cursor row itself is gone the slot is where its
+                // successor slides in. Positions are read before each run is
+                // taken, as earlier runs have shifted them. Remove runs
+                // backwards so earlier scanned indices remain valid.
+                let mut slot = cursor_index.filter(|_| cursor_at.is_some());
                 let mut touched = 0usize;
                 for &(start, len) in runs.iter().rev() {
                     let mut left = len;
@@ -1584,6 +1626,23 @@ impl DrakeWindow {
                         let Some(win) = weak.upgrade() else {
                             return false;
                         };
+                        if let Some(tracked) = slot {
+                            // While the cursor row is shown, its position wins
+                            // (a re-sort between turns may have moved it).
+                            let c = cursor
+                                .as_ref()
+                                .and_then(|p| win.index_of_path(p))
+                                .unwrap_or(tracked);
+                            if c != tracked {
+                                tracing::debug!(target: "drake::recursive", tracked, now = c, "recursive: fold follows the cursor to its new position");
+                            }
+                            let above = (at..at + take)
+                                .filter_map(|k| win.imp().tab().dir_model.entry_at(k))
+                                .filter(|e| Some(e.path()) != cursor)
+                                .filter(|e| win.index_of_path(&e.path()).is_some_and(|i| i < c))
+                                .count();
+                            slot = Some(c.saturating_sub(u32::try_from(above).unwrap_or(u32::MAX)));
+                        }
                         let taken = win.imp().tab().dir_model.take_run(at, take);
                         {
                             let tab = win.imp().tab();
@@ -1604,14 +1663,6 @@ impl DrakeWindow {
                                 );
                             }
                         }
-                        if let Some(c) = cursor_at {
-                            let before = (at..at + take)
-                                .zip(&taken)
-                                .filter(|&(k, e)| k < c && win.row_shown(e))
-                                .count();
-                            removed_before_cursor = removed_before_cursor
-                                .saturating_add(u32::try_from(before).unwrap_or(u32::MAX));
-                        }
                         touched += taken.len();
                         left -= take;
                         drop(win);
@@ -1623,10 +1674,8 @@ impl DrakeWindow {
                 let Some(win) = weak.upgrade() else {
                     return false;
                 };
-                let after = cursor_index
-                    .filter(|_| cursor_at.is_some())
-                    .map(|c| c.saturating_sub(removed_before_cursor));
-                win.recursive_fold_cursor(cursor.as_ref(), after, gen);
+                tracing::debug!(target: "drake::recursive", ?slot, "recursive: fold's landing slot for a removed cursor row");
+                win.recursive_fold_cursor(cursor.as_ref(), slot, gen);
                 ("left", touched)
             }
             FoldGroup::Renamed { from, to } => {

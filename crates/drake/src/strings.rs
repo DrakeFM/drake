@@ -1489,7 +1489,6 @@ pub fn msg_recursive_failed(why: &str) -> String {
 }
 pub const MSG_RECURSIVE_NO_REFRESH: &str =
     "The search hit view is a search result; leave it (Escape) to reload the folder";
-pub const MSG_RECURSIVE_DISCOVERY_ORDER: &str = "Search hits stay in discovery order";
 
 #[cfg(test)]
 mod tests {

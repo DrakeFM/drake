@@ -6070,7 +6070,7 @@ impl DrakeWindow {
                 };
                 if let Some(dv) = win.imp().tab().detail_view.borrow().as_ref() {
                     win.imp().tab().applying_sort.set(true);
-                    dv.apply_sort(&col, order);
+                    dv.apply_folder_sort(&col, order);
                     win.imp().tab().applying_sort.set(false);
                 }
                 tracing::debug!(gen = id.0, %col, %dir, "folder-memory: load folded");
@@ -8494,6 +8494,20 @@ impl DrakeWindow {
             return;
         }
         if self.imp().tab().flat_view.get() {
+            return;
+        }
+        if self
+            .imp()
+            .tab()
+            .detail_view
+            .borrow()
+            .as_ref()
+            .is_some_and(views::detail::DetailView::hit_list)
+        {
+            tracing::debug!(
+                ?path,
+                "folder-memory: a hit list's sort is not the folder's, not saved"
+            );
             return;
         }
         let (col, dir) = match self

@@ -591,6 +591,16 @@ impl SortedModel {
         }
     }
 
+    /// Ends streaming without its own re-sort, for a sort that is configured
+    /// next: rows arriving later are placed one by one, not batched until
+    /// the row count doubles.
+    pub fn stop_streaming(&self) {
+        if self.imp().streaming.replace(false) {
+            tracing::debug!("sort: streaming ended for a sorted hit list");
+        }
+        self.imp().stream_sort_at.set(0);
+    }
+
     pub fn configure(&self, key: &str, descending: bool, folders_first: bool) {
         self.imp().stream_sort_at.set(0);
         *self.imp().requested.borrow_mut() = SortSpec {
@@ -1222,5 +1232,67 @@ mod tests {
         wait();
         assert_sorted(&model);
         assert_eq!(model.n_items(), source.n_items());
+    }
+
+    /// A sorted hit list: a column chosen while rows stream in. More rows
+    /// than the delta budget arrive while the sort runs, then more in small
+    /// batches; with streaming ended they all end up in place. Under
+    /// streaming the re-sort these arrivals need waits for the row count to
+    /// double, and the list stays unsorted meanwhile.
+    #[test]
+    #[ignore = "requires GTK display; run with --ignored --test-threads=1"]
+    fn a_sort_chosen_while_rows_stream_places_later_rows() {
+        gtk4::init().expect("GTK display");
+        let source = gio::ListStore::new::<FileEntry>();
+        let entries: Vec<_> = (0..1900u64)
+            .map(|i| {
+                let e = FileEntry::new(
+                    &std::path::PathBuf::from(format!("/fixture/hit{i}")),
+                    crate::core::effect::DType::File,
+                );
+                // Sizes disagree with the arrival order.
+                e.set_meta((i * 7919) % 1901, 0);
+                e
+            })
+            .collect();
+        let model = SortedModel::new(&source);
+        let selection = gtk4::MultiSelection::new(Some(model.clone()));
+        model.set_selection(&selection);
+        let ctx = glib::MainContext::default();
+        let settle = || {
+            let started = Instant::now();
+            while model.pending() || ctx.pending() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "sort timed out"
+                );
+                ctx.iteration(false);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        model.set_streaming(true);
+        source.splice(0, 0, &entries[..1000]);
+        settle();
+        model.stop_streaming();
+        model.configure("size", false, false);
+        // Rows that arrive once the sort has taken its snapshot.
+        let started = Instant::now();
+        while model.imp().effect.get().is_none() {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "sort never started"
+            );
+            ctx.iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        source.splice(source.n_items(), 0, &entries[1000..1600]);
+        settle();
+        for batch in entries[1600..].chunks(100) {
+            source.splice(source.n_items(), 0, batch);
+            ctx.iteration(false);
+        }
+        settle();
+        assert_eq!(model.n_items(), 1900);
+        assert_sorted(&model);
     }
 }

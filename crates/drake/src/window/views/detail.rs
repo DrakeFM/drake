@@ -876,11 +876,15 @@ impl RowsHeader {
 
 pub struct SortState {
     sort_model: crate::model::sorted::SortedModel,
+    /// The folder's sort; kept while a hit list shows.
     primary: RefCell<Option<(&'static str, gtk4::SortType)>>,
     folders_first: std::cell::Cell<bool>,
     changed: RefCell<Vec<Box<dyn Fn()>>>,
+    /// A recursive hit list shows: it starts in the order the walk found
+    /// the hits, until a column is chosen (`hit_primary`).
     discovery: std::cell::Cell<bool>,
-    refused: RefCell<Option<Box<dyn Fn()>>>,
+    /// The hit list's own sort, chosen while it shows; never the folder's.
+    hit_primary: RefCell<Option<(&'static str, gtk4::SortType)>>,
 }
 
 impl SortState {
@@ -891,7 +895,7 @@ impl SortState {
             folders_first: std::cell::Cell::new(folders_first),
             changed: RefCell::new(Vec::new()),
             discovery: std::cell::Cell::new(false),
-            refused: RefCell::new(None),
+            hit_primary: RefCell::new(None),
         });
         state.install();
         state
@@ -907,31 +911,71 @@ impl SortState {
         }
     }
 
+    /// The sort in force: the hit list's while one shows (`None` in
+    /// discovery order), the folder's otherwise.
     pub fn primary(&self) -> Option<(String, gtk4::SortType)> {
-        self.primary.borrow().map(|(k, o)| (k.to_string(), o))
+        let primary = if self.discovery.get() {
+            *self.hit_primary.borrow()
+        } else {
+            *self.primary.borrow()
+        };
+        primary.map(|(k, o)| (k.to_string(), o))
+    }
+
+    /// Whether a hit list shows, sorted or in discovery order.
+    pub fn hit_list(&self) -> bool {
+        self.discovery.get()
     }
 
     fn install(&self) {
-        if self.discovery.get() {
-            self.sort_model.configure("", false, false);
-            return;
+        let primary = if self.discovery.get() {
+            *self.hit_primary.borrow()
+        } else {
+            if self.hit_primary.borrow().is_some() {
+                tracing::warn!("sort: a hit-list sort outlived its hit list");
+            }
+            *self.primary.borrow()
+        };
+        // Discovery order is the source order: no key, no folders first.
+        let folders_first = primary.is_some() && self.folders_first.get();
+        if self.discovery.get() && primary.is_some() {
+            // Hits keep arriving: each must land in place at once.
+            self.sort_model.stop_streaming();
         }
-        let primary = *self.primary.borrow();
         self.sort_model.configure(
             primary.map_or("", |(k, _)| k),
             primary.is_some_and(|(_, order)| order == gtk4::SortType::Descending),
-            self.folders_first.get(),
+            folders_first,
         );
     }
 
+    /// The user's sort: a column title clicked or sorted by key. On a hit
+    /// list it sorts the hits only; the walk goes on and the folder's sort
+    /// stays.
     pub fn set_primary(&self, key: &str, order: gtk4::SortType) {
+        let chosen = canon_key(key).map(|k| (k, order));
         if self.discovery.get() {
-            if let Some(f) = self.refused.borrow().as_ref() {
-                f();
-            }
+            tracing::debug!(
+                key,
+                ?order,
+                "sort: hit list sorted by the user, the walk goes on"
+            );
+            *self.hit_primary.borrow_mut() = chosen;
+        } else {
+            *self.primary.borrow_mut() = chosen;
+        }
+        self.emit_changed();
+        self.install();
+    }
+
+    /// The folder's sort from its memory or a layout change; a hit list
+    /// showing meanwhile keeps its own order.
+    pub fn set_folder_primary(&self, key: &str, order: gtk4::SortType) {
+        *self.primary.borrow_mut() = canon_key(key).map(|k| (k, order));
+        if self.discovery.get() {
+            tracing::debug!(key, ?order, "sort: folder sort stored behind the hit list");
             return;
         }
-        *self.primary.borrow_mut() = canon_key(key).map(|k| (k, order));
         self.emit_changed();
         self.install();
     }
@@ -1032,17 +1076,26 @@ impl DetailView {
         *self.header_yield.borrow_mut() = Some(yielder);
     }
 
+    /// A hit list shows (`on`) or the folder's listing is back: each hit
+    /// list starts in discovery order, and leaving one restores the
+    /// folder's sort.
     pub fn set_discovery_order(&self, on: bool) {
-        if self.sort_state.discovery.replace(on) == on {
+        if self.sort_state.discovery.get() == on {
             return;
         }
+        let dropped = self.sort_state.hit_primary.borrow_mut().take();
+        self.sort_state.discovery.set(on);
+        tracing::debug!(hit_list = on, ?dropped, folder = ?self.sort_state.primary.borrow(), "sort: hit list order {}", if on { "starts in discovery order" } else { "ends, the folder's sort is back" });
         self.sort_state.install();
-        let shown = if on { None } else { self.primary_sort() };
-        self.rows.header.borrow().show_arrows(shown.as_ref());
+        self.rows
+            .header
+            .borrow()
+            .show_arrows(self.primary_sort().as_ref());
     }
 
-    pub fn connect_sort_refused(&self, f: impl Fn() + 'static) {
-        *self.sort_state.refused.borrow_mut() = Some(Box::new(f));
+    /// Whether a recursive hit list shows in this view.
+    pub fn hit_list(&self) -> bool {
+        self.sort_state.hit_list()
     }
 
     pub fn apply_folders_first(&self, folders_first: bool) {
@@ -1173,8 +1226,14 @@ impl DetailView {
             return;
         }
         self.apply_column_config();
-        if !on && self.primary_sort().is_some_and(|(key, _)| key == "folder") {
-            self.apply_sort("name", gtk4::SortType::Ascending);
+        if !on
+            && self
+                .sort_state
+                .primary
+                .borrow()
+                .is_some_and(|(key, _)| key == "folder")
+        {
+            self.apply_folder_sort("name", gtk4::SortType::Ascending);
         }
     }
 
@@ -1296,8 +1355,18 @@ impl DetailView {
     pub fn primary_sort(&self) -> Option<(String, gtk4::SortType)> {
         self.sort_state.primary()
     }
+    /// The user's sort (see [`SortState::set_primary`]).
     pub fn apply_sort(&self, key: &str, order: gtk4::SortType) {
         self.sort_state.set_primary(key, order);
+        self.rows
+            .header
+            .borrow()
+            .show_arrows(self.primary_sort().as_ref());
+    }
+
+    /// The folder's sort (see [`SortState::set_folder_primary`]).
+    pub fn apply_folder_sort(&self, key: &str, order: gtk4::SortType) {
+        self.sort_state.set_folder_primary(key, order);
         self.rows
             .header
             .borrow()

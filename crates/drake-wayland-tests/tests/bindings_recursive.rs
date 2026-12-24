@@ -2056,6 +2056,281 @@ fn recursive_fold_hidden() {
     session("recursive_fold_hidden", NORMAL, check_recursive_fold_hidden);
 }
 
+// ---------------------------------------------------------------------------
+// recursive_sort
+
+/// The wiki's Views page, "Sorting", on a search hit view: a column title
+/// sorts the hits without restarting the walk, hits of a changed term arrive
+/// in that order, Info sorts by its typed key and Folder by the hit's folder;
+/// a fold counts the rows it takes before the cursor in the sorted order and
+/// undo puts rows back in it; leaving the hit list brings the folder's sort
+/// back and the next hit list starts in discovery order.
+///
+/// Name, size and line count disagree on purpose: by name a…e, by size
+/// e d c b a, by lines c e a d b. Hits come breadth-first: c and a, then e
+/// and b in `deep`, then d in `deep/deeper`.
+#[allow(clippy::too_many_lines)]
+fn check_recursive_sort(b: &mut Bindings) -> Result<()> {
+    let root = b.run.root.join("sorting");
+    fs::create_dir_all(root.join("deep/deeper"))?;
+    // (path, size in bytes, lines)
+    for (path, size, lines) in [
+        ("c.txt", 300, 1),
+        ("a.txt", 500, 3),
+        ("deep/e.txt", 100, 2),
+        ("deep/b.txt", 400, 5),
+        ("deep/deeper/d.txt", 200, 4),
+    ] {
+        let mut text = "x".repeat(size - lines);
+        for _ in 0..lines {
+            text.insert(0, '\n');
+        }
+        let text: String = text.chars().rev().collect();
+        require(text.len() == size, format!("{path}: fixture size"))?;
+        fs::write(root.join(path), text)?;
+    }
+    into_normal(b, "normal")?;
+    b.run.goto(&root)?;
+    b.focus_file_view()?;
+    ensure_detail(b)?;
+    let names = shown_names;
+    let click = |b: &mut Bindings, title: &str| -> Result<()> {
+        let reply = b.run.control("click-label", json!({"label": title}))?;
+        require(reply["ok"] == true, format!("click {title}: {reply}"))
+    };
+    let shows = |b: &mut Bindings, what: &str, want: &[&str]| -> Result<()> {
+        b.settle(what, |b| Ok(names(b)? == want))
+    };
+    let log = b.run.root.join("gui.log");
+
+    // One alternative per file, so the term can lose and gain hits without
+    // going empty (an empty line shows the folder again).
+    let term = "a.t|c.t|e.t|b.t|d.t";
+    open_recursive(b, false)?;
+    let mark = log_size(&log)?;
+    keys(&[term])?;
+    settled(b, "five hits")?;
+    let session = recursive(b)?["session"].clone();
+    let found = names(b)?;
+    require(
+        recursive(b)?["hit_sort"].is_null() && found.len() == 5,
+        format!("a new hit list is not in discovery order: {found:?}"),
+    )?;
+    require(
+        found.iter().position(|n| n == "d.txt") == Some(4),
+        format!("not breadth-first: {found:?}"),
+    )?;
+
+    // Column titles sort the hits; the walk is not started again.
+    click(b, "Size")?;
+    shows(b, "by size", &["e.txt", "d.txt", "c.txt", "b.txt", "a.txt"])?;
+    click(b, "Size")?;
+    shows(
+        b,
+        "by size, descending",
+        &["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"],
+    )?;
+    click(b, "Name")?;
+    shows(b, "by name", &["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"])?;
+    // Info sorts by the values read so far, as in a folder: the shown rows
+    // read theirs on bind, so give them a moment first.
+    pause(1.0);
+    click(b, "Info")?;
+    b.settle_for("by lines (Info)", secs(10), |b| {
+        Ok(names(b)? == ["c.txt", "e.txt", "a.txt", "d.txt", "b.txt"])
+    })?;
+    click(b, "Folder")?;
+    b.settle("by folder", |b| {
+        let n = names(b)?;
+        Ok(n.len() == 5 && n[4] == "d.txt" && n[2..4].iter().all(|x| x == "e.txt" || x == "b.txt"))
+    })?;
+    let r = recursive(b)?;
+    let starts = log_since(&log, mark)?
+        .matches("recursive: walk start")
+        .count();
+    require(
+        r["session"] == session && starts == 1,
+        format!(
+            "sorting restarted the walk: {starts} starts, session {} vs {session}",
+            r["session"]
+        ),
+    )?;
+    b.run.record(
+        "recursive-sort-columns",
+        json!({"discovery": found, "session": session, "hit_sort": r["hit_sort"]}),
+    )?;
+
+    // A changed term: its hits arrive in the chosen order.
+    click(b, "Size")?;
+    shows(
+        b,
+        "by size again",
+        &["e.txt", "d.txt", "c.txt", "b.txt", "a.txt"],
+    )?;
+    for _ in 0.."|d.t".len() {
+        tap("BackSpace")?;
+    }
+    b.settle_for("d left, the rest by size", secs(10), |b| {
+        Ok(is_settled(b)? && names(b)? == ["e.txt", "c.txt", "b.txt", "a.txt"])
+    })?;
+    keys(&["|d.t"])?;
+    b.settle_for("d back between e and c", secs(10), |b| {
+        Ok(is_settled(b)? && names(b)? == ["e.txt", "d.txt", "c.txt", "b.txt", "a.txt"])
+    })?;
+    require(
+        recursive(b)?["session"] == session,
+        "a changed term walked again",
+    )?;
+    b.run
+        .screenshot_sized("recursive-sorted-by-size", 1100, 520)?;
+
+    // A fold in the sorted list: the cursor on c with e marked too; both go
+    // and the cursor lands on b, the first remaining row after c.
+    chord(&["shift"], "Return")?;
+    b.settle("hit list confirmed", |b| {
+        Ok(!recursive(b)?["frozen"].is_null() && mode(b)? == NORMAL)
+    })?;
+    b.focus_file_view()?;
+    step_to(b, "e.txt")?;
+    tap("space")?;
+    step_to(b, "c.txt")?;
+    tap("space")?;
+    b.settle("c and e marked", |b| Ok(marked(b)? == ["c.txt", "e.txt"]))?;
+    tap("Delete")?;
+    b.settle_for("c and e trashed", secs(10), |b| {
+        Ok(names(b)? == ["d.txt", "b.txt", "a.txt"] && recursive(b)?["gone"] == 2)
+    })?;
+    b.settle_for("fold idle", secs(10), |b| {
+        Ok(!truthy(&recursive(b)?["folding"]))
+    })?;
+    b.settle("cursor on b, after c in the sorted list", |b| {
+        b.cursor_on("b.txt")
+    })?;
+    chord(&["ctrl"], "z")?;
+    b.settle_for("undo puts them back in size order", secs(15), |b| {
+        Ok(
+            names(b)? == ["e.txt", "d.txt", "c.txt", "b.txt", "a.txt"]
+                && recursive(b)?["gone"] == 0,
+        )
+    })?;
+    let rows = names(b)?;
+    b.run.record("recursive-sort-fold", json!({"rows": rows}))?;
+
+    // Leaving: the folder's own sort is back, unchanged by the hit list.
+    tap("Escape")?;
+    b.settle("left the hit list", |b| {
+        Ok(recursive(b)?["frozen"].is_null() && model_is(b, &root)?)
+    })?;
+    b.settle("the folder sorted by name again", |b| {
+        Ok(names(b)? == ["deep", "a.txt", "c.txt"])
+    })?;
+    open_recursive(b, false)?;
+    keys(&[term])?;
+    settled(b, "five hits again")?;
+    let again = names(b)?;
+    require(
+        recursive(b)?["hit_sort"].is_null() && again.iter().position(|n| n == "d.txt") == Some(4),
+        format!("the next hit list kept the sort: {again:?}"),
+    )?;
+    tap("Escape")?;
+    b.run.record("recursive-sort-left", json!({"again": again}))
+}
+
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn recursive_sort() {
+    session("recursive_sort", NORMAL, check_recursive_sort);
+}
+
+/// Hits that stream into a sorted hit list land in place: with Size chosen
+/// before the first hit shows, every look at the whole list while thousands
+/// of hits arrive finds it in size order. The walk's breadth-first order
+/// and the sizes disagree (a shuffled permutation), so an unsorted tail
+/// would show as order breaks.
+fn check_recursive_sort_streaming(b: &mut Bindings) -> Result<()> {
+    const FILES: usize = 4000;
+    let root = b.run.root.join("streaming");
+    let mut sizes: Vec<usize> = (1..=FILES).collect();
+    let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+    for i in (1..FILES).rev() {
+        x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let j = usize::try_from(x >> 33).unwrap_or(0) % (i + 1);
+        sizes.swap(i, j);
+    }
+    for (i, size) in sizes.iter().enumerate() {
+        let dir = root.join(format!("d{:02}", i % 40));
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join(format!("f{i:04}.txt")), vec![b'x'; *size])?;
+    }
+    into_normal(b, "normal")?;
+    b.run.goto(&root)?;
+    b.focus_file_view()?;
+    ensure_detail(b)?;
+    b.run.arm("hits")?;
+    finally(
+        b,
+        |b| {
+            open_recursive(b, false)?;
+            keys(&["txt"])?;
+            b.settle_for("the first hits held", secs(10), gate_reached)?;
+            let reply = b.run.control("click-label", json!({"label": "Size"}))?;
+            require(reply["ok"] == true, format!("click Size: {reply}"))?;
+            b.settle("sorted by size", |b| {
+                Ok(recursive(b)?["hit_sort"] == "size Ascending")
+            })
+        },
+        release_gate,
+    )?;
+    let (mut looks, mut unsorted, mut seen) = (0u32, Vec::new(), Vec::new());
+    let deadline = Instant::now() + secs(60);
+    loop {
+        let state = b.run.inspect()?;
+        let rows = state["shown_rows"].as_u64().unwrap_or(0);
+        let breaks = state["size_order_breaks"].as_u64().unwrap_or(0);
+        looks += 1;
+        if seen.last() != Some(&rows) {
+            seen.push(rows);
+        }
+        if breaks > 0 {
+            unsorted.push(json!({"rows": rows, "breaks": breaks}));
+        }
+        if rows == u64::try_from(FILES).unwrap_or(0)
+            && state["keys"]["recursive"]["settled"] == true
+        {
+            break;
+        }
+        require(
+            Instant::now() < deadline,
+            format!("not all hits shown after 60 s: {rows} rows"),
+        )?;
+    }
+    b.run.record(
+        "recursive-sort-streaming",
+        json!({"looks": looks, "row_counts": seen, "unsorted": unsorted}),
+    )?;
+    require(
+        seen.len() > 2,
+        format!("the hits did not stream in steps: {seen:?}"),
+    )?;
+    require(
+        unsorted.is_empty(),
+        format!("arriving hits showed out of size order: {unsorted:?}"),
+    )?;
+    tap("Escape")
+}
+
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn recursive_sort_streaming() {
+    session(
+        "recursive_sort_streaming",
+        NORMAL,
+        check_recursive_sort_streaming,
+    );
+}
+
 /// When the cursor's file vanishes, the cursor lands on the first remaining
 /// row after it, else on the last one before it (the wiki's Selection and
 /// Marks page, "When files change"):

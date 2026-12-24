@@ -328,6 +328,17 @@ impl DrakeWindow {
                 }
                 state["links"] = serde_json::Value::Object(links);
                 state["link_cells"] = serde_json::Value::Object(link_cells);
+                // Shown rows out of ascending size order, over the whole
+                // list (`sorted_paths` shows only its start).
+                state["size_order_breaks"] =
+                    json!(self.imp().tab().selection.borrow().as_ref().map_or(0, |s| {
+                        let sizes: Vec<_> = (0..s.n_items())
+                            .filter_map(|i| s.item(i).and_downcast::<crate::model::FileEntry>())
+                            .map(|e| e.sort_key_of("size").0)
+                            .collect();
+                        sizes.windows(2).filter(|w| w[0] > w[1]).count()
+                    }));
+                state["shown_rows"] = json!(self.shown_row_count());
                 state["sorted_paths"] = json!(self
                     .imp()
                     .tab()
