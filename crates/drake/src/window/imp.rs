@@ -211,6 +211,10 @@ pub struct DrakeWindow {
     pub close_replies: RefCell<Vec<tokio::sync::oneshot::Sender<crate::core::CommandResult>>>,
     pub outside_commit_watcher: RefCell<Option<gtk4::GestureClick>>,
     pub last_was_perm_delete: Cell<bool>,
+    /// The pending undo, waiting for an operation younger than the job-row
+    /// grace, and the source of its unique ids.
+    pub(crate) undo_wait: RefCell<Option<crate::window::undo_wait::UndoWait>>,
+    pub undo_wait_ids: Cell<u64>,
     pub cut_paste_jobs: RefCell<std::collections::HashSet<uuid::Uuid>>,
     pub shelf: RefCell<Option<crate::window::shelf::Shelf>>,
     pub shelf_split: RefCell<Option<gtk4::Paned>>,
@@ -341,6 +345,8 @@ impl Default for DrakeWindow {
             close_replies: RefCell::new(Vec::new()),
             outside_commit_watcher: RefCell::new(None),
             last_was_perm_delete: Cell::new(false),
+            undo_wait: RefCell::new(None),
+            undo_wait_ids: Cell::new(0),
             cut_paste_jobs: RefCell::new(std::collections::HashSet::new()),
             shelf: RefCell::new(None),
             shelf_split: RefCell::new(None),

@@ -31,6 +31,7 @@ pub mod sidebar;
 mod sidebar_slide;
 mod split;
 mod trash_end;
+mod undo_wait;
 #[cfg(feature = "test-hooks")]
 mod validation;
 pub mod views;
@@ -990,6 +991,9 @@ impl DrakeWindow {
                                 win.on_job_finished(id, &result);
                             }
                         }
+                        if let Some(win) = win_weak.upgrade() {
+                            win.undo_wait_job_finished(id);
+                        }
                     }
                 }
             }
@@ -1227,6 +1231,10 @@ impl DrakeWindow {
                     }
                     Command::SetSelection { paths, tab, .. } => {
                         win.on_addressed_tab(tab, || win.adapter_set_selection(&paths))
+                    }
+                    Command::Undo { .. } => {
+                        win.undo_request(Some(reply));
+                        continue;
                     }
                     Command::CloseWindow { .. } => {
                         win.close();
@@ -8018,15 +8026,14 @@ impl DrakeWindow {
             self.show_status_message(strings::MSG_CANT_UNDO_PERM_DELETE, tracing::Level::WARN);
             return;
         }
-        self.dispatch(Command::Undo {
-            window_id: self.window_id(),
-        });
+        self.undo_request(None);
     }
 
     pub fn redo(&self) {
-        self.dispatch(Command::Redo {
+        let result = self.dispatch(Command::Redo {
             window_id: self.window_id(),
         });
+        self.show_history_result(&result);
     }
 
     pub fn launch_file(&self, path: PathBuf) {
@@ -8328,6 +8335,7 @@ impl DrakeWindow {
         }
         tracing::debug!(window_id = self.window_id(), "window: teardown");
         self.answer_close_replies();
+        self.drop_undo_wait();
         self.key_interrupt(crate::core::binding::Interrupt::WindowDestroyed);
         let tabs = imp.panes.borrow().all_tabs();
         for tab in &tabs {
