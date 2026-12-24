@@ -2046,6 +2046,65 @@ fn split_close_and_reopen_across_panes() {
     });
 }
 
+/// Closing the primary's last tab while split moves the secondary's tabs
+/// in; with no tab of its own left, the primary becomes their home, so the
+/// next `Ctrl+P` splits as on any single pane: the active tab moves into
+/// the secondary.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_closing_the_primarys_last_tab_rehomes_the_moved_tabs() {
+    session("split_rehome", "shallow", |b| {
+        let a = b.run.a.clone();
+        b.run.goto(&a)?;
+        b.focus_file_view()?;
+        chord(&["ctrl"], "t")?;
+        b.settle("two tabs", |b| Ok(ids(&panes(b)?, "primary").len() == 2))?;
+        chord(&["ctrl"], "p")?;
+        b.settle("split, the secondary focused", |b| {
+            Ok(split(b)? && b.key("focus_region")? == "file-view-secondary")
+        })?;
+        chord(&["ctrl"], "t")?;
+        b.settle("two tabs in the secondary", |b| {
+            Ok(ids(&panes(b)?, "secondary").len() == 2)
+        })?;
+        let p = panes(b)?;
+        let moved = ids(&p, "secondary");
+        let shown = active_id(&p, "secondary");
+        chord(&["shift"], "F6")?;
+        b.settle("focus in the primary", |b| Ok(focused(b)? == "Primary"))?;
+        chord(&["ctrl"], "w")?;
+        b.settle("the secondary's tabs moved in", |b| {
+            let p = panes(b)?;
+            Ok(!truthy(&p["split"]) && ids(&p, "primary") == moved)
+        })?;
+        let p = panes(b)?;
+        b.run.record("merged", json!({"panes": p}))?;
+        require(
+            active_id(&p, "primary") == shown,
+            format!("the tab the secondary showed is shown: {p}"),
+        )?;
+        require(
+            p["primary"]["tabs"]
+                .as_array()
+                .is_some_and(|t| t.iter().all(|t| t["home"] == "Primary")),
+            format!("the moved tabs take the primary as home: {p}"),
+        )?;
+        chord(&["ctrl"], "p")?;
+        b.settle_for(
+            "Ctrl+P splits and takes the active tab along",
+            std::time::Duration::from_secs(4),
+            |b| {
+                let p = panes(b)?;
+                Ok(truthy(&p["split"])
+                    && ids(&p, "secondary") == shown.into_iter().collect::<Vec<_>>()
+                    && ids(&p, "primary").len() == 1)
+            },
+        )?;
+        let p = panes(b)?;
+        b.run.record("split-rehome", json!({"panes": p}))
+    });
+}
+
 /// The window socket's snapshot of a tab, or of the focused pane's active
 /// tab when `tab` is `None`; the raw reply.
 fn snapshot(b: &mut Bindings, window: &Value, tab: Option<u64>) -> Result<Value> {

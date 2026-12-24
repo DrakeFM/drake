@@ -553,6 +553,38 @@ impl Panes {
             .collect()
     }
 
+    /// Makes the primary the home of every tab it holds when none of them
+    /// has the primary as home: tabs that came in from the secondary stay
+    /// in the primary for good once it has no tab of its own, so `Ctrl+P`
+    /// afterwards splits as it would on any single pane. Nothing changes
+    /// while the window is split or while the primary keeps a tab of its
+    /// own. Returns the ids of the tabs whose home changed.
+    pub fn adopt_when_primary_has_none(&self) -> Vec<u64> {
+        if self.secondary.is_some()
+            || self
+                .primary
+                .tabs()
+                .iter()
+                .any(|t| t.home.get() == PaneRole::Primary)
+        {
+            return Vec::new();
+        }
+        let adopted: Vec<u64> = self
+            .primary
+            .tabs()
+            .iter()
+            .map(|t| {
+                t.home.set(PaneRole::Primary);
+                t.id.raw()
+            })
+            .collect();
+        tracing::debug!(
+            ?adopted,
+            "pane model: the primary has no tab of its own left, its tabs take it as their home"
+        );
+        adopted
+    }
+
     /// Hides the secondary: its tabs are appended behind the primary's, in
     /// their order, keeping their home. When `keep_shown` (focus was in the
     /// secondary) the tab it showed becomes the primary's active tab. The
@@ -993,6 +1025,48 @@ mod tests {
         assert!(Rc::ptr_eq(&panes.primary().active(), &tabs[0]));
         assert_eq!(ids(&secondary_tabs(&panes)), ids(&[Rc::clone(&tabs[1])]));
         assert_eq!(panes.focused_role(), PaneRole::Secondary);
+    }
+
+    #[test]
+    fn a_primary_without_a_tab_of_its_own_adopts_the_tabs_that_moved_in() {
+        let (mut panes, tabs) = window_of(1);
+        let a = Tab::new();
+        panes.show_secondary(None, || Rc::clone(&a));
+        let b = Tab::new();
+        b.home.set(PaneRole::Secondary);
+        panes
+            .secondary()
+            .map(|p| p.insert(usize::MAX, Rc::clone(&b)));
+        assert!(
+            panes.adopt_when_primary_has_none().is_empty(),
+            "nothing changes while split"
+        );
+        panes.hide_secondary(false);
+        assert!(
+            panes.adopt_when_primary_has_none().is_empty(),
+            "the primary still has a tab of its own"
+        );
+        assert_eq!(a.home.get(), PaneRole::Secondary);
+        panes.primary().remove(&tabs[0]);
+        assert_eq!(
+            panes.adopt_when_primary_has_none(),
+            vec![a.id.raw(), b.id.raw()]
+        );
+        assert_eq!(
+            (a.home.get(), b.home.get()),
+            (PaneRole::Primary, PaneRole::Primary)
+        );
+        assert!(
+            panes.split_moves_active(),
+            "Ctrl+P takes the active tab along again"
+        );
+        assert!(panes.move_tab(
+            &panes.primary().active(),
+            PaneRole::Secondary,
+            Place::AfterActive
+        ));
+        assert_eq!(ids(&secondary_tabs(&panes)), ids(&[Rc::clone(&a)]));
+        assert_eq!(ids(&panes.primary().tabs()), ids(&[Rc::clone(&b)]));
     }
 
     #[test]

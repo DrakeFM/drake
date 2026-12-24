@@ -1616,8 +1616,9 @@ impl DrakeWindow {
 
     /// `tab.close`: closes `tab`. The secondary's last tab hides the
     /// secondary; the primary's last tab while the window is split takes the
-    /// secondary's tabs in first; the last tab of a single pane closes the
-    /// window.
+    /// secondary's tabs in first, and once the primary has no tab of its own
+    /// left they take the primary as their home; the last tab of a single
+    /// pane closes the window.
     pub(crate) fn close_tab(&self, tab: &Rc<Tab>) {
         let (pane, split) = {
             let panes = self.imp().panes.borrow();
@@ -1626,6 +1627,7 @@ impl DrakeWindow {
         let Some(pane) = pane else {
             return;
         };
+        let mut merged = false;
         if pane.len() == 1 {
             match (pane.role, split) {
                 (_, false) => {
@@ -1646,6 +1648,7 @@ impl DrakeWindow {
                         "tab: the primary's last tab closes, the secondary's tabs move in"
                     );
                     let focus_lands = self.is_focused_pane(&pane);
+                    merged = true;
                     self.reshape(
                         |p| p.hide_secondary(true).is_some(),
                         super::split::FocusAfter::Keep,
@@ -1679,6 +1682,14 @@ impl DrakeWindow {
         self.detach_tab_page(&pane, tab);
         self.core().borrow_mut().close_tab(tab.id.raw());
         self.push_closed(closed);
+        if merged {
+            let adopted = self.imp().panes.borrow().adopt_when_primary_has_none();
+            tracing::debug!(
+                tab = tab.id.raw(),
+                ?adopted,
+                "tab: the primary's last own tab closed, the tabs that moved in take the primary as home"
+            );
+        }
         self.sync_strip(&pane);
         sync_detachable(&pane);
     }
