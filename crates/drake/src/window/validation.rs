@@ -298,6 +298,12 @@ impl DrakeWindow {
                         .map(super::preview::PreviewPanel::validation_toggles));
                 }
                 state["keys"]["transport"] = transport_state(self);
+                state["keys"]["preview_content"] = json!(self
+                    .imp()
+                    .preview_panel
+                    .borrow()
+                    .as_ref()
+                    .map(super::preview::PreviewPanel::validation_content));
                 state["keys"]["sidebar_hidden"] = json!(self.imp().sidebar_hidden.get());
                 state["keys"]["shelf_item"] =
                     json!(self.focused_shelf_item().map(|p| raw.token(&p)));

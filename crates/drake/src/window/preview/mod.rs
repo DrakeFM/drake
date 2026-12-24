@@ -1866,6 +1866,22 @@ impl PreviewPanel {
         self.ctx.find.validation_state()
     }
 
+    /// What the panel shows: the file it renders, whether a render landed,
+    /// and whether its content widget is in place and drawn.
+    #[cfg(feature = "test-hooks")]
+    pub fn validation_content(&self) -> serde_json::Value {
+        use gtk4::prelude::*;
+        let child = self.ctx.scroll.child();
+        serde_json::json!({
+            "current": self.ctx.current.borrow().as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "has_content": self.has_content.get(),
+            "child": child.as_ref().map(|c| c.type_().name().to_string()),
+            "child_mapped": child.as_ref().is_some_and(WidgetExt::is_mapped),
+            "child_width": child.as_ref().map(WidgetExt::width),
+            "panel_width": self.overlay.width(),
+        })
+    }
+
     /// The shown view and whether the line-number toggle is on.
     #[cfg(all(feature = "preview-rich", feature = "test-hooks"))]
     pub fn validation_toggles(&self) -> serde_json::Value {

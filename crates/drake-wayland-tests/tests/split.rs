@@ -1893,6 +1893,96 @@ fn split_preview_divider_drag_folds_and_unfolds_the_secondary_live() {
     });
 }
 
+/// The preview keeps showing the focused pane's cursor file while the
+/// secondary folds and comes back under a held preview divider: after each
+/// step it renders that file and its content is drawn.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_preview_keeps_its_content_across_fold_and_unfold() {
+    session("split_preview_content", "shallow", |b| {
+        b.write_config(
+            "[columns]\norder = [\"name\", \"size\"]\n[sidebar]\nmin_file_view_px = 300\n",
+        )?;
+        pause(1.0);
+        wide_split(b)?;
+        tap("Down")?;
+        b.settle("a cursor row in the secondary", |b| {
+            Ok(!b.key("cursor")?.is_null())
+        })?;
+        tap("F3")?;
+        b.settle("the preview shows", |b| {
+            Ok(truthy(&b.key("preview_visible")?))
+        })?;
+        let shows_cursor = |b: &mut Bindings, what: &str| -> Result<Value> {
+            b.settle_value_for(
+                &format!("{what}: the preview draws the focused pane's cursor file"),
+                std::time::Duration::from_secs(6),
+                |b| {
+                    let keys = b.state()?;
+                    let content = keys["preview_content"].clone();
+                    let cursor = keys["cursor"].clone();
+                    Ok((!cursor.is_null()
+                        && content["current"] == cursor
+                        && truthy(&content["has_content"])
+                        && truthy(&content["child_mapped"])
+                        && content["child_width"].as_i64().unwrap_or(0) > 0)
+                        .then_some(json!({"cursor": cursor, "content": content})))
+                },
+            )
+        };
+        let before = shows_cursor(b, "before the drag")?;
+        b.run.record("before", before)?;
+        let (_, _, _, need, avail) = fold_state(b)?;
+        let handle = b.key("preview_handle")?;
+        let at = (
+            handle["x"].as_f64().unwrap_or(0.0),
+            handle["y"].as_f64().unwrap_or(0.0),
+        );
+        let _pointer = HeldPointer::hold()?;
+        press_window(&mut b.run, at)?;
+        #[allow(clippy::cast_precision_loss)]
+        let squeeze = (avail - need + 80) as f64;
+        move_pointer((-squeeze, 0.0), 12, 0.03)?;
+        b.settle_for(
+            "the secondary folds",
+            std::time::Duration::from_secs(6),
+            |b| {
+                let p = panes(b)?;
+                Ok(!truthy(&p["split"]) && truthy(&p["folded"]))
+            },
+        )?;
+        let state = b.state()?;
+        b.run.record(
+            "folded",
+            json!({"cursor": state["cursor"], "content": state["preview_content"], "focus_region": state["focus_region"], "path": state["preview_path"]}),
+        )?;
+        move_pointer((squeeze + 140.0, 0.0), 12, 0.03)?;
+        b.settle_for(
+            "the secondary comes back",
+            std::time::Duration::from_secs(6),
+            |b| {
+                let p = panes(b)?;
+                Ok(truthy(&p["split"]) && !truthy(&p["folded"]))
+            },
+        )?;
+        let state = b.state()?;
+        b.run.record(
+            "returned-held",
+            json!({"cursor": state["cursor"], "content": state["preview_content"], "focus_region": state["focus_region"], "path": state["preview_path"]}),
+        )?;
+        release_pointer()?;
+        pause(1.0);
+        let state = b.state()?;
+        b.run.record(
+            "released",
+            json!({"cursor": state["cursor"], "content": state["preview_content"], "focus_region": state["focus_region"], "path": state["preview_path"]}),
+        )?;
+        let after = shows_cursor(b, "after the return")?;
+        b.run.screenshot("preview-after-unfold")?;
+        b.run.record("after", after)
+    });
+}
+
 /// Room comes back in the reverse order it ran out: a window widened step
 /// by step after the sidebar and then the secondary folded brings the
 /// secondary back first and the sidebar only after it; no width shows the
