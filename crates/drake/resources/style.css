@@ -1275,15 +1275,37 @@ box.drake-surface.centred {
     min-height: 16px;
     padding: 0 2px;
 }
+/* The knob is centred on the track's ends, so the scale keeps half a knob
+   of room on each side: at 0:00 it stays clear of the play button. */
 .preview-transport scale {
     min-width: 24px;
     min-height: 16px;
-    padding: 0;
+    padding: 0 9px;
     margin: 0;
+}
+/* The track, its played part and the knob take theme roles: the base
+   theme's track nearly vanishes on light surfaces. */
+.preview-transport scale trough {
+    min-height: 4px;
+    border: none;
+    border-radius: 2px;
+    background-color: var(--track);
+    box-shadow: none;
+}
+.preview-transport scale highlight {
+    border: none;
+    border-radius: 2px;
+    background-color: var(--accent);
 }
 .preview-transport scale slider {
     min-width: 12px;
     min-height: 12px;
+    margin: -4px;
+    border: none;
+    outline: none;
+    box-shadow: none;
+    background-image: none;
+    background-color: var(--fg);
 }
 
 /* Tab strip: the pane's notebook (B2). The strip is raised and joined to

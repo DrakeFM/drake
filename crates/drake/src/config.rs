@@ -933,6 +933,9 @@ fn derive_shades(vars: &mut BTreeMap<String, String>) {
         ),
         ("bg-hover", mix(&bg, &bg_selected, 0.75)),
         ("bg-raised-hover", mix(&bg_raised, &fg, 0.25)),
+        // A slider's track: it stands out from both bg and bg-raised in
+        // every preset, which bg-raised-hover does not on solarized-light.
+        ("track", mix(&bg_raised, &fg, 0.35)),
         ("bg-text-selection", mix(&bg, &bg_selected, 0.5)),
         ("bg-faint", mix(&bg, &fg, 0.06)),
         ("accent-rubber", rgba(&accent, 0.2)),

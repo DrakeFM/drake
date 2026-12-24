@@ -297,6 +297,7 @@ impl DrakeWindow {
                         .as_ref()
                         .map(super::preview::PreviewPanel::validation_toggles));
                 }
+                state["keys"]["transport"] = transport_state(self);
                 state["keys"]["sidebar_hidden"] = json!(self.imp().sidebar_hidden.get());
                 state["keys"]["shelf_item"] =
                     json!(self.focused_shelf_item().map(|p| raw.token(&p)));
@@ -771,6 +772,83 @@ fn process_request(request: &Value) -> Option<Result<Value, String>> {
                 .map(|()| json!({"ok": true}))
         }
         _ => return None,
+    })
+}
+
+/// The media transport strip as drawn: the play button's, the seek trough's
+/// and its knob's bounds in window coordinates, the colour the trough
+/// paints, and the theme's two surfaces it sits on. Null without a mapped
+/// strip.
+fn transport_state(win: &DrakeWindow) -> Value {
+    fn find(w: &gtk4::Widget, class: &str) -> Option<gtk4::Widget> {
+        if w.has_css_class(class) && w.is_mapped() {
+            return Some(w.clone());
+        }
+        std::iter::successors(w.first_child(), gtk4::Widget::next_sibling)
+            .find_map(|c| find(&c, class))
+    }
+    fn named(w: &gtk4::Widget, css: &str) -> Option<gtk4::Widget> {
+        if w.css_name() == css {
+            return Some(w.clone());
+        }
+        std::iter::successors(w.first_child(), gtk4::Widget::next_sibling)
+            .find_map(|c| named(&c, css))
+    }
+    fn first_colour(node: &gtk4::gsk::RenderNode) -> Option<[f32; 4]> {
+        use gtk4::gsk::{self, RenderNodeType as T};
+        let child = |n: Option<gsk::RenderNode>| n.and_then(|n| first_colour(&n));
+        match node.node_type() {
+            T::ColorNode => node.downcast_ref::<gsk::ColorNode>().map(|c| {
+                let c = c.color();
+                [c.red(), c.green(), c.blue(), c.alpha()]
+            }),
+            T::ContainerNode => node
+                .downcast_ref::<gsk::ContainerNode>()
+                .and_then(|c| (0..c.n_children()).find_map(|i| first_colour(&c.child(i)))),
+            T::TransformNode => child(
+                node.downcast_ref::<gsk::TransformNode>()
+                    .map(gsk::TransformNode::child),
+            ),
+            T::ClipNode => child(
+                node.downcast_ref::<gsk::ClipNode>()
+                    .map(gsk::ClipNode::child),
+            ),
+            T::RoundedClipNode => child(
+                node.downcast_ref::<gsk::RoundedClipNode>()
+                    .map(gsk::RoundedClipNode::child),
+            ),
+            T::OpacityNode => child(
+                node.downcast_ref::<gsk::OpacityNode>()
+                    .map(gsk::OpacityNode::child),
+            ),
+            _ => None,
+        }
+    }
+    let root: &gtk4::Widget = win.upcast_ref();
+    let Some(strip) = find(root, "preview-transport") else {
+        return Value::Null;
+    };
+    let bounds = |w: &gtk4::Widget| {
+        w.compute_bounds(root)
+            .map(|b| [b.x(), b.y(), b.width(), b.height()])
+    };
+    let play = strip.first_child().filter(|c| c.css_name() == "button");
+    let trough = named(&strip, "trough");
+    let slider = trough.as_ref().and_then(|t| named(t, "slider"));
+    let trough_bg = trough.as_ref().and_then(|t| {
+        let paintable = gtk4::WidgetPaintable::new(Some(t));
+        let snapshot = gtk4::Snapshot::new();
+        paintable.snapshot(&snapshot, f64::from(t.width()), f64::from(t.height()));
+        snapshot.to_node().and_then(|n| first_colour(&n))
+    });
+    let vars = crate::config::active_theme_vars();
+    json!({
+        "play": play.as_ref().and_then(bounds),
+        "trough": trough.as_ref().and_then(bounds),
+        "slider": slider.as_ref().and_then(bounds),
+        "trough_bg": trough_bg,
+        "bg": vars.get("bg"),
+        "bg_raised": vars.get("bg-raised"),
     })
 }
 
