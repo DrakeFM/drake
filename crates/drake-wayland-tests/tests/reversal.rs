@@ -437,7 +437,7 @@ fn cancel_reversal(
     let log = log_text(run, "gui.log")?;
     let clicks: Vec<&str> = log
         .lines()
-        .filter(|line| line.contains(id.as_str()) && line.contains("cancel requested"))
+        .filter(|line| line.contains(id.as_str()) && line.contains("jobs-bar: cancel requested"))
         .collect();
     require(
         clicks.len() == 1,
