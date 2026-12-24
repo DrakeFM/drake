@@ -1,9 +1,8 @@
 pub use crate::ops::messages::{
     human_reason, msg_mutate_no_reply, msg_op_already_there, msg_op_into_self,
     msg_op_invalid_new_name, msg_op_no_file_name, msg_op_no_parent_dir, msg_op_path_failed,
-    msg_op_symlink_target_not_utf8, msg_op_two_path_failed, msg_transfer_child_panicked,
-    msg_trash_changed, msg_undo_copy_not_ours, OpCause, OpVerb, MSG_CHECKING_HELPER,
-    MSG_TRANSFER_CHILD_DIED,
+    msg_op_two_path_failed, msg_transfer_child_panicked, msg_trash_changed, msg_undo_copy_not_ours,
+    OpCause, OpVerb, MSG_CHECKING_HELPER, MSG_TRANSFER_CHILD_DIED,
 };
 
 pub const PATH_PICKER_FILTER: &str = "filter folders…";

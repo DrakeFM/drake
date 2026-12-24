@@ -48,12 +48,8 @@ pub fn msg_op_no_parent_dir(src: &std::path::Path) -> String {
     format!("no parent dir for {}", src.display())
 }
 
-pub fn msg_op_invalid_new_name(name: &str) -> String {
-    format!("invalid new name: {name:?}")
-}
-
-pub fn msg_op_symlink_target_not_utf8(target: &std::path::Path) -> String {
-    format!("symlink target not valid UTF-8: {}", target.display())
+pub fn msg_op_invalid_new_name(name: &std::ffi::OsStr) -> String {
+    format!("invalid new name: \"{}\"", name.display())
 }
 
 pub fn msg_op_two_path_failed(

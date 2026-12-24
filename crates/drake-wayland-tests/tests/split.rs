@@ -6,8 +6,11 @@
 
 mod bindings_support;
 
-use bindings_support::{chord, click_window, pause, session, tap, Bindings, HeldPointer};
-use harness::{json, require, sway_tree, swaymsg, truthy, window_rect, Error, Result, Run};
+use bindings_support::{
+    chord, click_window, drag_window, drag_window_in, hover_window, move_pointer, pause,
+    press_window, release_pointer, session, tap, Bindings, HeldPointer,
+};
+use harness::{json, require, truthy, Error, Result};
 use serde_json::Value;
 
 fn panes(b: &mut Bindings) -> Result<Value> {
@@ -51,67 +54,6 @@ fn strip_point(p: &Value, pane: &str, x: f64) -> (f64, f64) {
     let r = &p[pane]["rect"];
     let at = |i: usize| r[i].as_f64().unwrap_or(0.0);
     (at(0) + x, at(1) + 16.0)
-}
-
-/// A real drag from one window point to another: the seat's pointer is set
-/// on the start and pressed, then moved in small steps by a virtual pointer
-/// (`wlrctl`), whose motion reaches the pressed surface (a warp of the seat
-/// cursor does not while a button is held), and released on the target.
-fn drag_window(run: &mut Run, from: (f64, f64), to: (f64, f64)) -> Result<()> {
-    drag_window_in(run, from, to, 16)
-}
-
-/// [`drag_window`] in `steps` moves: one step jumps to the target.
-fn drag_window_in(run: &mut Run, from: (f64, f64), to: (f64, f64), steps: u32) -> Result<()> {
-    press_window(run, from)?;
-    move_pointer((to.0 - from.0, to.1 - from.1), steps, 0.06)?;
-    pause(0.5);
-    release_pointer()?;
-    pause(0.3);
-    Ok(())
-}
-
-fn seat_cursor(args: &str) -> Result<()> {
-    let mut all = vec!["seat", "-", "cursor"];
-    all.extend(args.split(' '));
-    swaymsg(&all)
-}
-
-/// Sets the seat's pointer on a window point and presses the left button.
-fn press_window(run: &mut Run, at: (f64, f64)) -> Result<()> {
-    hover_window(run, at)?;
-    pause(0.2);
-    seat_cursor("press button1")?;
-    pause(0.2);
-    Ok(())
-}
-
-/// Moves the pointer by `by` in `steps` virtual-pointer moves `gap` s
-/// apart; a held button stays held.
-fn move_pointer(by: (f64, f64), steps: u32, gap: f64) -> Result<()> {
-    #[allow(clippy::cast_possible_truncation)]
-    let px = |v: f64| v.round() as i64;
-    let (mut x, mut y) = (0, 0);
-    for i in 1..=steps {
-        let t = f64::from(i) / f64::from(steps);
-        let (nx, ny) = (px(by.0 * t), px(by.1 * t));
-        let status = std::process::Command::new("wlrctl")
-            .args([
-                "pointer",
-                "move",
-                &(nx - x).to_string(),
-                &(ny - y).to_string(),
-            ])
-            .status()?;
-        require(status.success(), "wlrctl pointer move")?;
-        (x, y) = (nx, ny);
-        pause(gap);
-    }
-    Ok(())
-}
-
-fn release_pointer() -> Result<()> {
-    seat_cursor("release button1")
 }
 
 /// `Ctrl+P` on a single tab shows the secondary with a new tab on the
@@ -1517,19 +1459,6 @@ fn split_folded_secondary_without_tabs_stays_hidden() {
             format!("no secondary comes back without tabs: {p}"),
         )
     });
-}
-
-/// Puts the pointer on a window point without pressing a button.
-fn hover_window(run: &mut Run, at: (f64, f64)) -> Result<()> {
-    let pid = run.app_pid()?;
-    let tree = sway_tree()?;
-    let rect = window_rect(&tree, pid)
-        .ok_or_else(|| Error::Assertion("own window absent from compositor".into()))?;
-    #[allow(clippy::cast_possible_truncation)]
-    let px = |v: f64| (v.round() as i64).to_string();
-    let x = px(rect["x"].as_f64().unwrap_or(0.0) + at.0);
-    let y = px(rect["y"].as_f64().unwrap_or(0.0) + at.1);
-    swaymsg(&["seat", "-", "cursor", "set", &x, &y])
 }
 
 /// The strip's scroll arrows paint no background of the base theme in any

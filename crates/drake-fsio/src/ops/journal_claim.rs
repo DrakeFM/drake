@@ -205,19 +205,20 @@ pub fn remove_abandon_record(journal: &Path) {
 }
 
 pub fn remove_orphan_records(dir: &Path) {
+    use std::os::unix::ffi::OsStrExt;
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let Some(stem) = name.split('.').next() else {
-            continue;
-        };
-        let is_record = name.ends_with(".abandoned")
-            || (name.contains(".abandoned.") && name.ends_with(".tmp"));
-        if is_record && !dir.join(format!("{stem}.journal")).exists() {
+        let name = name.as_bytes();
+        let stem = name.split(|&b| b == b'.').next().unwrap_or_default();
+        let is_record = name.ends_with(b".abandoned")
+            || (name.windows(11).any(|w| w == b".abandoned.") && name.ends_with(b".tmp"));
+        let journal = [stem, b".journal"].concat();
+        let journal = std::ffi::OsStr::from_bytes(&journal);
+        if is_record && !dir.join(journal).exists() {
             if let Err(e) = fs::remove_file(&path) {
                 tracing::warn!(
                     "cannot remove orphaned abandonment record {}: {e}",
@@ -369,6 +370,20 @@ mod tests {
         remove_orphan_records(&dir);
         assert!(!path.exists(), "orphan removed");
         remove_abandon_record(&journal);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_record_whose_name_is_not_utf8_is_matched_to_its_journal_by_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = scratch();
+        let name = |b: &[u8]| dir.join(std::ffi::OsStr::from_bytes(b));
+        fs::write(name(b"j\xff.journal"), b"j").unwrap();
+        fs::write(name(b"j\xff.abandoned"), b"r").unwrap();
+        fs::write(name(b"j\xfe.abandoned"), b"r").unwrap();
+        remove_orphan_records(&dir);
+        assert!(name(b"j\xff.abandoned").exists(), "its journal exists");
+        assert!(!name(b"j\xfe.abandoned").exists(), "orphan removed");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -441,8 +441,7 @@ pub fn run() -> i32 {
             let (Some(src), Some(new)) = (ops.first(), ops.get(1)) else {
                 return write_err("rename requires src and new_name");
             };
-            let new_name = new.to_string_lossy();
-            transfer::rename(src, &new_name)
+            transfer::rename(src, new.as_os_str())
         }
         b"mkdir" => match ops.first() {
             Some(p) => transfer::mkdir(p),
@@ -499,7 +498,7 @@ pub fn run() -> i32 {
                 }
                 _ => unreachable!(),
             };
-            transfer::create_unique(dir, &stem.to_string_lossy(), &kind)
+            transfer::create_unique(dir, stem.as_os_str(), &kind)
         }
         other => return write_err(&format!("unknown verb: {}", String::from_utf8_lossy(other))),
     };

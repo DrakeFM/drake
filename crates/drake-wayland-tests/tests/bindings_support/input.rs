@@ -225,3 +225,82 @@ pub(crate) fn clipboard_text() -> Result<Option<String>> {
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned()))
 }
+
+/// A real drag from one window point to another: the seat's pointer is set
+/// on the start and pressed, then moved in small steps by a virtual pointer
+/// (`wlrctl`), whose motion reaches the pressed surface (a warp of the seat
+/// cursor does not while a button is held), and released on the target.
+pub(crate) fn drag_window(run: &mut Run, from: (f64, f64), to: (f64, f64)) -> Result<()> {
+    drag_window_in(run, from, to, 16)
+}
+
+/// [`drag_window`] in `steps` moves: one step jumps to the target.
+pub(crate) fn drag_window_in(
+    run: &mut Run,
+    from: (f64, f64),
+    to: (f64, f64),
+    steps: u32,
+) -> Result<()> {
+    press_window(run, from)?;
+    move_pointer((to.0 - from.0, to.1 - from.1), steps, 0.06)?;
+    pause(0.5);
+    release_pointer()?;
+    pause(0.3);
+    Ok(())
+}
+
+pub(crate) fn seat_cursor(args: &str) -> Result<()> {
+    let mut all = vec!["seat", "-", "cursor"];
+    all.extend(args.split(' '));
+    swaymsg(&all)
+}
+
+/// Sets the seat's pointer on a window point and presses the left button.
+pub(crate) fn press_window(run: &mut Run, at: (f64, f64)) -> Result<()> {
+    hover_window(run, at)?;
+    pause(0.2);
+    seat_cursor("press button1")?;
+    pause(0.2);
+    Ok(())
+}
+
+/// Moves the pointer by `by` in `steps` virtual-pointer moves `gap` s
+/// apart; a held button stays held.
+pub(crate) fn move_pointer(by: (f64, f64), steps: u32, gap: f64) -> Result<()> {
+    #[allow(clippy::cast_possible_truncation)]
+    let px = |v: f64| v.round() as i64;
+    let (mut x, mut y) = (0, 0);
+    for i in 1..=steps {
+        let t = f64::from(i) / f64::from(steps);
+        let (nx, ny) = (px(by.0 * t), px(by.1 * t));
+        let status = std::process::Command::new("wlrctl")
+            .args([
+                "pointer",
+                "move",
+                &(nx - x).to_string(),
+                &(ny - y).to_string(),
+            ])
+            .status()?;
+        require(status.success(), "wlrctl pointer move")?;
+        (x, y) = (nx, ny);
+        pause(gap);
+    }
+    Ok(())
+}
+
+pub(crate) fn release_pointer() -> Result<()> {
+    seat_cursor("release button1")
+}
+
+/// Puts the pointer on a window point without pressing a button.
+pub(crate) fn hover_window(run: &mut Run, at: (f64, f64)) -> Result<()> {
+    let pid = run.app_pid()?;
+    let tree = sway_tree()?;
+    let rect = window_rect(&tree, pid)
+        .ok_or_else(|| Error::Assertion("own window absent from compositor".into()))?;
+    #[allow(clippy::cast_possible_truncation)]
+    let px = |v: f64| (v.round() as i64).to_string();
+    let x = px(rect["x"].as_f64().unwrap_or(0.0) + at.0);
+    let y = px(rect["y"].as_f64().unwrap_or(0.0) + at.1);
+    swaymsg(&["seat", "-", "cursor", "set", &x, &y])
+}

@@ -35,8 +35,9 @@ pub(crate) use fixtures::{
 };
 #[allow(unused_imports)]
 pub(crate) use input::{
-    chord, chord_args, click_window, clipboard_text, focus_pid, keys, keys_spawn, park_pointer,
-    second_window, skip_reason, tap, HeldPointer,
+    chord, chord_args, click_window, clipboard_text, drag_window, drag_window_in, focus_pid,
+    hover_window, keys, keys_spawn, move_pointer, park_pointer, press_window, release_pointer,
+    seat_cursor, second_window, skip_reason, tap, HeldPointer,
 };
 
 /// How long [`Bindings::settle`] waits when a step names no timeout.

@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -806,18 +806,19 @@ pub(crate) fn move_source_journaled(
     ))
 }
 
-pub fn rename(src: &Path, new_name: &str) -> Outcome {
+pub fn rename(src: &Path, new_name: impl AsRef<OsStr>) -> Outcome {
     rename_tagged(src, new_name, uuid::Uuid::new_v4())
 }
 
 /// `rename`, with `id` naming the journal of a case-only rename.
-pub(crate) fn rename_tagged(src: &Path, new_name: &str, id: uuid::Uuid) -> Outcome {
+pub(crate) fn rename_tagged(src: &Path, new_name: impl AsRef<OsStr>, id: uuid::Uuid) -> Outcome {
     use super::reversal::Alias;
+    let new_name = new_name.as_ref();
     let mut out = Outcome::default();
     let Some(dir) = src.parent() else {
         return Outcome::fail(crate::ops::messages::msg_op_no_parent_dir(src));
     };
-    if new_name.is_empty() || new_name.contains('/') {
+    if !is_plain_name(new_name) {
         return Outcome::fail(crate::ops::messages::msg_op_invalid_new_name(new_name));
     }
     let dst = dir.join(new_name);
@@ -1018,10 +1019,11 @@ pub fn write_bytes_via_part(path: &Path, bytes: &[u8], job: &str) -> std::io::Re
 
 pub fn write_bytes_unique(
     dir: &Path,
-    stem: &str,
+    stem: impl AsRef<OsStr>,
     bytes: &[u8],
     job: &str,
 ) -> std::io::Result<PathBuf> {
+    let stem = stem.as_ref();
     for _ in 0..32 {
         let path = unique_by(dir, stem, |p| std::fs::symlink_metadata(p).is_ok());
         match write_bytes_via_part(&path, bytes, job) {
@@ -1038,11 +1040,12 @@ pub fn write_bytes_unique(
 
 pub fn create_unique(
     dir: &Path,
-    stem: &str,
+    stem: impl AsRef<OsStr>,
     kind: &drake_core::command::UniqueCreateKind,
 ) -> Outcome {
     use drake_core::command::UniqueCreateKind;
-    if stem.is_empty() || stem == "." || stem == ".." || stem.contains('/') {
+    let stem = stem.as_ref();
+    if !is_plain_name(stem) {
         return Outcome::fail("invalid new item name");
     }
     for _ in 0..32 {
@@ -1096,11 +1099,7 @@ pub fn create_unique(
 }
 
 pub fn symlink(target: &Path, link_path: &Path) -> Outcome {
-    let gfile = gio::File::for_path(link_path);
-    let Some(target_str) = target.to_str() else {
-        return Outcome::fail(crate::ops::messages::msg_op_symlink_target_not_utf8(target));
-    };
-    match gfile.make_symbolic_link(target_str, gio::Cancellable::NONE) {
+    match std::os::unix::fs::symlink(target, link_path) {
         Ok(()) => Outcome {
             committed: vec![link_path.to_path_buf()],
             ..Outcome::default()
@@ -1342,17 +1341,26 @@ fn copy_tree_prov(
     copy_node(src, dst, opts, &mut seen, prov, progress)
 }
 
-pub fn unique_by(dir: &Path, name: &str, is_taken: impl Fn(&Path) -> bool) -> PathBuf {
+/// `dir/name`, or the first free `dir/<base>-<n><ext>` from n = 2, where
+/// `ext` starts at the last dot that is not the name's first byte. The name
+/// is split as bytes, so a name that is not UTF-8 keeps every byte.
+pub fn unique_by(dir: &Path, name: impl AsRef<OsStr>, is_taken: impl Fn(&Path) -> bool) -> PathBuf {
+    let name = name.as_ref();
     let candidate = dir.join(name);
     if !is_taken(&candidate) {
         return candidate;
     }
-    let (base, ext) = match name.rfind('.') {
-        Some(i) if i > 0 => (&name[..i], &name[i..]),
-        _ => (name, ""),
+    let bytes = name.as_bytes();
+    let (base, ext) = match bytes.iter().rposition(|&b| b == b'.') {
+        Some(i) if i > 0 => bytes.split_at(i),
+        _ => (bytes, &b""[..]),
     };
     for i in 2u32.. {
-        let c = dir.join(format!("{base}-{i}{ext}"));
+        let mut numbered = Vec::with_capacity(bytes.len() + 11);
+        numbered.extend_from_slice(base);
+        numbered.extend_from_slice(format!("-{i}").as_bytes());
+        numbered.extend_from_slice(ext);
+        let c = dir.join(OsStr::from_bytes(&numbered));
         if !is_taken(&c) {
             return c;
         }
@@ -1360,10 +1368,24 @@ pub fn unique_by(dir: &Path, name: &str, is_taken: impl Fn(&Path) -> bool) -> Pa
     unreachable!()
 }
 
+/// A name that names one entry inside a folder: not empty, not `.` or `..`,
+/// and free of `/` and NUL.
+pub(crate) fn is_plain_name(name: &OsStr) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes != b"."
+        && bytes != b".."
+        && !bytes.contains(&b'/')
+        && !bytes.contains(&0)
+}
+
 fn unique_dest(dst: &Path) -> PathBuf {
     let taken = |p: &Path| std::fs::symlink_metadata(p).is_ok();
     let dir = dst.parent().unwrap_or_else(|| Path::new("."));
-    let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    // `dst` is always a folder joined with a source's file name.
+    let Some(name) = dst.file_name() else {
+        return dst.to_path_buf();
+    };
     unique_by(dir, name, taken)
 }
 
@@ -2999,6 +3021,146 @@ mod tests {
             "partial destination must be cleaned up"
         );
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn raw_name(bytes: &[u8]) -> &OsStr {
+        OsStr::from_bytes(bytes)
+    }
+
+    #[test]
+    fn a_name_that_is_not_utf8_keeps_its_bytes_through_a_keep_both_copy() {
+        let root = tmpdir();
+        let src = root.join(raw_name(b"bad-\xff\xfe.txt"));
+        std::fs::write(&src, b"new").unwrap();
+        let dest = root.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join(raw_name(b"bad-\xff\xfe.txt")), b"existing").unwrap();
+
+        let opts = TransferOpts {
+            rename_on_conflict: true,
+            ..TransferOpts::default()
+        };
+        let out = copy(std::slice::from_ref(&src), &dest, opts);
+        assert!(out.ok(), "copy failed: {:?}", out.error);
+        let kept = dest.join(raw_name(b"bad-\xff\xfe-2.txt"));
+        assert_eq!(out.committed, vec![kept.clone()]);
+        assert_eq!(std::fs::read(&kept).unwrap(), b"new");
+        assert_eq!(
+            std::fs::read(dest.join(raw_name(b"bad-\xff\xfe.txt"))).unwrap(),
+            b"existing"
+        );
+        assert!(!dest.join("file").exists());
+    }
+
+    #[test]
+    fn a_name_that_is_not_utf8_keeps_its_bytes_through_a_keep_both_move() {
+        let root = tmpdir();
+        let dest = root.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let opts = TransferOpts {
+            rename_on_conflict: true,
+            ..TransferOpts::default()
+        };
+        // Without a clash, as a drop sends it.
+        let free = root.join(raw_name(b"free-\xff.bin"));
+        std::fs::write(&free, b"free").unwrap();
+        let out = r#move(std::slice::from_ref(&free), &dest, opts);
+        assert!(out.ok(), "move failed: {:?}", out.error);
+        assert_eq!(out.committed, vec![dest.join(raw_name(b"free-\xff.bin"))]);
+        assert!(!dest.join("file").exists());
+        // With a clash, and a name without an extension.
+        let clash = root.join(raw_name(b"\xc3\x28"));
+        std::fs::write(&clash, b"moved").unwrap();
+        std::fs::write(dest.join(raw_name(b"\xc3\x28")), b"there").unwrap();
+        let out = r#move(std::slice::from_ref(&clash), &dest, opts);
+        assert!(out.ok(), "move failed: {:?}", out.error);
+        let kept = dest.join(raw_name(b"\xc3\x28-2"));
+        assert_eq!(out.committed, vec![kept.clone()]);
+        assert_eq!(std::fs::read(&kept).unwrap(), b"moved");
+        assert!(!clash.exists());
+    }
+
+    #[test]
+    fn a_folder_that_is_not_utf8_keeps_its_bytes_when_copied_onto_itself() {
+        let root = tmpdir();
+        let folder = root.join(raw_name(b"dir-\xfe"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join(raw_name(b"in-\xff")), b"x").unwrap();
+        let opts = TransferOpts {
+            allow_overwrite: true,
+            ..TransferOpts::default()
+        };
+        let out = copy(std::slice::from_ref(&folder), &root, opts);
+        assert!(out.ok(), "copy failed: {:?}", out.error);
+        let copy_dir = root.join(raw_name(b"dir-\xfe-2"));
+        assert_eq!(out.committed, vec![copy_dir.clone()]);
+        assert_eq!(
+            std::fs::read(copy_dir.join(raw_name(b"in-\xff"))).unwrap(),
+            b"x"
+        );
+    }
+
+    #[test]
+    fn unique_by_numbers_a_name_that_is_not_utf8_bytewise() {
+        let dir = Path::new("/d");
+        let taken = |p: &Path| p != Path::new(OsStr::from_bytes(b"/d/a\xff-3.t\xfe"));
+        assert_eq!(
+            unique_by(dir, raw_name(b"a\xff.t\xfe"), taken),
+            Path::new(OsStr::from_bytes(b"/d/a\xff-3.t\xfe"))
+        );
+        let free = |_: &Path| false;
+        assert_eq!(
+            unique_by(dir, raw_name(b".\xff"), free),
+            Path::new(OsStr::from_bytes(b"/d/.\xff"))
+        );
+        let dotfile = |p: &Path| p == Path::new(OsStr::from_bytes(b"/d/.\xff"));
+        assert_eq!(
+            unique_by(dir, raw_name(b".\xff"), dotfile),
+            Path::new(OsStr::from_bytes(b"/d/.\xff-2"))
+        );
+    }
+
+    #[test]
+    fn rename_to_and_from_a_name_that_is_not_utf8_keeps_its_bytes() {
+        let root = tmpdir();
+        let bad = root.join(raw_name(b"bad-\xff.txt"));
+        std::fs::write(&bad, b"payload").unwrap();
+        let out = rename(&bad, "good.txt");
+        assert!(out.ok(), "rename failed: {:?}", out.error);
+        let out = rename(&root.join("good.txt"), raw_name(b"bad-\xff.txt"));
+        assert!(out.ok(), "rename back failed: {:?}", out.error);
+        assert_eq!(out.committed, vec![bad.clone()]);
+        assert_eq!(std::fs::read(&bad).unwrap(), b"payload");
+        for refused in [&b""[..], b".", b"..", b"a/\xff", b"\xff\0"] {
+            let out = rename(&bad, raw_name(refused));
+            assert!(!out.ok(), "{refused:?} must be refused");
+            assert!(bad.exists());
+        }
+    }
+
+    #[test]
+    fn create_unique_numbers_a_stem_that_is_not_utf8_bytewise() {
+        let root = tmpdir();
+        std::fs::write(root.join(raw_name(b"n\xff.txt")), b"").unwrap();
+        let out = create_unique(
+            &root,
+            raw_name(b"n\xff.txt"),
+            &drake_core::command::UniqueCreateKind::File,
+        );
+        assert!(out.ok(), "create failed: {:?}", out.error);
+        assert_eq!(out.committed, vec![root.join(raw_name(b"n\xff-2.txt"))]);
+        let path = write_bytes_unique(&root, raw_name(b"n\xff.txt"), b"x", "test-job").unwrap();
+        assert_eq!(path, root.join(raw_name(b"n\xff-3.txt")));
+    }
+
+    #[test]
+    fn a_symlink_target_that_is_not_utf8_keeps_its_bytes() {
+        let root = tmpdir();
+        let target = PathBuf::from(raw_name(b"../t\xfe\xff"));
+        let link = root.join("link");
+        let out = symlink(&target, &link);
+        assert!(out.ok(), "symlink failed: {:?}", out.error);
+        assert_eq!(std::fs::read_link(&link).unwrap(), target);
     }
 
     #[test]

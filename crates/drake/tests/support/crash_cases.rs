@@ -1012,6 +1012,47 @@ mod crash {
         assert_eq!(fs::read(src.join("external")).unwrap(), b"EXTERNAL");
         assert_eq!(fs::read(f.path("unrelated")).unwrap(), b"KEEP");
     }
+    // A keep-both move of a file whose name is not UTF-8 onto a clash, killed
+    // at `point`; Keep leaves the source only when the kill came before its unlink.
+    fn raw_keep_both_case(point: &'static str, action: &str, source_left: bool) {
+        let f = Fixture::new();
+        let name = std::ffi::OsStr::from_bytes(b"raw-\xff\xfe.txt");
+        let src = f.path("src").join(name);
+        let dst = f.path("dst");
+        write(&src, b"NEW");
+        write(&dst.join(name), b"OLD");
+        let id = uuid::Uuid::new_v4();
+        let gate = Gate::new(point, None, 1, id);
+        let req = request(id, JobKind::Move, vec![src.clone()], dst.clone());
+        let mut child = Transfer::start(&f, &gate, req, true);
+        let _blocked = gate.reached(child.pid);
+        child.kill_and_reap();
+        scan(&f, id, 1);
+        recovered(&f, id, action);
+        assert_eq!(fs::read(dst.join(name)).unwrap(), b"OLD");
+        assert!(!dst.join("file").exists(), "the name was lost");
+        let kept = dst.join(std::ffi::OsStr::from_bytes(b"raw-\xff\xfe-2.txt"));
+        if action == "revert" {
+            assert_eq!(fs::read(&src).unwrap(), b"NEW");
+            assert!(!kept.exists());
+        } else {
+            assert_eq!(fs::read(&kept).unwrap(), b"NEW");
+            assert_eq!(src.exists(), source_left);
+        }
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), if action == "revert" { 1 } else { 2 });
+    }
+    #[test]
+    fn killed_keep_both_move_of_a_raw_name_reverts_to_its_bytes() {
+        raw_keep_both_case("source-unlinked", "revert", true);
+    }
+    #[test]
+    fn killed_keep_both_move_of_a_raw_name_keeps_its_numbered_bytes() {
+        raw_keep_both_case("source-unlinked", "keep", false);
+    }
+    #[test]
+    fn killed_keep_both_move_of_a_raw_name_after_publishing_keeps_its_numbered_bytes() {
+        raw_keep_both_case("part-published", "keep", true);
+    }
     #[test]
     fn killed_after_delete_plan() {
         move_case("delete-plan", None, 1, "revert");

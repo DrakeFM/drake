@@ -233,8 +233,11 @@ mod imp {
                                 win.focus_path_row(&cell.path());
                             }
                         };
+                        // The field shows the name as text, so an unchanged field is
+                        // compared with that text: a name that is not UTF-8 is not
+                        // renamed to its lossy display form.
                         let Some(old_name) =
-                            path.file_name().and_then(|n| n.to_str()).map(str::to_owned)
+                            path.file_name().map(|n| n.to_string_lossy().into_owned())
                         else {
                             focus_row_on_cancel(&obj_for_notify);
                             obj_for_notify.emit_by_name::<()>("cancel", &[]);
@@ -492,12 +495,12 @@ impl DrakeNameCell {
                 win.focus_path_row(&cell.path());
             }
         };
+        // The entry was filled with the name as text; see the label edit.
         let old_name = self
             .path()
             .file_name()
-            .and_then(|n| n.to_str())
-            .map_or_default(str::to_owned);
-        if cancelled || new_text.is_empty() || new_text == old_name {
+            .map(|n| n.to_string_lossy().into_owned());
+        if cancelled || new_text.is_empty() || old_name.is_none_or(|old| new_text == old) {
             focus_row(self);
             self.emit_by_name::<()>("cancel", &[]);
         } else {

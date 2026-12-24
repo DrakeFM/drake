@@ -353,10 +353,7 @@ impl FileEdit {
                 if !exists(&from) && exists(&to) {
                     return Ok(());
                 }
-                let new_str = new.to_str().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "rename target not valid UTF-8")
-                })?;
-                outcome_to_io(transfer::rename(&from, new_str))
+                outcome_to_io(transfer::rename(&from, new))
             }
             FileEdit::Trash { src } => {
                 if !exists(src) {
@@ -531,13 +528,7 @@ impl FileEdit {
                 if !exists(&from) && exists(&to) {
                     return Ok(());
                 }
-                let old_str = old.to_str().ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "rename original not valid UTF-8",
-                    )
-                })?;
-                outcome_to_io(transfer::rename(&from, old_str))
+                outcome_to_io(transfer::rename(&from, old))
             }
             FileEdit::Trash { src } => {
                 if exists(src) {
@@ -1879,6 +1870,50 @@ mod tests {
         assert!(!super::super::reversal::active());
         assert!(edit.revert().is_err());
         assert_eq!(fs::read_to_string(link.join("kept")).unwrap(), "user data");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rename_undo_and_redo_keep_a_name_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+        let base = scratch("rename-bytes");
+        let old = std::ffi::OsString::from_vec(b"bad-\xff\xfe.txt".to_vec());
+        let new = std::ffi::OsString::from("good.txt");
+        write(&base.join(&new), "payload");
+        let edit = FileEdit::Rename {
+            dir: base.clone(),
+            old: old.clone(),
+            new: new.clone(),
+        };
+        assert!(!super::super::reversal::active());
+        edit.revert().unwrap();
+        assert_eq!(fs::read_to_string(base.join(&old)).unwrap(), "payload");
+        assert!(!base.join(&new).exists());
+        edit.apply().unwrap();
+        assert_eq!(fs::read_to_string(base.join(&new)).unwrap(), "payload");
+        let back = FileEdit::Rename {
+            dir: base.clone(),
+            old: new.clone(),
+            new: old.clone(),
+        };
+        back.apply().unwrap();
+        assert_eq!(fs::read_to_string(base.join(&old)).unwrap(), "payload");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn symlink_redo_keeps_a_target_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+        let base = scratch("symlink-bytes");
+        let target = PathBuf::from(std::ffi::OsString::from_vec(b"t-\xff".to_vec()));
+        let link = base.join("link");
+        let edit = FileEdit::Symlink {
+            target: target.clone(),
+            link_path: link.clone(),
+            created: std::cell::Cell::new(false),
+        };
+        edit.apply().unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), target);
         let _ = fs::remove_dir_all(&base);
     }
 
