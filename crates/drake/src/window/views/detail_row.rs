@@ -625,6 +625,19 @@ impl DetailRow {
         Some(layout.pixel_size().0.saturating_add(chrome))
     }
 
+    /// Whether the drawn text of column `key` is ellipsized; `None` before
+    /// the row drew it.
+    #[cfg(feature = "test-hooks")]
+    pub fn text_cut(&self, key: &str) -> Option<bool> {
+        self.imp()
+            .texts
+            .borrow()
+            .iter()
+            .flatten()
+            .find(|(_, k, _)| *k == key)
+            .map(|(layout, _, _)| layout.is_ellipsized())
+    }
+
     pub fn row_path(&self) -> Option<PathBuf> {
         self.imp()
             .entry

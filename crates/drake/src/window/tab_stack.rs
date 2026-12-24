@@ -620,6 +620,10 @@ impl DrakeWindow {
                     if let Some(sort) = sort {
                         sort.resort();
                     }
+                    // The columns were fitted to the texts before the links
+                    // resolved; a link's Type is now its arrow and target type.
+                    tracing::debug!("detail widths: refit, links resolved (Type, Size)");
+                    win.autofit_detail_columns();
                 });
             }),
         );

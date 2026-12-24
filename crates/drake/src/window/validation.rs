@@ -318,6 +318,7 @@ impl DrakeWindow {
                     json!(crate::config::get().recursive.max_entries);
                 let mut links = serde_json::Map::new();
                 let mut link_cells = serde_json::Map::new();
+                let mut type_cut = serde_json::Map::new();
                 for i in 0..super::saturating_u32(model.row_count().min(100_000)) {
                     let Some(e) = model.entry_at(i) else { continue };
                     if e.link_kind() != crate::model::file_entry::LinkKind::No && links.len() < 200
@@ -330,10 +331,24 @@ impl DrakeWindow {
                             e.path().display().to_string(),
                             json!([e.type_text(), e.size_text()]),
                         );
+                        // Whether the shown row cuts its Type text (None: no row).
+                        let cut = self
+                            .imp()
+                            .tab()
+                            .detail_view
+                            .borrow()
+                            .as_ref()
+                            .and_then(|dv| dv.row_widget(&e.path()))
+                            .and_then(|row| {
+                                row.downcast::<super::views::detail_row::DetailRow>().ok()
+                            })
+                            .and_then(|row| row.text_cut("type"));
+                        type_cut.insert(e.path().display().to_string(), json!(cut));
                     }
                 }
                 state["links"] = serde_json::Value::Object(links);
                 state["link_cells"] = serde_json::Value::Object(link_cells);
+                state["link_type_cut"] = serde_json::Value::Object(type_cut);
                 // Shown rows out of ascending size order, over the whole
                 // list (`sorted_paths` shows only its start).
                 state["size_order_breaks"] =

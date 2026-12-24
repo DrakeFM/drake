@@ -2637,6 +2637,10 @@ fn check_symlink_rows(b: &mut Bindings) -> Result<()> {
     symlink(root.join("f.png"), root.join("link-file"))?;
     symlink(root.join("missing"), root.join("link-broken"))?;
     symlink(root.join("link-file"), root.join("link-link"))?;
+    fs::write(root.join("sheet.xlsx"), b"PK\x03\x04")?;
+    fs::write(root.join("deck.odp"), b"PK\x03\x04")?;
+    symlink(root.join("sheet.xlsx"), root.join("link-sheet"))?;
+    symlink(root.join("deck.odp"), root.join("link-deck"))?;
     let many = b.run.root.join("many-links");
     fs::create_dir(&many)?;
     for i in 0..2000 {
@@ -2654,7 +2658,8 @@ fn check_symlink_rows(b: &mut Bindings) -> Result<()> {
     b.run.goto(&root)?;
     b.focus_file_view()?;
     ensure_detail(b)?;
-    let want = json!({"link-dir": "Dir", "link-file": "File", "link-broken": "Broken", "link-link": "File"});
+    let want = json!({"link-dir": "Dir", "link-file": "File", "link-broken": "Broken", "link-link": "File",
+                      "link-sheet": "File", "link-deck": "File"});
     b.settle_for("links resolved", secs(15), |b| {
         Ok(by_name(b, "links")? == want)
     })?;
@@ -2664,10 +2669,39 @@ fn check_symlink_rows(b: &mut Bindings) -> Result<()> {
         "link-file": ["→ PNG image", "2.9 KiB"],
         "link-broken": ["Broken link", "—"],
         "link-link": ["→ PNG image", "2.9 KiB"],
+        "link-sheet": ["→ Excel spreadsheet", "4 B"],
+        "link-deck": ["→ ODF presentation", "4 B"],
     });
     b.settle_for("link cells describe the targets", secs(10), |b| {
         Ok(by_name(b, "link_cells")? == want_cells)
     })?;
+    // The Type column fits a link's arrow and target type as it fits a plain
+    // type: the columns are fitted again once the links resolved.
+    b.run.set_window_size(1400, 420)?;
+    pause(1.0);
+    let cut = by_name(b, "link_type_cut")?;
+    b.run.record("link-type-cut", json!({"cut": cut}))?;
+    b.settle_for("no link's Type is cut at 1400 px", secs(10), |b| {
+        let cut = by_name(b, "link_type_cut")?;
+        Ok(cut
+            .as_object()
+            .is_some_and(|c| c.len() == 6 && c.values().all(|v| v == false)))
+    })?;
+    let themes = b.run.root.join("config/drake/themes");
+    fs::create_dir_all(&themes)?;
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../drake/themes");
+    for preset in ["nord", "gruvbox-light"] {
+        fs::copy(
+            source.join(format!("{preset}.toml")),
+            themes.join(format!("{preset}.toml")),
+        )?;
+        b.write_config(&format!("[theme]\npreset = \"{preset}\"\n"))?;
+        pause(1.5);
+        b.run
+            .screenshot_sized(&format!("symlink-types-{preset}"), 1400, 420)?;
+    }
+    b.write_config("")?;
+    pause(1.0);
     // The folders' tier follows by one coalesced re-sort (RESORT_GAP).
     b.settle_for("the folder link sorts with the folders", secs(10), |b| {
         Ok(sorted(head(b, 2)?) == ["link-dir", "real"])
