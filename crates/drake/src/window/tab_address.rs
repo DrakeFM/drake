@@ -4,14 +4,19 @@
 //!
 //! `focus_file` and `set_selection` from outside change what the window
 //! shows, the tab's cursor and marks, and then the core's mirror of them.
+//!
+//! `show_tab` and `open_tab` from outside show a tab or open one, in the
+//! pane they name, under the same rules as the keys.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gtk4::prelude::{ListModelExt, SelectionModelExt};
+use gtk4::glib;
+use gtk4::prelude::{ListModelExt, ObjectExt, SelectionModelExt};
 use gtk4::subclass::prelude::ObjectSubclassIsExt;
 
 use super::pane::{PaneRole, Place, Tab};
+use super::split::SecondaryShown;
 use super::DrakeWindow;
 use crate::core::state::{PaneRole as WireRole, PaneView, TabInfo};
 use crate::core::{Command, CommandResult};
@@ -21,6 +26,13 @@ fn wire_role(role: PaneRole) -> WireRole {
     match role {
         PaneRole::Primary => WireRole::Primary,
         PaneRole::Secondary => WireRole::Secondary,
+    }
+}
+
+fn local_role(role: WireRole) -> PaneRole {
+    match role {
+        WireRole::Primary => PaneRole::Primary,
+        WireRole::Secondary => PaneRole::Secondary,
     }
 }
 
@@ -135,6 +147,164 @@ impl DrakeWindow {
             paths: self.selected_paths(),
             tab: None,
         })
+    }
+
+    /// Whether a dialog or a menu is open and holds keyboard focus: a
+    /// command from outside that would move focus or change the tabs
+    /// behind it is refused.
+    fn popup_holds_focus(&self) -> bool {
+        self.popup_open() || self.focus_in_popover()
+    }
+
+    /// `show_tab` from outside: the named tab becomes the active tab of the
+    /// pane that holds it, and that pane the focused pane with keyboard
+    /// focus in its file list. A tab that is not open fails, and so does
+    /// the command while a dialog or menu is open: it would take focus out
+    /// of it.
+    pub(crate) fn adapter_show_tab(&self, id: u64) -> CommandResult {
+        if self.popup_holds_focus() {
+            tracing::debug!(tab = id, "tab: show_tab refused, a dialog or menu is open");
+            return CommandResult::error(strings::msg_blocked_by_popup("show_tab"));
+        }
+        let tab = match self.addressed_tab(id) {
+            Ok(tab) => tab,
+            Err(refused) => return CommandResult::error(refused),
+        };
+        let Some(pane) = self.imp().panes.borrow().pane_of(&tab) else {
+            tracing::warn!(
+                tab = id,
+                "tab: an open tab sits in no pane; show_tab refused"
+            );
+            return CommandResult::error(strings::msg_tab_unknown(id));
+        };
+        self.show_tab(&tab);
+        self.focus_pane(pane.role);
+        let focused = self.imp().panes.borrow().focused_role();
+        if !Rc::ptr_eq(&pane.active(), &tab) || focused != pane.role {
+            tracing::warn!(
+                tab = id,
+                pane = ?pane.role,
+                active = pane.active().id.raw(),
+                focused = ?focused,
+                "tab: show_tab left another tab shown or another pane focused"
+            );
+        }
+        tracing::debug!(tab = id, pane = ?pane.role, "tab: shown and focused by show_tab over the window socket");
+        CommandResult::Ok
+    }
+
+    /// `open_tab` from outside: once a probe off the main loop says `path`
+    /// is a readable folder, it opens in a new tab of `pane` (by default the
+    /// pane focused now) and the reply carries the tab's id. Refused for a
+    /// relative path, for anything but a readable folder and while a dialog
+    /// or menu is open, when the command arrives and when the probe lands.
+    pub(crate) fn adapter_open_tab(
+        &self,
+        path: PathBuf,
+        pane: Option<WireRole>,
+        activate: bool,
+        reply: tokio::sync::oneshot::Sender<CommandResult>,
+    ) {
+        if self.popup_holds_focus() {
+            tracing::debug!(path = %path.display(), "tab: open_tab refused, a dialog or menu is open");
+            let _ = reply.send(CommandResult::error(strings::msg_blocked_by_popup(
+                "open_tab",
+            )));
+            return;
+        }
+        if !path.is_absolute() {
+            tracing::debug!(path = %path.display(), "tab: open_tab refused, the path is relative");
+            let _ = reply.send(CommandResult::error(strings::msg_open_tab_relative(&path)));
+            return;
+        }
+        let role = pane.map_or_else(|| self.imp().panes.borrow().focused_role(), local_role);
+        tracing::debug!(path = %path.display(), pane = ?role, named = pane.is_some(), activate,
+            "tab: open_tab requested, probing the folder");
+        let (tx, rx) = async_channel::bounded::<crate::core::path::Probe>(1);
+        {
+            let path = path.clone();
+            self.submit_effect(
+                crate::core::effect::Priority::Interactive,
+                crate::core::effect::EffectKind::Navigating,
+                Some(crate::model::stat_helper::probe_deadline()),
+                strings::msg_loading_path(&path),
+                async move {
+                    let probe = crate::model::stat_helper::probe_via_helper(&path).await;
+                    let _ = tx.send(probe).await;
+                    crate::core::effect::EffectState::Done(crate::core::effect::EffectOutcome::Unit)
+                },
+            );
+        }
+        let win = self.downgrade();
+        glib::spawn_future_local(async move {
+            let probe = rx
+                .recv()
+                .await
+                .unwrap_or(crate::core::path::Probe::HelperGone);
+            let Some(win) = win.upgrade().filter(|w| !w.imp().closed.get()) else {
+                let _ = reply.send(CommandResult::error("window closed"));
+                return;
+            };
+            let result = match crate::navigation::classify_navigate(&path, probe) {
+                Err(message) => {
+                    tracing::debug!(path = %path.display(), ?probe, "tab: open_tab refused by the probe");
+                    Err(message)
+                }
+                Ok(_) if win.popup_holds_focus() => {
+                    tracing::debug!(path = %path.display(), "tab: open_tab refused, a dialog or menu opened meanwhile");
+                    Err(strings::msg_blocked_by_popup("open_tab"))
+                }
+                Ok(folder) => win.open_tab_in(role, folder, activate),
+            };
+            let _ = reply.send(match result {
+                Ok(id) => CommandResult::TabId { id },
+                Err(message) => CommandResult::error(message),
+            });
+        });
+    }
+
+    /// Opens `folder` in a new tab right of the active tab of the pane of
+    /// `role`. A hidden secondary is shown first, decided as for `Ctrl+P`;
+    /// without tabs coming back with it, the new tab is its only tab. With
+    /// `activate` the tab becomes its pane's active tab and that pane the
+    /// focused pane; otherwise keyboard focus stays.
+    fn open_tab_in(&self, role: PaneRole, folder: PathBuf, activate: bool) -> Result<u64, String> {
+        let shown = self.imp().panes.borrow().get(role);
+        let pane = if let Some(pane) = shown {
+            pane
+        } else {
+            if !self.make_room_for_secondary("open_tab") {
+                tracing::debug!(folder = %folder.display(), "tab: open_tab refused, two panes do not fit");
+                return Err(strings::MSG_TOO_NARROW_FOR_TWO_PANES.to_string());
+            }
+            self.imp().secondary_folded.set(false);
+            match self.show_secondary_with(folder.clone(), activate) {
+                SecondaryShown::Refused => {
+                    return Err(strings::MSG_SECONDARY_WOULD_EMPTY_PRIMARY.to_string());
+                }
+                SecondaryShown::Fresh(tab) => {
+                    tracing::debug!(tab = tab.id.raw(), folder = %folder.display(), activate,
+                        "tab: open_tab showed the secondary with the new tab");
+                    return Ok(tab.id.raw());
+                }
+                SecondaryShown::Returned => {}
+            }
+            let Some(pane) = self.imp().panes.borrow().get(role) else {
+                tracing::warn!(pane = ?role, "tab: the secondary was shown, yet it is not there");
+                return Err(strings::MSG_SECONDARY_WOULD_EMPTY_PRIMARY.to_string());
+            };
+            pane
+        };
+        let tab = Tab::new();
+        tab.home.set(pane.role);
+        let at = pane.active_index() + 1;
+        let tab = self.open_tab_at(&pane, at, tab, folder, None, activate);
+        if activate {
+            self.focus_pane(pane.role);
+        }
+        tracing::debug!(tab = tab.id.raw(), pane = ?pane.role, at, activate,
+            "tab: opened by open_tab over the window socket");
+        Ok(tab.id.raw())
     }
 
     /// The open tab of this window that `id` names; otherwise the message

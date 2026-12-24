@@ -9,6 +9,7 @@
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use super::pane::{Pane, PaneRole, Panes, Place, Tab};
@@ -23,6 +24,16 @@ pub(super) enum FocusAfter {
     Keep,
     /// It lands in this pane's file list.
     Pane(PaneRole),
+}
+
+/// How [`DrakeWindow::show_secondary_with`] showed the secondary.
+pub(super) enum SecondaryShown {
+    /// It stays hidden: moving its tabs back would leave the primary empty.
+    Refused,
+    /// The tabs whose home it is came back with it.
+    Returned,
+    /// No tab waited for it; it opened with this new tab.
+    Fresh(Rc<Tab>),
 }
 
 /// The region name of each pane, as the focus ring and the region-focus
@@ -731,30 +742,35 @@ impl DrakeWindow {
             self.unsplit();
             return;
         }
-        // The explicit action wins: decided on the widths before anything
-        // changes, so nothing shows that a fold would take away again.
+        if self.make_room_for_secondary("Ctrl+P") {
+            self.split(true, true);
+        } else {
+            self.show_status_message(strings::MSG_TOO_NARROW_FOR_TWO_PANES, tracing::Level::INFO);
+        }
+    }
+
+    /// Before an explicit show of the secondary: decided on the widths
+    /// before anything changes, so nothing shows that a fold would take
+    /// away again. The explicit action wins, so the preview folds first
+    /// when both panes need its room. False, and nothing changed, when two
+    /// panes do not fit even without the preview.
+    pub(super) fn make_room_for_secondary(&self, why: &'static str) -> bool {
         let plan = self.fold_widths().map(|w| (w, super::fold::plan_split(w)));
         tracing::debug!(
             ?plan,
+            why,
             folded = self.imp().secondary_folded.get(),
-            "pane: Ctrl+P plans the split"
+            "pane: showing the secondary planned"
         );
         match plan.map(|(_, p)| p) {
-            Some(super::fold::SplitPlan::TooNarrow) => {
-                self.show_status_message(
-                    strings::MSG_TOO_NARROW_FOR_TWO_PANES,
-                    tracing::Level::INFO,
-                );
-            }
+            Some(super::fold::SplitPlan::TooNarrow) => false,
             Some(super::fold::SplitPlan::FoldPreviewFirst) => {
                 self.toggle_preview();
                 self.imp().preview_folded.set(true);
                 self.note_fold("fold-preview");
-                self.split(true, true);
+                true
             }
-            Some(super::fold::SplitPlan::Show) | None => {
-                self.split(true, true);
-            }
+            Some(super::fold::SplitPlan::Show) | None => true,
         }
     }
 
@@ -815,6 +831,17 @@ impl DrakeWindow {
         let Some(folder) = self.tab_folder(&self.imp().shown_tab()) else {
             return false;
         };
+        !matches!(
+            self.show_secondary_with(folder, take_focus),
+            SecondaryShown::Refused
+        )
+    }
+
+    /// Shows the secondary with the tabs whose home it is; without any, it
+    /// opens with one new tab on `folder`. With `take_focus` it becomes the
+    /// focused pane and takes keyboard focus; otherwise both stay where they
+    /// are.
+    pub(super) fn show_secondary_with(&self, folder: PathBuf, take_focus: bool) -> SecondaryShown {
         let fresh = Tab::new();
         fresh.home.set(PaneRole::Secondary);
         self.core()
@@ -856,20 +883,26 @@ impl DrakeWindow {
         }
         if !shown {
             tracing::debug!("pane: split refused, the primary would run empty");
+            return SecondaryShown::Refused;
         }
-        shown
+        if used.get() {
+            SecondaryShown::Fresh(fresh)
+        } else {
+            SecondaryShown::Returned
+        }
     }
 
-    /// After the secondary came back without taking focus: keyboard focus
-    /// that a returning tab's widgets carried into the secondary goes back
-    /// to the focused pane's file list, so focus stays in the region it
-    /// was in. The focused pane is checked to have stayed.
+    /// After the secondary was shown without taking focus (it came back
+    /// after a fold, or a background tab opened in it): keyboard focus that
+    /// a returning tab's widgets carried into the secondary goes back to the
+    /// focused pane's file list, so focus stays in the region it was in.
+    /// The focused pane is checked to have stayed.
     fn keep_focus_out_of_the_secondary(&self) {
         let focused = self.imp().panes.borrow().focused_role();
         if focused != PaneRole::Primary {
             tracing::warn!(
                 pane = ?focused,
-                "pane: the secondary came back without focus, yet it is the focused pane"
+                "pane: the secondary was shown without focus, yet it is the focused pane"
             );
         }
         if self.focus_inside(self.imp().secondary_root.borrow().as_ref()) {
@@ -881,7 +914,7 @@ impl DrakeWindow {
         } else {
             tracing::debug!(
                 pane = ?focused,
-                "pane: the secondary came back, keyboard focus stays where it was"
+                "pane: the secondary was shown, keyboard focus stays where it was"
             );
         }
     }

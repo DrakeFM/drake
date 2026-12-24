@@ -2381,3 +2381,186 @@ fn split_tabs_addressed_over_the_window_socket() {
         b.run.record("split-address", json!({"snapshot": s}))
     });
 }
+
+/// `show_tab` and `open_tab` over the window socket: a tab shown by id
+/// becomes its pane's active tab and the pane takes focus; an unknown or
+/// closed id fails. A folder opens in a background tab right of the active
+/// tab, or in a hidden secondary, which is shown and focused as by
+/// `Ctrl+P`, with the tabs whose home it is; a background tab for the
+/// secondary leaves focus in the primary. A relative path, a file, an open
+/// menu and a window too narrow for two panes are refused.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_show_tab_and_open_tab_over_the_window_socket() {
+    session("split_show_open", "shallow", |b| {
+        let a = b.run.a.clone();
+        let dest = b.run.dest.clone();
+        b.run.goto(&a)?;
+        b.focus_file_view()?;
+        chord(&["ctrl"], "t")?;
+        b.settle("two tabs", |b| Ok(ids(&panes(b)?, "primary").len() == 2))?;
+        let p = panes(b)?;
+        let (first, second) = (ids(&p, "primary")[0], ids(&p, "primary")[1]);
+        require(
+            active_id(&p, "primary") == Some(second),
+            "the new tab shows",
+        )?;
+        let window = b.run.window_id()?;
+
+        let reply = b
+            .run
+            .command("show_tab", json!({"window_id": window, "tab": first}))?;
+        require(reply["result"] == "ok", format!("show_tab: {reply}"))?;
+        b.settle("the named tab shows and its pane has focus", |b| {
+            let p = panes(b)?;
+            Ok(active_id(&p, "primary") == Some(first)
+                && p["focused"] == "Primary"
+                && b.key("focus_region")? == "file-view")
+        })?;
+        refused(
+            &b.run
+                .command("show_tab", json!({"window_id": window, "tab": 999_999}))?,
+            "this window has no tab 999999",
+        )?;
+
+        let reply = b.run.command(
+            "open_tab",
+            json!({"window_id": window, "path": text(&dest), "activate": false}),
+        )?;
+        require(reply["result"] == "tab_id", format!("open_tab: {reply}"))?;
+        let background = reply["id"].as_u64().unwrap_or_default();
+        b.settle(
+            "a background tab right of the active tab lists the folder",
+            |b| {
+                let p = panes(b)?;
+                Ok(ids(&p, "primary") == vec![first, background, second]
+                    && p["primary"]["tabs"][1]["path"] == text(&dest).as_str()
+                    && active_id(&p, "primary") == Some(first))
+            },
+        )?;
+        refused(
+            &b.run.command(
+                "open_tab",
+                json!({"window_id": window, "path": "relative/folder"}),
+            )?,
+            "relative/folder is a relative path; open_tab needs an absolute one",
+        )?;
+        let file = a.join("file with spaces.txt");
+        let reply = b.run.command(
+            "open_tab",
+            json!({"window_id": window, "path": text(&file)}),
+        )?;
+        require(
+            reply["result"] == "error"
+                && reply["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("is a file")),
+            format!("a file opens no tab: {reply}"),
+        )?;
+        require(
+            ids(&panes(b)?, "primary").len() == 3,
+            "the refusals opened nothing",
+        )?;
+
+        let reply = b.run.command(
+            "open_tab",
+            json!({"window_id": window, "path": text(&dest), "pane": "secondary"}),
+        )?;
+        require(reply["result"] == "tab_id", format!("open_tab: {reply}"))?;
+        let opened = reply["id"].as_u64().unwrap_or_default();
+        b.settle("the secondary shows with the new tab and has focus", |b| {
+            let p = panes(b)?;
+            Ok(truthy(&p["split"])
+                && ids(&p, "secondary") == vec![opened]
+                && p["secondary"]["tabs"][0]["home"] == "Secondary"
+                && p["focused"] == "Secondary"
+                && b.key("focus_region")? == "file-view-secondary")
+        })?;
+
+        let reply = b
+            .run
+            .command("show_tab", json!({"window_id": window, "tab": first}))?;
+        require(reply["result"] == "ok", format!("show_tab: {reply}"))?;
+        b.settle("focus back in the primary", |b| {
+            Ok(focused(b)? == "Primary" && b.key("focus_region")? == "file-view")
+        })?;
+        let reply = b.run.command(
+            "open_tab",
+            json!({"window_id": window, "path": text(&a), "pane": "secondary", "activate": false}),
+        )?;
+        require(reply["result"] == "tab_id", format!("open_tab: {reply}"))?;
+        let quiet = reply["id"].as_u64().unwrap_or_default();
+        b.settle("a background tab in the secondary", |b| {
+            let p = panes(b)?;
+            Ok(ids(&p, "secondary") == vec![opened, quiet]
+                && active_id(&p, "secondary") == Some(opened))
+        })?;
+        pause(0.5);
+        require(
+            focused(b)? == "Primary" && b.key("focus_region")? == "file-view",
+            "a background tab leaves focus in the primary",
+        )?;
+
+        let reply = b.run.command(
+            "action",
+            json!({"window_id": window, "action": "tab.close", "tab": second}),
+        )?;
+        require(reply["result"] == "ok", format!("tab.close by id: {reply}"))?;
+        b.settle("the tab closes", |b| {
+            Ok(!ids(&panes(b)?, "primary").contains(&second))
+        })?;
+        refused(
+            &b.run
+                .command("show_tab", json!({"window_id": window, "tab": second}))?,
+            &format!("tab {second} is closed"),
+        )?;
+
+        chord(&["shift"], "F10")?;
+        b.settle("a context menu is open", |b| Ok(b.key("scope")? == "menu"))?;
+        refused(
+            &b.run
+                .command("show_tab", json!({"window_id": window, "tab": opened}))?,
+            "'show_tab' not run: a dialog or menu is open in that window",
+        )?;
+        tap("Escape")?;
+        b.settle("the menu closed", |b| Ok(b.key("scope")? != "menu"))?;
+
+        chord(&["ctrl"], "p")?;
+        b.settle("Ctrl+P from the primary hides the secondary", |b| {
+            Ok(!split(b)?)
+        })?;
+        let reply = b.run.command(
+            "open_tab",
+            json!({"window_id": window, "path": text(&dest), "pane": "secondary"}),
+        )?;
+        require(reply["result"] == "tab_id", format!("open_tab: {reply}"))?;
+        let returned = reply["id"].as_u64().unwrap_or_default();
+        b.settle(
+            "the secondary's tabs come back and the new tab joins them",
+            |b| {
+                let p = panes(b)?;
+                Ok(truthy(&p["split"])
+                    && ids(&p, "secondary") == vec![opened, returned, quiet]
+                    && active_id(&p, "secondary") == Some(returned)
+                    && p["focused"] == "Secondary")
+            },
+        )?;
+        chord(&["ctrl"], "p")?;
+        b.settle("Ctrl+P hides the secondary again", |b| Ok(!split(b)?))?;
+        b.run.set_window_size(900, 800)?;
+        pause(1.5);
+        refused(
+            &b.run.command(
+                "open_tab",
+                json!({"window_id": window, "path": text(&dest), "pane": "secondary"}),
+            )?,
+            "The window is too narrow for two panes",
+        )?;
+        let p = panes(b)?;
+        require(
+            !truthy(&p["split"]) && ids(&p, "primary").len() == 5,
+            format!("nothing opened or showed: {p}"),
+        )?;
+        b.run.record("split-show-open", json!({"panes": p}))
+    });
+}

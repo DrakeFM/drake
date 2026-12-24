@@ -249,6 +249,42 @@ struct SetViewParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct ShowTabParams {
+    /// The tab to show, by id (see `list_tabs`). A closed tab is an error.
+    tab: u64,
+    #[serde(default)]
+    window_id: Option<u32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct OpenTabParams {
+    /// The folder to open. A relative path is resolved in the folder of the
+    /// focused pane's active tab.
+    path: String,
+    /// `primary` or `secondary`; omitted: the focused pane. A hidden
+    /// secondary is shown first, as `Ctrl+P` would.
+    #[serde(default)]
+    pane: Option<String>,
+    /// Show the new tab and focus its pane (the default); `false` opens it
+    /// in the background.
+    #[serde(default)]
+    activate: Option<bool>,
+    #[serde(default)]
+    window_id: Option<u32>,
+}
+
+/// The pane an `open_tab` names.
+fn parse_pane(input: &str) -> Result<PaneRole, String> {
+    match input.trim().to_lowercase().as_str() {
+        "primary" => Ok(PaneRole::Primary),
+        "secondary" => Ok(PaneRole::Secondary),
+        other => Err(format!(
+            "unknown pane {other:?}; use 'primary' or 'secondary'"
+        )),
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct StateParams {
     #[serde(default)]
     window_id: Option<u32>,
@@ -349,6 +385,7 @@ fn format_result(r: &CommandResult) -> String {
         CommandResult::Ok => "ok".into(),
         CommandResult::JobStarted { id } => format!("job started id={id}"),
         CommandResult::WindowId { id } => format!("window id={id}"),
+        CommandResult::TabId { id } => format!("tab id={id}"),
         CommandResult::State { snapshot } => format_state(snapshot),
         CommandResult::Text { text } => text.clone(),
         CommandResult::Cancelled => "cancelled".into(),
@@ -531,6 +568,81 @@ impl DrakeServer {
         }
     }
 
+    /// Shows a tab by id in the pane that holds it and focuses that pane,
+    /// with keyboard focus in its file list. A closed or unknown tab is an
+    /// error, and so is a dialog open in the window.
+    #[tool]
+    async fn show_tab(&self, params: Parameters<ShowTabParams>) -> String {
+        let wid = match self.manager.window(params.0.window_id).await {
+            Ok(id) => id,
+            Err(e) => return format!("error: {e}"),
+        };
+        let tab = params.0.tab;
+        decision!("show_tab: tab {tab} of window {wid}");
+        match self
+            .run(Command::ShowTab {
+                window_id: wid,
+                tab,
+            })
+            .await
+        {
+            Ok(_) => format!("tab {tab} shown"),
+            Err(e) => {
+                decision!("show_tab: tab {tab} of window {wid} refused: {e}");
+                format!("error: {e}")
+            }
+        }
+    }
+
+    /// Opens a folder in a new tab, right of the active tab of `pane` (the
+    /// focused pane by default), and answers the new tab's id. A hidden
+    /// secondary is shown first as `Ctrl+P` would; a window too narrow for
+    /// two panes is an error. With `activate` (the default) the tab is shown
+    /// and its pane focused; `false` opens it in the background.
+    #[tool]
+    async fn open_tab(&self, params: Parameters<OpenTabParams>) -> String {
+        let pane = match params.0.pane.as_deref().map(parse_pane).transpose() {
+            Ok(pane) => pane,
+            Err(e) => {
+                decision!("open_tab: refused: {e}");
+                return format!("error: {e}");
+            }
+        };
+        let wid = match self.manager.window(params.0.window_id).await {
+            Ok(id) => id,
+            Err(e) => return format!("error: {e}"),
+        };
+        let (path, _) = match self.resolve(wid, None, &params.0.path).await {
+            Ok(p) => p,
+            Err(e) => return format!("error: {e}"),
+        };
+        let activate = params.0.activate.unwrap_or(true);
+        decision!(
+            "open_tab: {} in window {wid}, pane {}, activate {activate}",
+            path.display(),
+            pane.map_or("focused", role)
+        );
+        match self
+            .run(Command::OpenTab {
+                window_id: wid,
+                path: path.clone(),
+                pane,
+                activate,
+            })
+            .await
+        {
+            Ok(CommandResult::TabId { id }) => {
+                decision!("open_tab: window {wid} opened tab {id}");
+                format!("opened tab {id} at {}", path.display())
+            }
+            Ok(other) => format!("error: unexpected answer: {}", format_result(&other)),
+            Err(e) => {
+                decision!("open_tab: window {wid} refused: {e}");
+                format!("error: {e}")
+            }
+        }
+    }
+
     /// Undoes the window's newest finished operation; running operations are
     /// skipped, and one that started less than the job-row grace ago is
     /// waited for. Refused (error) while an undo or redo runs in the window,
@@ -646,8 +758,8 @@ impl DrakeServer {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_held_jobs, format_panes, format_state, held_cancel_reply, held_refusal,
-        parse_job_id, pick_window,
+        format_held_jobs, format_panes, format_result, format_state, held_cancel_reply,
+        held_refusal, parse_job_id, parse_pane, pick_window,
     };
     use drake_core::state::{PaneRole, PaneView, StateView, TabInfo};
     use std::path::PathBuf;
@@ -744,6 +856,37 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("[failed 7 s ago: no space left]"), "{text}");
+    }
+
+    #[test]
+    fn a_pane_is_primary_or_secondary() {
+        assert_eq!(parse_pane("primary"), Ok(PaneRole::Primary));
+        assert_eq!(parse_pane(" Secondary "), Ok(PaneRole::Secondary));
+        assert!(parse_pane("right").is_err(), "panes go by their role");
+        let message = parse_pane("middle").unwrap_err();
+        assert!(message.contains("'primary' or 'secondary'"), "{message}");
+    }
+
+    #[test]
+    fn open_tab_parameters_default_to_the_focused_pane_and_activate() {
+        let params: super::OpenTabParams =
+            rmcp::serde_json::from_str(r#"{"path":"/x"}"#).expect("parameters");
+        assert!(params.pane.is_none() && params.activate.is_none() && params.window_id.is_none());
+        let params: super::ShowTabParams =
+            rmcp::serde_json::from_str(r#"{"tab":4,"window_id":2}"#).expect("parameters");
+        assert_eq!((params.tab, params.window_id), (4, Some(2)));
+        assert!(
+            rmcp::serde_json::from_str::<super::ShowTabParams>(r#"{"window_id":2}"#).is_err(),
+            "show_tab needs its tab"
+        );
+    }
+
+    #[test]
+    fn an_opened_tab_reports_its_id() {
+        assert_eq!(
+            format_result(&drake_core::command::CommandResult::TabId { id: 7 }),
+            "tab id=7"
+        );
     }
 
     #[test]

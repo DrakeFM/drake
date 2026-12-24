@@ -242,6 +242,26 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tab: Option<u64>,
     },
+    /// Makes `tab` the active tab of the pane that holds it and that pane
+    /// the focused pane, with keyboard focus in its file list. A tab that
+    /// is not open fails the command.
+    ShowTab {
+        window_id: u32,
+        tab: u64,
+    },
+    /// Opens the folder `path` (absolute) in a new tab right of the active
+    /// tab of `pane`, by default the focused pane, showing a hidden
+    /// secondary first as `Ctrl+P` would. With `activate` the tab becomes
+    /// its pane's active tab and that pane the focused pane. Answers
+    /// [`CommandResult::TabId`].
+    OpenTab {
+        window_id: u32,
+        path: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pane: Option<crate::state::PaneRole>,
+        #[serde(default = "activate_by_default")]
+        activate: bool,
+    },
     UndoHistory {
         window_id: u32,
     },
@@ -273,6 +293,8 @@ impl Command {
             | Self::Undo { window_id, .. }
             | Self::Redo { window_id, .. }
             | Self::Snapshot { window_id, .. }
+            | Self::ShowTab { window_id, .. }
+            | Self::OpenTab { window_id, .. }
             | Self::UndoHistory { window_id, .. }
             | Self::EditLink { window_id, .. }
             | Self::CloseWindow { window_id }
@@ -304,6 +326,7 @@ impl Command {
             | Self::Refresh { tab, .. }
             | Self::Action { tab, .. }
             | Self::Snapshot { tab, .. } => *tab,
+            Self::ShowTab { tab, .. } => Some(*tab),
             _ => None,
         }
     }
@@ -334,6 +357,8 @@ impl Command {
             | Self::Undo { window_id, .. }
             | Self::Redo { window_id, .. }
             | Self::Snapshot { window_id, .. }
+            | Self::ShowTab { window_id, .. }
+            | Self::OpenTab { window_id, .. }
             | Self::UndoHistory { window_id, .. }
             | Self::EditLink { window_id, .. }
             | Self::CloseWindow { window_id }
@@ -354,17 +379,35 @@ impl Command {
     }
 }
 
+fn activate_by_default() -> bool {
+    true
+}
+
 /// Internally tagged enums require struct variants.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum CommandResult {
     Ok,
-    JobStarted { id: Uuid },
-    WindowId { id: u32 },
-    State { snapshot: crate::state::StateView },
-    Text { text: String },
+    JobStarted {
+        id: Uuid,
+    },
+    WindowId {
+        id: u32,
+    },
+    /// The id of a tab the command opened.
+    TabId {
+        id: u64,
+    },
+    State {
+        snapshot: crate::state::StateView,
+    },
+    Text {
+        text: String,
+    },
     Cancelled,
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 impl CommandResult {
@@ -451,6 +494,56 @@ mod tests {
                 "{json} parsed"
             );
         }
+    }
+
+    #[test]
+    fn show_tab_needs_its_tab_and_open_tab_its_folder() {
+        for json in [
+            r#"{"op":"show_tab","window_id":2}"#,
+            r#"{"op":"show_tab","window_id":2,"tab":null}"#,
+            r#"{"op":"open_tab","window_id":2}"#,
+            r#"{"op":"open_tab","window_id":2,"path":"/x","pane":"left"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Command>(json).is_err(),
+                "{json} parsed"
+            );
+        }
+        let mut show: Command =
+            serde_json::from_str(r#"{"op":"show_tab","window_id":2,"tab":17}"#).unwrap();
+        show.set_window_id(5);
+        assert_eq!((show.window_id(), show.tab()), (Some(5), Some(17)));
+        let open: Command =
+            serde_json::from_str(r#"{"op":"open_tab","window_id":2,"path":"/x"}"#).unwrap();
+        assert!(
+            matches!(
+                open,
+                Command::OpenTab {
+                    pane: None,
+                    activate: true,
+                    ..
+                }
+            ),
+            "{open:?}"
+        );
+        assert_eq!(open.tab(), None, "open_tab names a pane, not a tab");
+        let open: Command = serde_json::from_str(
+            r#"{"op":"open_tab","window_id":2,"path":"/x","pane":"secondary","activate":false}"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                open,
+                Command::OpenTab {
+                    pane: Some(crate::state::PaneRole::Secondary),
+                    activate: false,
+                    ..
+                }
+            ),
+            "{open:?}"
+        );
+        let opened = serde_json::to_string(&CommandResult::TabId { id: 9 }).unwrap();
+        assert_eq!(opened, r#"{"result":"tab_id","id":9}"#);
     }
 
     #[test]

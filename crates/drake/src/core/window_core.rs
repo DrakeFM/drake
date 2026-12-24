@@ -296,6 +296,9 @@ pub fn dispatch(core: &Rc<RefCell<WindowCore>>, cmd: Command) -> CommandResult {
         Command::Navigate { .. } => {
             CommandResult::error("navigation requires the asynchronous window dispatcher")
         }
+        Command::ShowTab { .. } | Command::OpenTab { .. } => {
+            CommandResult::error("tab commands require the window, not its core")
+        }
         Command::Refresh { .. } => refresh(core),
         Command::SetView { kind, .. } => set_view(core, kind),
         Command::SetFlatView { on, .. } => set_flat_view(core, on),

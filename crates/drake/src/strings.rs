@@ -8,6 +8,19 @@ pub use crate::ops::messages::{
 
 pub const PATH_PICKER_FILTER: &str = "filter folders…";
 pub const MSG_TOO_NARROW_FOR_TWO_PANES: &str = "The window is too narrow for two panes";
+pub const MSG_SECONDARY_WOULD_EMPTY_PRIMARY: &str =
+    "The secondary pane stays hidden: showing it would leave the primary without a tab";
+
+pub fn msg_blocked_by_popup(command: &str) -> String {
+    format!("'{command}' not run: a dialog or menu is open in that window")
+}
+
+pub fn msg_open_tab_relative(path: &std::path::Path) -> String {
+    format!(
+        "{} is a relative path; open_tab needs an absolute one",
+        path.display()
+    )
+}
 
 pub const LBL_MENU_OPEN: &str = "Open";
 pub const LBL_MENU_OPEN_WITH: &str = "Open with";

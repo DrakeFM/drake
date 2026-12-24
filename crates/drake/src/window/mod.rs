@@ -1229,6 +1229,16 @@ impl DrakeWindow {
                     Command::FocusFile { path, tab, .. } => {
                         win.on_addressed_tab(tab, || win.adapter_focus_file(&path))
                     }
+                    Command::ShowTab { tab, .. } => win.adapter_show_tab(tab),
+                    Command::OpenTab {
+                        path,
+                        pane,
+                        activate,
+                        ..
+                    } => {
+                        win.adapter_open_tab(path, pane, activate, reply);
+                        continue;
+                    }
                     Command::SetSelection { paths, tab, .. } => {
                         win.on_addressed_tab(tab, || win.adapter_set_selection(&paths))
                     }

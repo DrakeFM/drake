@@ -922,6 +922,70 @@ mod tests {
     }
 
     #[test]
+    fn show_tab_and_open_tab_reach_the_window_with_their_tab_and_pane() {
+        let dir = scratch("tab-commands");
+        let state = DaemonState::new();
+        let sock = dir.join("w.sock");
+        let server = fake_window(&sock, 7, dir.to_path_buf());
+        let public = block(state.register(10, 7, sock, None));
+        let line = format!(
+            r#"{{"protocol":{DAEMON_PROTOCOL},"cmd":"Cmd","command":{{"op":"show_tab","window_id":{public},"tab":9}}}}"#
+        );
+        let _ = block(reply_for(&line, &state, Vec::new()));
+        let got = server.join().expect("fake window").expect("a command");
+        assert!(
+            matches!(
+                got,
+                Command::ShowTab {
+                    window_id: 7,
+                    tab: 9
+                }
+            ),
+            "{got:?}"
+        );
+
+        let sock = dir.join("w2.sock");
+        let server = fake_window(&sock, 8, dir.to_path_buf());
+        let public = block(state.register(10, 8, sock, None));
+        let line = format!(
+            r#"{{"protocol":{DAEMON_PROTOCOL},"cmd":"Cmd","command":{{"op":"open_tab","window_id":{public},"path":"/x","pane":"secondary","activate":false}}}}"#
+        );
+        let _ = block(reply_for(&line, &state, Vec::new()));
+        let got = server.join().expect("fake window").expect("a command");
+        assert!(
+            matches!(
+                &got,
+                Command::OpenTab {
+                    window_id: 8,
+                    pane: Some(drake_core::state::PaneRole::Secondary),
+                    activate: false,
+                    path,
+                } if path == std::path::Path::new("/x")
+            ),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn a_client_of_the_previous_protocol_is_refused_before_its_tab_command() {
+        let state = DaemonState::new();
+        let line = format!(
+            r#"{{"protocol":{},"cmd":"Cmd","command":{{"op":"show_tab","window_id":1,"tab":9}}}}"#,
+            DAEMON_PROTOCOL - 1
+        );
+        let DaemonReply::Error { message } = block(reply_for(&line, &state, Vec::new())) else {
+            panic!("an old client's request was answered")
+        };
+        assert!(
+            message.contains(&format!(
+                "protocol mismatch: client speaks {}, draked speaks {DAEMON_PROTOCOL}",
+                DAEMON_PROTOCOL - 1
+            )),
+            "{message}"
+        );
+    }
+
+    #[test]
     fn open_waits_for_its_own_token() {
         let state = std::sync::Arc::new(DaemonState::new());
         let waiter = {
