@@ -1900,7 +1900,7 @@ impl DrakeWindow {
     /// ids, the active index, whether the strip shows and has focus, and how
     /// many closed tabs wait on the stack.
     #[cfg(feature = "test-hooks")]
-    pub(super) fn validation_tabs(&self) -> serde_json::Value {
+    pub(super) fn validation_tabs(&self, raw: &super::validation::RawPaths) -> serde_json::Value {
         let pane = self.imp().pane();
         let notebook = pane.notebook.borrow().clone();
         let tabs: Vec<_> = pane
@@ -1909,9 +1909,9 @@ impl DrakeWindow {
             .map(|t| {
                 serde_json::json!({
                     "id": t.id.raw(),
-                    "path": t.dir_model.current_path(),
+                    "path": raw.token(&t.dir_model.current_path()),
                     "title": t.strip_label.borrow().as_ref().map(|l| l.text().to_string()),
-                    "nav_history": t.nav_history.borrow().clone(),
+                    "nav_history": raw.tokens(&t.nav_history.borrow()),
                     "nav_pos": t.nav_pos.get(),
                     "view": format!("{:?}", t.current_view.get()),
                     "hidden": t.show_hidden.get(),

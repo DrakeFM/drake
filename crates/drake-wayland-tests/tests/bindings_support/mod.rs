@@ -53,10 +53,36 @@ pub(crate) fn on_path(program: &str) -> bool {
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
 }
 
-/// The file name of a path given as JSON text; empty for anything else.
+/// A path as the window reports it: text, or `{"bytes": [...]}` for a path
+/// that is not UTF-8; `None` for anything else.
+pub(crate) fn reported_path(path: &Value) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    if let Some(text) = path.as_str() {
+        return Some(PathBuf::from(text));
+    }
+    let bytes = path["bytes"]
+        .as_array()?
+        .iter()
+        .map(|b| b.as_u64().and_then(|b| u8::try_from(b).ok()))
+        .collect::<Option<Vec<u8>>>()?;
+    Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+}
+
+/// `path` as a request names it: text when it is UTF-8, else its bytes.
+pub(crate) fn path_request(path: &Path) -> Value {
+    use std::os::unix::ffi::OsStrExt;
+    path.to_str().map_or_else(
+        || json!({"bytes": path.as_os_str().as_bytes()}),
+        |text| json!(text),
+    )
+}
+
+/// The file name of a reported path ([`reported_path`]), lossy for one that
+/// is not UTF-8; empty for anything else.
 pub(crate) fn name_of(path: &Value) -> String {
-    path.as_str()
-        .and_then(|p| Path::new(p).file_name())
+    reported_path(path)
+        .as_deref()
+        .and_then(Path::file_name)
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
 }
 

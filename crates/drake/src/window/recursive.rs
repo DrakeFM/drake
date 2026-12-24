@@ -1384,7 +1384,10 @@ impl DrakeWindow {
     }
 
     #[cfg(feature = "test-hooks")]
-    pub(super) fn recursive_validation_state(&self) -> serde_json::Value {
+    pub(super) fn recursive_validation_state(
+        &self,
+        raw: &super::validation::RawPaths,
+    ) -> serde_json::Value {
         let tab = self.imp().tab();
         let st = tab.recursive.borrow();
         let status = st.run.as_ref().map(|r| r.session.status());
@@ -1406,7 +1409,7 @@ impl DrakeWindow {
                 .map(|(key, order)| format!("{key} {order:?}")),
             "held": st.held,
             "over": st.over.is_some(),
-            "root": st.origin.as_ref().map(|o| o.root.clone()),
+            "root": st.origin.as_ref().map(|o| raw.token(&o.root)),
             "line_steps": self.imp().tab().line_steps.borrow().iter().map(|s| match s {
                 super::search::LineStep::Entered { from } => from.display().to_string(),
                 super::search::LineStep::Recursive => "//".to_string(),
@@ -1418,7 +1421,7 @@ impl DrakeWindow {
             "folding": st.folding,
             "last_file_op": self.imp().last_file_op.borrow().clone(),
             "zoxide_note": status.as_ref().and_then(|s| s.zoxide.as_ref()).map(|n| format!("{n:?}")),
-            "marks": st.marks.as_ref().map(|m| m.iter().collect::<Vec<_>>()),
+            "marks": st.marks.as_ref().map(|m| m.iter().map(|p| raw.token(p)).collect::<Vec<_>>()),
         })
     }
 }

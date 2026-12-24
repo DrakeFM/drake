@@ -1111,9 +1111,15 @@ impl DrakeWindow {
                 }
                 if hit_view {
                     #[cfg(feature = "test-hooks")]
-                    self.imp().last_file_op.replace(Some(
-                        serde_json::json!({ "edit": edit, "changes": changes }),
-                    ));
+                    {
+                        // Serde refuses a path that is not UTF-8; the Debug form
+                        // keeps its bytes, escaped.
+                        let changes = serde_json::to_value(changes)
+                            .unwrap_or_else(|_| serde_json::json!(format!("{changes:?}")));
+                        self.imp().last_file_op.replace(Some(
+                            serde_json::json!({ "edit": edit, "changes": changes }),
+                        ));
+                    }
                     self.recursive_fold_enqueue(edit, changes.to_vec());
                 } else {
                     self.refresh();

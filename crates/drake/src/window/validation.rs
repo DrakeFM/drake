@@ -117,6 +117,7 @@ impl DrakeWindow {
             Some("inspect") => {
                 let core = self.core();
                 let c = core.borrow();
+                let raw = RawPaths::default();
                 let jobs: Vec<_> = c
                     .jobs
                     .iter()
@@ -150,7 +151,7 @@ impl DrakeWindow {
                 })}).collect();
                 let model = &self.imp().tab().dir_model;
                 let paths: Vec<_> = (0..model.n_items().min(200))
-                    .filter_map(|i| model.entry_at(i).map(|e| e.path()))
+                    .filter_map(|i| model.entry_at(i).map(|e| raw.token(&e.path())))
                     .collect();
                 let mut terminal = Vec::new();
                 while let Ok(event) = events.try_recv() {
@@ -199,8 +200,8 @@ impl DrakeWindow {
                 let mut state = json!({
                     "paint_count": paints.get(), "width": self.width(), "height": self.height(),
                     "mapped": self.is_mapped(), "title": self.title().map(|s| s.to_string()),
-                    "snapshot": c.snapshot(), "model_path": model.current_path(), "paths": paths,
-                    "nav_history": self.imp().tab().nav_history.borrow().clone(),
+                    "snapshot": raw.view(c.snapshot()), "model_path": raw.token(&model.current_path()), "paths": paths,
+                    "nav_history": raw.tokens(&self.imp().tab().nav_history.borrow()),
                     "history_depth": c.undo.len(), "history": c.undo.display().to_string(),
                     "jobs": jobs, "rows": rows, "gate": crate::ops::wayland_test::status()?,
                     "events": terminal,
@@ -237,7 +238,7 @@ impl DrakeWindow {
                         "focus_name": gtk4::prelude::GtkWindowExt::focus(self).map(|w| w.widget_name().to_string()),
                         "widget": format!("{:?}", self.focus_widget_class()),
                         "theater": theater,
-                        "cursor": self.focus_is_in_file_view().then(|| self.focused_path()).flatten(),
+                        "cursor": self.focus_is_in_file_view().then(|| self.focused_path()).flatten().map(|p| raw.token(&p)),
                         "cursor_placed": self.imp().tab().cursor_placed.get(),
                         "focus_visible": gtk4::prelude::GtkWindowExt::gets_focus_visible(self),
                         "renaming": self.editing_name_cell()
@@ -256,10 +257,10 @@ impl DrakeWindow {
                     .and_then(|w| w.downcast::<gtk4::Editable>().ok())
                     .map(|e| e.text().to_string()));
                 state["model_loaded"] = json!(model.is_loaded());
-                state["tabs"] = self.validation_tabs();
+                state["tabs"] = self.validation_tabs(&raw);
                 state["listings_held"] = json!(crate::ops::wayland_test::held_listings());
                 state["marks_gen"] = json!(self.imp().tab().marks_gen.get());
-                state["marked"] = json!(self.selected_paths());
+                state["marked"] = json!(raw.tokens(&self.selected_paths()));
                 state["keys"]["preview_handle"] = json!(preview_handle);
                 state["keys"]["file_list_mapped"] = json!(file_list_mapped);
                 state["keys"]["headers_focusable"] =
@@ -275,8 +276,12 @@ impl DrakeWindow {
                     .borrow()
                     .as_ref()
                     .map(|b| b.text().to_string()));
-                state["keys"]["preview_path"] =
-                    json!(self.imp().last_preview_path.borrow().clone());
+                state["keys"]["preview_path"] = json!(self
+                    .imp()
+                    .last_preview_path
+                    .borrow()
+                    .as_deref()
+                    .map(|p| raw.token(p)));
                 #[cfg(feature = "preview-rich")]
                 {
                     state["keys"]["preview_web"] = json!(self
@@ -293,8 +298,9 @@ impl DrakeWindow {
                         .map(super::preview::PreviewPanel::validation_toggles));
                 }
                 state["keys"]["sidebar_hidden"] = json!(self.imp().sidebar_hidden.get());
-                state["keys"]["shelf_item"] = json!(self.focused_shelf_item());
-                state["shelf"] = json!(self.core().borrow().shelf.clone());
+                state["keys"]["shelf_item"] =
+                    json!(self.focused_shelf_item().map(|p| raw.token(&p)));
+                state["shelf"] = json!(raw.tokens(&self.core().borrow().shelf));
                 state["config"]["min_file_view_px"] =
                     json!(crate::config::get().sidebar.min_file_view_px);
                 state["config"]["additive_bulk"] =
@@ -423,7 +429,8 @@ impl DrakeWindow {
                     .map(|l| l.text().to_string()));
                 state["keys"]["cursor_frame"] = json!(self.has_css_class("cursor-frame"));
                 state["keys"]["search"] = self.search_validation_state();
-                state["keys"]["recursive"] = self.recursive_validation_state();
+                state["keys"]["recursive"] = self.recursive_validation_state(&raw);
+                raw.restore(&mut state);
                 Ok(state)
             }
             Some("path" | "type") => {
@@ -640,8 +647,7 @@ impl DrakeWindow {
                 Ok(json!({"ok": true}))
             }
             Some("click") => {
-                let path =
-                    std::path::PathBuf::from(request["path"].as_str().ok_or("path missing")?);
+                let path = RawPaths::parse(&request["path"]).ok_or("path missing")?;
                 let mut mods = gtk4::gdk::ModifierType::empty();
                 if request["shift"].as_bool().unwrap_or(false) {
                     mods |= gtk4::gdk::ModifierType::SHIFT_MASK;
@@ -665,8 +671,7 @@ impl DrakeWindow {
                 Ok(json!({"ok": true}))
             }
             Some("row-in-view") => {
-                let path =
-                    std::path::PathBuf::from(request["path"].as_str().ok_or("path missing")?);
+                let path = RawPaths::parse(&request["path"]).ok_or("path missing")?;
                 let bounds = self.row_bounds_in_view(&path);
                 let inside = bounds.is_some();
                 let centre = bounds.map(|b| {
@@ -675,9 +680,17 @@ impl DrakeWindow {
                         f64::from(b.y() + b.height() / 2.0),
                     )
                 });
-                Ok(
-                    json!({"ok": true, "in_view": inside, "x": centre.map(|c| c.0), "y": centre.map(|c| c.1)}),
-                )
+                // The same point in window coordinates, for real pointer input.
+                let scroll = self.imp().tab().file_scroll.borrow().clone();
+                let window = centre.zip(scroll).and_then(|((x, y), scroll)| {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let point = gtk4::graphene::Point::new(x as f32, y as f32);
+                    scroll.compute_point(self, &point)
+                });
+                Ok(json!({
+                    "ok": true, "in_view": inside, "x": centre.map(|c| c.0), "y": centre.map(|c| c.1),
+                    "window_x": window.map(|p| p.x()), "window_y": window.map(|p| p.y()),
+                }))
             }
             Some("context-click") => {
                 let x = request["x"].as_f64().ok_or("x missing")?;
@@ -759,4 +772,124 @@ fn first_label(w: &gtk4::Widget) -> Option<String> {
         child = c.next_sibling();
     }
     None
+}
+
+/// Paths for the inspect reply, which is JSON: a UTF-8 path stays text, any
+/// other path is reported as `{"bytes": [...], "lossy": "..."}`, its exact
+/// bytes and a readable form. Serde refuses a path that is not UTF-8, so such
+/// a path first stands in as a token holding a NUL, which no path contains,
+/// and [`RawPaths::restore`] puts the bytes in its place.
+#[derive(Default)]
+pub(super) struct RawPaths {
+    raw: std::cell::RefCell<Vec<std::path::PathBuf>>,
+}
+
+const RAW_PATH_TOKEN: &str = "\0drake-raw-path:";
+
+impl RawPaths {
+    /// `path` itself when it is UTF-8, else its token.
+    pub(super) fn token(&self, path: &std::path::Path) -> std::path::PathBuf {
+        if path.to_str().is_some() {
+            return path.to_path_buf();
+        }
+        let mut raw = self.raw.borrow_mut();
+        let index = raw.len();
+        raw.push(path.to_path_buf());
+        std::path::PathBuf::from(format!("{RAW_PATH_TOKEN}{index}"))
+    }
+
+    pub(super) fn tokens(&self, paths: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+        paths.iter().map(|p| self.token(p)).collect()
+    }
+
+    /// The window's snapshot with every path through [`RawPaths::token`].
+    pub(super) fn view(
+        &self,
+        mut view: crate::core::state::StateView,
+    ) -> crate::core::state::StateView {
+        view.cwd = self.token(&view.cwd);
+        view.selection = self.tokens(&view.selection);
+        view.shelf = self.tokens(&view.shelf);
+        if let Some(clipboard) = view.clipboard.as_mut() {
+            clipboard.paths = self.tokens(&clipboard.paths);
+        }
+        for tab in view.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()) {
+            tab.cwd = self.token(&tab.cwd);
+        }
+        view
+    }
+
+    /// A path a request names: text, or `{"bytes": [...]}` as inspect reports
+    /// a path that is not UTF-8.
+    pub(super) fn parse(value: &Value) -> Option<std::path::PathBuf> {
+        use std::os::unix::ffi::OsStringExt;
+        if let Some(text) = value.as_str() {
+            return Some(text.into());
+        }
+        let bytes = value["bytes"]
+            .as_array()?
+            .iter()
+            .map(|b| b.as_u64().and_then(|b| u8::try_from(b).ok()))
+            .collect::<Option<Vec<u8>>>()?;
+        Some(std::ffi::OsString::from_vec(bytes).into())
+    }
+
+    /// Replaces every token string in `value` with its path's bytes.
+    pub(super) fn restore(&self, value: &mut Value) {
+        use std::os::unix::ffi::OsStrExt;
+        match value {
+            Value::String(text) => {
+                let Some(index) = text
+                    .strip_prefix(RAW_PATH_TOKEN)
+                    .and_then(|i| i.parse::<usize>().ok())
+                else {
+                    return;
+                };
+                if let Some(path) = self.raw.borrow().get(index) {
+                    *value = json!({
+                        "bytes": path.as_os_str().as_bytes(),
+                        "lossy": path.to_string_lossy(),
+                    });
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|v| self.restore(v)),
+            Value::Object(map) => map.values_mut().for_each(|v| self.restore(v)),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_path_that_is_not_utf8_is_reported_with_its_bytes() {
+        let bad = PathBuf::from(std::ffi::OsStr::from_bytes(b"/d/bad-\xff\xfe.txt"));
+        let raw = RawPaths::default();
+        let mut value = json!({
+            "good": raw.token(Path::new("/d/good.txt")),
+            "paths": raw.tokens(&[bad.clone(), PathBuf::from("/d/x")]),
+            "nested": {"cursor": Some(raw.token(&bad))},
+            "text": "\0drake-raw-path:99",
+        });
+        raw.restore(&mut value);
+        let bytes =
+            json!({"bytes": b"/d/bad-\xff\xfe.txt", "lossy": "/d/bad-\u{fffd}\u{fffd}.txt"});
+        assert_eq!(value["good"], "/d/good.txt");
+        assert_eq!(value["paths"], json!([bytes.clone(), "/d/x"]));
+        assert_eq!(value["nested"]["cursor"], bytes);
+        assert_eq!(
+            value["text"], "\0drake-raw-path:99",
+            "an unknown token stays"
+        );
+        assert_eq!(RawPaths::parse(&value["nested"]["cursor"]), Some(bad));
+        assert_eq!(
+            RawPaths::parse(&value["good"]),
+            Some(PathBuf::from("/d/good.txt"))
+        );
+        assert_eq!(RawPaths::parse(&json!({"bytes": [256]})), None);
+    }
 }
