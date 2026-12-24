@@ -1131,6 +1131,290 @@ fn bulk_click() {
     });
 }
 
+/// A real left click on `path`'s row, with `modifiers` held by a `wtype` of
+/// its own for the moment of the click: the pointer route through GTK's
+/// gestures that the `click` hook leaves out.
+fn pointer_click(b: &mut Bindings, path: &Path, modifiers: &[&str]) -> Result<()> {
+    let place = b
+        .run
+        .control("row-in-view", json!({"path": path_text(path)}))?;
+    require(
+        truthy(&place["in_view"]),
+        format!("the row of {} is not in view: {place}", path.display()),
+    )?;
+    // The row's place is in the file list's coordinates, which start at the
+    // pane's top left corner.
+    let pane = b.run.inspect()?["tabs"]["panes"]["primary"]["rect"].clone();
+    let coordinate = |v: &Value| v.as_f64().unwrap_or(0.0);
+    let x = coordinate(&pane[0]) + coordinate(&place["x"]);
+    let y = coordinate(&pane[1]) + coordinate(&place["y"]);
+    let mut args = Vec::new();
+    for modifier in modifiers {
+        args.extend(["-M", modifier]);
+    }
+    args.extend(["-s", "1500"]);
+    for modifier in modifiers.iter().rev() {
+        args.extend(["-m", modifier]);
+    }
+    let mut holder = (!modifiers.is_empty())
+        .then(|| keys_spawn(&args))
+        .transpose()?;
+    if holder.is_some() {
+        pause(0.4); // the compositor sends the held modifiers to the window
+    }
+    let clicked = bindings_support::click_window(&mut b.run, x, y);
+    if let Some(holder) = holder.as_mut() {
+        wait_child(holder, Duration::from_secs(5))?;
+    }
+    clicked
+}
+
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn bulk_click_pointer() {
+    // Normal's Shift+click, Ctrl+click and Ctrl+Shift+click with the real
+    // pointer and real modifiers, the route `bulk_click`'s hook skips.
+    session("bulk_click_pointer", NORMAL, |b| {
+        let folder = b.run.root.join("bulkpointer");
+        fs::create_dir(&folder)?;
+        for c in "abcdefgh".chars() {
+            fs::write(folder.join(format!("{c}.txt")), "bulk pointer fixture\n")?;
+        }
+        b.run.set_window_size(900, 420)?;
+        b.run.goto(&folder)?;
+        b.focus_file_view()?;
+        detail_view(b)?;
+        let _pointer = bindings_support::HeldPointer::hold()?;
+        let click = |b: &mut Bindings,
+                     name: &str,
+                     modifiers: &[&str],
+                     marks: &str,
+                     at: &str,
+                     how: &str|
+         -> Result<()> {
+            pointer_click(b, &folder.join(format!("{name}.txt")), modifiers)?;
+            b.settle(how, |b| {
+                Ok(stems(b)? == marks && cursor_stem(b)?.as_deref() == Some(at))
+            })
+        };
+
+        tap("Escape")?;
+        stem_step(b, &["-k", "Home"], "", "a", "cursor on a")?;
+        stem_step(
+            b,
+            &["-k", "j", "-k", "j", "-k", "space"],
+            "c",
+            "c",
+            "c marked",
+        )?;
+        stem_step(b, &["-k", "j", "-k", "j"], "c", "e", "cursor on e")?;
+        click(
+            b,
+            "g",
+            &["shift"],
+            "cefg",
+            "g",
+            "Shift+click opens a range from the cursor over c",
+        )?;
+        b.run
+            .screenshot_sized("bulk-click-pointer-shift", 900, 420)?;
+        click(
+            b,
+            "f",
+            &["shift"],
+            "cef",
+            "f",
+            "a shorter Shift+click gives back g, c stays",
+        )?;
+        stem_step(
+            b,
+            &chord_args(&["shift"], "j"),
+            "cefg",
+            "g",
+            "Shift+J continues the clicked range",
+        )?;
+        click(
+            b,
+            "d",
+            &[],
+            "d",
+            "d",
+            "a plain click replaces and closes the range",
+        )?;
+        click(b, "f", &["ctrl"], "df", "f", "Ctrl+click adds f")?;
+        click(
+            b,
+            "h",
+            &["shift"],
+            "dfgh",
+            "h",
+            "Shift+click opens a new range from f",
+        )?;
+        click(
+            b,
+            "e",
+            &["ctrl", "shift"],
+            "d",
+            "e",
+            "Ctrl+Shift+click unmarks from the cursor h to e",
+        )?;
+        b.run
+            .screenshot_sized("bulk-click-pointer-unmark", 900, 420)?;
+        tap("Escape")?;
+        let a = b.run.a.clone();
+        b.run.goto(&a)?;
+        b.run.record(
+            "bulk-click-pointer",
+            json!({"shift": "opens from the cursor, shorter gives back", "keys": "continue",
+                   "plain": "closes", "ctrl": "adds", "ctrl_shift": "unmarks cursor..click"}),
+        )
+    });
+}
+
+/// The marked rows' and the cursor's numbers in `bulk_page`'s `pNN.txt`
+/// fixture.
+fn page_rows(b: &mut Bindings) -> Result<(Vec<u32>, Option<u32>)> {
+    let number = |name: &str| {
+        name.strip_prefix('p')
+            .and_then(|n| n.strip_suffix(".txt"))
+            .and_then(|n| n.parse::<u32>().ok())
+    };
+    let mut marks: Vec<u32> = selected(&mut b.run)?
+        .iter()
+        .filter_map(|n| number(n))
+        .collect();
+    marks.sort_unstable();
+    let cursor = b.cursor()?.as_deref().and_then(number);
+    Ok((marks, cursor))
+}
+
+/// Presses `args`, waits for the cursor to leave `from` and returns where
+/// it went with the marks then.
+fn page_step(b: &mut Bindings, args: &[&str], from: u32, how: &str) -> Result<(Vec<u32>, u32)> {
+    keys(args)?;
+    b.settle(how, |b| Ok(page_rows(b)?.1.is_some_and(|c| c != from)))?;
+    // The step's whole turn has run: read the marks and the cursor together.
+    pause(0.3);
+    let (marks, cursor) = page_rows(b)?;
+    let cursor = cursor.ok_or_else(|| Error::Assertion(format!("{how}: no cursor")))?;
+    Ok((marks, cursor))
+}
+
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn bulk_page() {
+    // Normal's Shift+Page_Down/Up grow the bulk range by a page on top of the
+    // marks it opened on; Ctrl+Shift+Page pulls the moved edge back, down to
+    // one row; a plain Page key closes the range.
+    session("bulk_page", NORMAL, |b| {
+        let folder = b.run.root.join("bulkpage");
+        fs::create_dir(&folder)?;
+        for i in 0..60 {
+            fs::write(folder.join(format!("p{i:02}.txt")), "bulk page fixture\n")?;
+        }
+        b.run.set_window_size(900, 420)?;
+        b.run.goto(&folder)?;
+        b.focus_file_view()?;
+        detail_view(b)?;
+        let with = |range: std::ops::RangeInclusive<u32>| {
+            std::iter::once(0).chain(range).collect::<Vec<u32>>()
+        };
+
+        tap("Escape")?;
+        keys(&["-k", "Home", "-k", "space", "-k", "Down", "-k", "Down"])?;
+        b.settle("p00 marked, cursor on p02", |b| {
+            Ok(page_rows(b)? == (vec![0], Some(2)))
+        })?;
+        let shift = |key| chord_args(&["shift"], key);
+        let shrink = |key| chord_args(&["ctrl", "shift"], key);
+
+        let (marks, first) = page_step(
+            b,
+            &shift("Page_Down"),
+            2,
+            "Shift+Page_Down moves the cursor",
+        )?;
+        require(
+            (5..59).contains(&first) && marks == with(2..=first),
+            format!("Shift+Page_Down: a page from p02 on top of p00: {marks:?}, cursor {first}"),
+        )?;
+        b.run.screenshot_sized("bulk-page-down", 900, 420)?;
+        let (marks, second) = page_step(
+            b,
+            &shift("Page_Down"),
+            first,
+            "the second Shift+Page_Down moves the cursor",
+        )?;
+        require(
+            second > first && marks == with(2..=second),
+            format!("second Shift+Page_Down grows the range: {marks:?}, cursor {second}"),
+        )?;
+        let (marks, back) = page_step(
+            b,
+            &shrink("Page_Up"),
+            second,
+            "Ctrl+Shift+Page_Up moves the cursor",
+        )?;
+        require(
+            (2..second).contains(&back) && marks == with(2..=back),
+            format!("Ctrl+Shift+Page_Up pulls the bottom edge back: {marks:?}, cursor {back}"),
+        )?;
+        let mut at = back;
+        while at != 2 {
+            let (marks, next) = page_step(
+                b,
+                &shrink("Page_Up"),
+                at,
+                "Ctrl+Shift+Page_Up moves the cursor",
+            )?;
+            require(
+                next < at && marks == with(2..=next),
+                format!("Ctrl+Shift+Page_Up shrinks toward p02: {marks:?}, cursor {next}"),
+            )?;
+            at = next;
+        }
+        keys(&shrink("Page_Up"))?;
+        pause(0.5);
+        require(
+            page_rows(b)? == (vec![0, 2], Some(2)),
+            format!("a range keeps one row: {:?}", page_rows(b)?),
+        )?;
+        let (marks, top) = page_step(b, &shift("Page_Up"), 2, "Shift+Page_Up moves the cursor")?;
+        require(
+            top == 0 && marks == vec![0, 1, 2],
+            format!("Shift+Page_Up grows the top edge to p00: {marks:?}, cursor {top}"),
+        )?;
+        let (marks, moved) = page_step(
+            b,
+            &["-k", "Page_Down"],
+            0,
+            "plain Page_Down moves the cursor",
+        )?;
+        require(
+            moved > 2 && marks == vec![0, 1, 2],
+            format!("plain Page_Down moves the cursor only: {marks:?}, cursor {moved}"),
+        )?;
+        let (marks, _) = page_step(
+            b,
+            &shift("Page_Down"),
+            moved,
+            "Shift+Page_Down after the plain key moves the cursor",
+        )?;
+        require(
+            marks.starts_with(&[0, 1, 2]) && marks.contains(&moved),
+            format!("a new range opens at the cursor, the marks stay: {marks:?}"),
+        )?;
+        tap("Escape")?;
+        let a = b.run.a.clone();
+        b.run.goto(&a)?;
+        b.run.record(
+            "bulk-page",
+            json!({"page": first - 2, "grow": [first, second], "shrink_to": back,
+                   "top": top, "plain_closes": true}),
+        )
+    });
+}
+
 /// A synthetic tree `<base>/<name>`: `files` empty files alternating between
 /// the root and its `sub`, and with `sub_name` one more folder holding
 /// `inside.txt`.
