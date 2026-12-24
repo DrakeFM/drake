@@ -3587,7 +3587,15 @@ fn explicit_marks_shallow() {
 #[test]
 #[ignore = "needs the private compositor of cargo xtask test-wayland"]
 fn case_only_rename_in_a_case_insensitive_folder() {
-    session("case_only_rename", NORMAL, |b| {
+    // The rename can take longer than the default job-row grace in a
+    // test-hooks build on hangfs; Ctrl+Z waits for an operation within it.
+    let grace = |run: &mut harness::Run| -> harness::Result<()> {
+        let dir = run.root.join("config/drake");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("drake.toml"), "[jobs_bar]\njob_grace_ms = 5000\n")?;
+        Ok(())
+    };
+    bindings_support::session_prepared("case_only_rename", NORMAL, grace, |b| {
         let binaries = harness::binaries!()?;
         let fsroot = b.run.root.join("casefold");
         fs::create_dir(&fsroot)?;
@@ -3615,11 +3623,6 @@ fn case_only_rename_in_a_case_insensitive_folder() {
             })?;
             b.settle("the view lists Photo.jpg", |b| {
                 Ok(names(&mut b.run)? == ["Photo.jpg"])
-            })?;
-            // The folder's watcher can list the new name before the rename
-            // job has finished and entered the history: undo only once it has.
-            b.settle("the rename is in the history", |b| {
-                Ok(b.run.inspect()?["history_depth"] == 1)
             })?;
             chord(&["ctrl"], "z")?;
             b.settle("undo gives back photo.jpg", |_| {

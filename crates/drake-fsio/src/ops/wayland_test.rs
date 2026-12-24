@@ -23,6 +23,7 @@ pub fn arm(name: &str) -> Result<(), String> {
             | "zoxide"
             | "fold"
             | "mutation"
+            | "mutation_reply"
             | "compensation"
             | "ack"
     ) {
@@ -201,6 +202,13 @@ pub fn mutation() -> Result<(), String> {
         }
     }
     Ok(())
+}
+/// Holds a mutation the helper committed before its result reaches the
+/// window: the change is on disk, the history does not have it yet.
+pub fn mutation_reply() {
+    if let Ok(Some(rx)) = take("mutation_reply") {
+        let _ = rx.recv_blocking();
+    }
 }
 pub fn reversal() -> std::io::Result<()> {
     if let Some(rx) = take("reversal").map_err(std::io::Error::other)? {

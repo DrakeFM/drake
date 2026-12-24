@@ -9,6 +9,8 @@
 //! printed path.
 
 mod reversal_support;
+#[path = "reversal_support/undo_running.rs"]
+mod undo_running;
 
 use std::collections::BTreeMap;
 use std::fs;

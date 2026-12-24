@@ -1166,6 +1166,58 @@ mod crash {
             }
         }
     }
+    /// A reversal child and a transfer child of one window, killed side by
+    /// side, leave two journals of different kinds; each is offered and
+    /// resolved on its own, Keep and Revert each restoring exactly.
+    #[test]
+    fn a_killed_reversal_and_a_killed_transfer_recover_independently() {
+        for (transfer_action, reversal_action) in [("keep", "revert"), ("revert", "keep")] {
+            let f = Fixture::new();
+            reversal_fixture(&f, "atomic");
+            write(&f.path("t/src/file"), b"COPIED");
+            fs::create_dir_all(f.path("t/dst")).unwrap();
+            let (copy, undo) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+            let copy_gate = Gate::new("transfer-done", None, 1, copy);
+            let mut transfer = Transfer::start(
+                &f,
+                &copy_gate,
+                request(copy, JobKind::Copy, vec![f.path("t/src/file")], f.path("t/dst")),
+                false,
+            );
+            let _held_copy = copy_gate.reached(transfer.pid);
+            let undo_gate = if reversal_action == "keep" {
+                Gate::new("reversal-atomic-done", None, 1, undo)
+            } else {
+                Gate::new("reversal-atomic-renamed", Some(f.path("src/file")), 1, undo)
+            };
+            let mut reversal = Driver::start(&f, &undo_gate, "--test-reversal", "atomic");
+            let _held_undo = undo_gate.reached(reversal.child.id());
+            assert!(matches!(transfer.kill_and_reap(), TransferResult::Ok { .. }));
+            reversal.kill_and_reap();
+            scan(&f, copy, 2);
+
+            let (ok, diagnostic) = recovery(&f, copy, transfer_action);
+            assert!(ok, "transfer {transfer_action}: {diagnostic}");
+            assert!(!journal(&f, copy).exists());
+            assert!(journal(&f, undo).exists(), "the reversal's journal is untouched");
+            scan(&f, undo, 1);
+            if transfer_action == "keep" {
+                assert_eq!(fs::read(f.path("t/dst/file")).unwrap(), b"COPIED");
+            } else {
+                assert!(!f.path("t/dst/file").exists());
+            }
+            assert_eq!(fs::read(f.path("t/src/file")).unwrap(), b"COPIED");
+
+            recovered(&f, undo, reversal_action);
+            let (present, absent) = if reversal_action == "revert" {
+                ("dst/file", "src/file")
+            } else {
+                ("src/file", "dst/file")
+            };
+            assert_eq!(fs::read(f.path(present)).unwrap(), b"NEW");
+            assert!(!f.path(absent).exists());
+        }
+    }
     #[test]
     fn killed_unobserved_reversal_retains_both_versions() {
         for fixture in ["overwrite", "redo-overwrite"] {

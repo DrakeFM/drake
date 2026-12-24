@@ -1320,7 +1320,10 @@ fn run_worker(id: Uuid, plan: &JobPlan, progress: &Progress) -> WorkerOutcome {
 
 fn run_mutation(id: Uuid, req: crate::ops::mutate_helper::MutationReq) -> WorkerOutcome {
     use crate::ops::mutate_helper::MutationDone;
-    match crate::TOKIO.block_on(crate::ops::mutate_helper::mutate_one(id, req)) {
+    let done = crate::TOKIO.block_on(crate::ops::mutate_helper::mutate_one(id, req));
+    #[cfg(feature = "test-hooks")]
+    crate::ops::wayland_test::mutation_reply();
+    match done {
         MutationDone::Ok {
             commit,
             error,

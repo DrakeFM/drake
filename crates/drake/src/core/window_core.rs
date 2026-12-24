@@ -222,7 +222,11 @@ pub fn dispatch(core: &Rc<RefCell<WindowCore>>, cmd: Command) -> CommandResult {
     let window_id = core.borrow().window_id;
     let _span = tracing::info_span!("dispatch", window_id = window_id).entered();
 
-    if is_history_mutation(&cmd) && core.borrow().jobs.reversal_active() {
+    // Undo and redo plan their own fence, so the decision is logged.
+    if is_history_mutation(&cmd)
+        && !matches!(cmd, Command::Undo { .. } | Command::Redo { .. })
+        && core.borrow().jobs.reversal_active()
+    {
         tracing::warn!("an undo/redo is in progress — please wait");
         return CommandResult::error(crate::strings::MSG_UNDO_REDO_IN_PROGRESS);
     }
@@ -2274,6 +2278,12 @@ mod tests {
             panic!("the undo starts beside the running copy");
         };
         assert!(crate::WRITE_LOCK.is_blocked(std::slice::from_ref(&made)));
+        let copy_seq = core
+            .borrow()
+            .undo
+            .running_seq(copy)
+            .expect("a running entry");
+        let mut rx = core.borrow().subscribe();
         let leaf = ops_edit::Leaf::created(src.clone(), dst.clone());
         handle_job_finished(
             &core,
@@ -2289,6 +2299,17 @@ mod tests {
             core.borrow().undo.len(),
             2,
             "the copy finished during the undo"
+        );
+        let events = drain(&mut rx);
+        let done = events.iter().position(
+            |e| matches!(e, Event::FileOpDone { edit: Some(r), .. } if r.seq == copy_seq),
+        );
+        let finished = events
+            .iter()
+            .position(|e| matches!(e, Event::JobFinished { id: j, .. } if *j == copy));
+        assert!(
+            done.is_some() && done < finished,
+            "a transfer that finishes during a reversal folds into its entry first: {events:?}"
         );
         handle_job_finished(
             &core,

@@ -12,12 +12,19 @@ use harness::{array, wait_until, Error, Result, Run};
 use super::{tap, Bindings};
 
 /// Writes the config a window starts with, before launch: `mode` only.
+/// Writes `config/drake/drake.toml` with the start mode, keeping below it
+/// what a session's `prepare` step wrote there.
 pub(crate) fn prepare_config(run: &Run, mode: &str) -> Result<()> {
     let config = run.root.join("config/drake/drake.toml");
     if let Some(parent) = config.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(config, format!("[drake]\nmode = \"{mode}\"\n"))?;
+    let prepared = match fs::read_to_string(&config) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    fs::write(config, format!("[drake]\nmode = \"{mode}\"\n{prepared}"))?;
     Ok(())
 }
 
