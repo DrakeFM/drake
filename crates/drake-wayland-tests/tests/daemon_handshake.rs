@@ -19,7 +19,8 @@ use std::time::Duration;
 
 use harness::{
     array, binaries, daemon_exchange, daemon_protocol, evidence_root, finish_evidence, json,
-    require, require_wayland, truthy, wait_until, window_socket, Result, Run, DEFAULT_WAIT,
+    require, require_wayland, swaymsg, truthy, wait_until, window_socket, Result, Run,
+    DEFAULT_WAIT,
 };
 
 /// A stand-in daemon on `draked`'s socket: it answers every request line
@@ -114,11 +115,33 @@ fn refused(run: &mut Run, name: &str, reply: &str, warning: &str) -> Result<()> 
     )?;
     let b = run.b.clone();
     run.goto(&b)?;
+    // Focus moves away and back: an active window reports focus to a daemon
+    // that registered it, and only to that one.
+    swaymsg(&["workspace", "drake-elsewhere"])?;
+    wait_until(
+        &format!("{name}: the window is inactive"),
+        DEFAULT_WAIT,
+        || Ok(!truthy(&run.inspect()?["keys"]["active"])),
+    )?;
+    let pid = run.app_pid()?;
+    swaymsg(&[&format!("[pid={pid}]"), "focus"])?;
+    wait_until(
+        &format!("{name}: the window is active again"),
+        DEFAULT_WAIT,
+        || Ok(truthy(&run.inspect()?["keys"]["active"])),
+    )?;
+    end_window(run)?;
+    // The close has run: an unregistration it sends has arrived by now.
+    std::thread::sleep(Duration::from_secs(1));
+    let requests = stand_in.requests();
     run.record(
         "handshake-refused",
         json!({"case": name, "reply": reply, "requests": requests}),
     )?;
-    end_window(run)?;
+    require(
+        requests.iter().all(|r| r.contains("\"Hello\"")),
+        format!("{name}: the refused daemon got more than the probe: {requests:?}"),
+    )?;
     fs::remove_file(&socket)?;
     Ok(())
 }

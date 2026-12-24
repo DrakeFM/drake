@@ -1177,6 +1177,13 @@ impl DrakeWindow {
         let Some(sock) = self.imp().daemon_sock.borrow().clone() else {
             return;
         };
+        if !self.registered_with_daemon() {
+            tracing::debug!(
+                window_id = self.window_id(),
+                "window: active; not registered with draked, focus not reported"
+            );
+            return;
+        }
         tracing::debug!(
             window_id = self.window_id(),
             "window: active; focus reported to draked"
@@ -1184,6 +1191,15 @@ impl DrakeWindow {
         crate::TOKIO.spawn(async move {
             crate::core::ipc::send_cmd(&crate::core::ipc::WireCmd::WindowFocused { sock }).await;
         });
+    }
+
+    /// Whether draked was asked to register this window's bound socket.
+    fn registered_with_daemon(&self) -> bool {
+        self.imp()
+            .socket_control
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.registered.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     pub fn start_daemon_integration(&self) {
@@ -1195,9 +1211,11 @@ impl DrakeWindow {
         type Reply = tokio::sync::oneshot::Sender<crate::core::CommandResult>;
         let (cmd_tx, cmd_rx) = async_channel::bounded::<(Command, Reply)>(16);
         let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let registered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         *self.imp().socket_control.borrow_mut() = Some(WindowSocketControl {
             closed: closed.clone(),
+            registered: registered.clone(),
             shutdown: shutdown_tx,
         });
 
@@ -1233,6 +1251,7 @@ impl DrakeWindow {
                             pid,
                             local_id,
                             closed,
+                            registered,
                             tx,
                             shutdown_rx,
                             |cmd| async move {
@@ -8482,13 +8501,25 @@ impl DrakeWindow {
         if let Some(registration) = imp.status_registration.take() {
             crate::log::router().unregister(registration);
         }
-        if let Some(control) = imp.socket_control.borrow_mut().take() {
-            control
-                .closed
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            let _ = control.shutdown.send(true);
+        let registered = imp
+            .socket_control
+            .borrow_mut()
+            .take()
+            .is_some_and(|control| {
+                control
+                    .closed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = control.shutdown.send(true);
+                control.registered.load(std::sync::atomic::Ordering::SeqCst)
+            });
+        let sock = imp.daemon_sock.borrow_mut().take();
+        if sock.is_some() && !registered {
+            tracing::debug!(
+                window_id = self.window_id(),
+                "window: closed; not registered with draked, nothing to unregister"
+            );
         }
-        if let Some(sock) = imp.daemon_sock.borrow_mut().take() {
+        if let Some(sock) = sock.filter(|_| registered) {
             // The socket goes first: a command draked routes meanwhile finds
             // no window instead of a closed one.
             track_cleanup(
@@ -8621,14 +8652,22 @@ fn finish_cleanups(cleanups: &Cleanups, deadline: std::time::Duration, what: &st
 
 pub(crate) struct WindowSocketControl {
     closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Set once the window socket is bound and draked was asked to register
+    /// it: only then does draked know the socket a focus report or an
+    /// unregistration names.
+    registered: std::sync::Arc<std::sync::atomic::AtomicBool>,
     shutdown: tokio::sync::watch::Sender<bool>,
 }
 
+// The flags, the channel and the daemon stand-in each come from a different
+// owner: the window, its command loop and the caller (a test passes its own).
+#[allow(clippy::too_many_arguments)]
 async fn bind_and_register<F, Fut>(
     sock: PathBuf,
     pid: u32,
     local_id: u32,
     closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    registered: std::sync::Arc<std::sync::atomic::AtomicBool>,
     tx: async_channel::Sender<(Command, tokio::sync::oneshot::Sender<CommandResult>)>,
     shutdown: tokio::sync::watch::Receiver<bool>,
     daemon: F,
@@ -8656,6 +8695,10 @@ async fn bind_and_register<F, Fut>(
         open_token: crate::app::take_open_token(),
     })
     .await;
+    // Stored before `closed` is read, and the close stores `closed` before it
+    // reads this: at least one side sees the other and unregisters.
+    registered.store(true, SeqCst);
+    tracing::debug!(window_id = local_id, "window: registered with draked");
     if closed.load(SeqCst) {
         daemon(crate::core::ipc::WireCmd::UnregisterWindow { sock: sock.clone() }).await;
         let _ = tokio::fs::remove_file(&sock).await;
@@ -9119,10 +9162,11 @@ mod socket_tests {
         name: &str,
         closed_before: bool,
         close_on_register: bool,
-    ) -> (Vec<&'static str>, bool) {
+    ) -> (Vec<&'static str>, bool, bool) {
         let dir = scratch(name);
         let sock = dir.join("w.sock");
         let closed = Arc::new(AtomicBool::new(closed_before));
+        let registered = Arc::new(AtomicBool::new(false));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (tx, _rx) = channel();
         let (_stop, shutdown) = tokio::sync::watch::channel(false);
@@ -9133,6 +9177,7 @@ mod socket_tests {
                 1,
                 1,
                 closed.clone(),
+                registered.clone(),
                 tx,
                 shutdown,
                 move |cmd| {
@@ -9156,24 +9201,27 @@ mod socket_tests {
         let exists = sock.exists();
         let _ = std::fs::remove_dir_all(&dir);
         let seen = seen.lock().expect("record").clone();
-        (seen, exists)
+        (seen, exists, registered.load(SeqCst))
     }
 
     #[test]
     fn an_open_window_binds_and_registers() {
-        assert_eq!(register("open", false, false), (vec!["register"], true));
+        assert_eq!(
+            register("open", false, false),
+            (vec!["register"], true, true)
+        );
     }
 
     #[test]
     fn a_window_closed_before_binding_binds_nothing() {
-        assert_eq!(register("before", true, false), (vec![], false));
+        assert_eq!(register("before", true, false), (vec![], false, false));
     }
 
     #[test]
     fn a_window_closed_while_registering_withdraws_and_unlinks() {
         assert_eq!(
             register("during", false, true),
-            (vec!["register", "unregister"], false)
+            (vec!["register", "unregister"], false, true)
         );
     }
 }
