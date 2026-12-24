@@ -261,6 +261,14 @@ pub enum Command {
         pane: Option<crate::state::PaneRole>,
         #[serde(default = "activate_by_default")]
         activate: bool,
+        /// A file in `path` the new tab selects and puts its cursor on once
+        /// listed, as a revealed file is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        select: Option<PathBuf>,
+        /// An XDG activation token: the window presents itself with it, so
+        /// the compositor may raise it for the program that asked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        activation_token: Option<String>,
     },
     UndoHistory {
         window_id: u32,

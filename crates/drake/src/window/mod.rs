@@ -754,6 +754,7 @@ impl DrakeWindow {
         win.connect_is_active_notify(|w| {
             if w.is_active() {
                 keys::set_hint_mode(w.core().borrow().mode());
+                w.report_focus_to_daemon();
             }
         });
         win.subscribe_to_core();
@@ -1127,6 +1128,25 @@ impl DrakeWindow {
         }
     }
 
+    /// Tells draked this window became the active toplevel, so "Show in
+    /// folder" goes to the window used last. A window draked does not know
+    /// (no draked, or not registered yet) is ignored there.
+    fn report_focus_to_daemon(&self) {
+        if self.imp().closed.get() {
+            return;
+        }
+        let Some(sock) = self.imp().daemon_sock.borrow().clone() else {
+            return;
+        };
+        tracing::debug!(
+            window_id = self.window_id(),
+            "window: active; focus reported to draked"
+        );
+        crate::TOKIO.spawn(async move {
+            crate::core::ipc::send_cmd(&crate::core::ipc::WireCmd::WindowFocused { sock }).await;
+        });
+    }
+
     pub fn start_daemon_integration(&self) {
         let pid = std::process::id();
         let local_id = self.window_id();
@@ -1234,9 +1254,20 @@ impl DrakeWindow {
                         path,
                         pane,
                         activate,
+                        select,
+                        activation_token,
                         ..
                     } => {
-                        win.adapter_open_tab(path, pane, activate, reply);
+                        win.adapter_open_tab(
+                            path,
+                            pane,
+                            activate,
+                            tab_address::OpenTabExtras {
+                                select,
+                                activation_token,
+                            },
+                            reply,
+                        );
                         continue;
                     }
                     Command::SetSelection { paths, tab, .. } => {

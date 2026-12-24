@@ -5,6 +5,7 @@ use crate::navigation::classify_probe;
 use gtk4::prelude::*;
 use gtk4::{gio, glib};
 use std::cell::RefCell;
+use std::path::Path;
 use std::rc::Rc;
 
 impl DrakeApp {
@@ -44,12 +45,70 @@ impl DrakeApp {
                 .unwrap_or(Probe::HelperGone);
             let (path, warning) = classify_probe(&dir, probe);
             let select = select.filter(|_| probe == Probe::DirOk);
+            if probe != Probe::DirOk {
+                tracing::info!(dir = %dir.display(), ?probe,
+                    "file-manager1: the folder did not probe clean; a new window opens to explain it");
+            } else if routing_allowed() {
+                match route_to_window(&path, select.as_deref(), startup_id.as_deref()).await {
+                    Routed::Shown { window_id, tab } => {
+                        tracing::info!(dir = %path.display(), select = ?select, window_id, tab,
+                            "file-manager1: routed by draked as a new tab");
+                        return;
+                    }
+                    Routed::NotRouted(why) => {
+                        tracing::info!(dir = %path.display(), %why, "file-manager1: not routed; a new window opens");
+                    }
+                }
+            }
             tracing::info!(dir = %path.display(), select = ?select, ?probe, "file-manager1: open");
             let id = app.open_window_with(path, select, startup_id.as_deref());
             if let Some(msg) = warning {
                 tracing::warn!(window_id = ?id, "{msg}");
             }
         });
+    }
+}
+
+/// Whether a call may become a tab of an open window. Suites that need
+/// several windows in one process switch it off with the test-hooks
+/// variable `DRAKE_TEST_FM1_NEW_WINDOWS`.
+fn routing_allowed() -> bool {
+    #[cfg(feature = "test-hooks")]
+    if std::env::var_os("DRAKE_TEST_FM1_NEW_WINDOWS").is_some() {
+        tracing::info!(
+            "file-manager1: routing is off (DRAKE_TEST_FM1_NEW_WINDOWS); a new window opens"
+        );
+        return false;
+    }
+    true
+}
+
+enum Routed {
+    Shown { window_id: u32, tab: u64 },
+    NotRouted(String),
+}
+
+/// Asks draked to open `dir` as a new tab of the most recently focused
+/// window. Without draked, or with no window open or one that refuses, the
+/// caller opens a window itself.
+async fn route_to_window(dir: &Path, select: Option<&Path>, startup_id: Option<&str>) -> Routed {
+    use crate::core::ipc::{request, DaemonReply, RequestError, WireCmd};
+    let cmd = WireCmd::ShowInFolder {
+        path: dir.to_path_buf(),
+        select: select.map(Path::to_path_buf),
+        activation_token: startup_id.map(str::to_owned),
+    };
+    let reply = crate::TOKIO
+        .spawn(async move { request(&cmd).await })
+        .await
+        .unwrap_or(Err(RequestError::NoReply));
+    match reply {
+        Ok(DaemonReply::Shown { window_id, tab }) => Routed::Shown { window_id, tab },
+        Ok(DaemonReply::Error { message }) => Routed::NotRouted(format!("draked: {message}")),
+        Ok(other) => Routed::NotRouted(format!("draked answered {other:?}")),
+        Err(RequestError::NotRunning) => Routed::NotRouted("draked is not running".into()),
+        Err(RequestError::NoReply) => Routed::NotRouted("draked did not reply".into()),
+        Err(RequestError::TooLarge) => Routed::NotRouted("draked's reply was too large".into()),
     }
 }
 

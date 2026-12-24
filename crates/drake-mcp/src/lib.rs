@@ -628,6 +628,8 @@ impl DrakeServer {
                 path: path.clone(),
                 pane,
                 activate,
+                select: None,
+                activation_token: None,
             })
             .await
         {

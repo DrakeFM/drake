@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gtk4::glib;
-use gtk4::prelude::{ListModelExt, ObjectExt, SelectionModelExt};
+use gtk4::prelude::{GtkWindowExt, ListModelExt, ObjectExt, SelectionModelExt};
 use gtk4::subclass::prelude::ObjectSubclassIsExt;
 
 use super::pane::{PaneRole, Place, Tab};
@@ -21,6 +21,15 @@ use super::DrakeWindow;
 use crate::core::state::{PaneRole as WireRole, PaneView, TabInfo};
 use crate::core::{Command, CommandResult};
 use crate::strings;
+
+/// What `open_tab` asks for besides its folder and pane.
+#[derive(Debug, Default)]
+pub(crate) struct OpenTabExtras {
+    /// A file in the folder the new tab reveals once listed.
+    pub select: Option<PathBuf>,
+    /// An XDG activation token the window presents itself with.
+    pub activation_token: Option<String>,
+}
 
 fn wire_role(role: PaneRole) -> WireRole {
     match role {
@@ -203,6 +212,7 @@ impl DrakeWindow {
         path: PathBuf,
         pane: Option<WireRole>,
         activate: bool,
+        extras: OpenTabExtras,
         reply: tokio::sync::oneshot::Sender<CommandResult>,
     ) {
         if self.popup_holds_focus() {
@@ -219,6 +229,7 @@ impl DrakeWindow {
         }
         let role = pane.map_or_else(|| self.imp().panes.borrow().focused_role(), local_role);
         tracing::debug!(path = %path.display(), pane = ?role, named = pane.is_some(), activate,
+            select = ?extras.select, token = extras.activation_token.is_some(),
             "tab: open_tab requested, probing the folder");
         let (tx, rx) = async_channel::bounded::<crate::core::path::Probe>(1);
         {
@@ -256,11 +267,53 @@ impl DrakeWindow {
                 }
                 Ok(folder) => win.open_tab_in(role, folder, activate),
             };
+            if let Ok(id) = result {
+                win.finish_open_tab(id, &path, extras);
+            }
             let _ = reply.send(match result {
                 Ok(id) => CommandResult::TabId { id },
                 Err(message) => CommandResult::error(message),
             });
         });
+    }
+
+    /// What `open_tab` asks besides the folder: the file the new tab `id`
+    /// reveals once `folder` is listed, and the activation token the window
+    /// presents itself with.
+    fn finish_open_tab(&self, id: u64, folder: &Path, extras: OpenTabExtras) {
+        let OpenTabExtras {
+            select,
+            activation_token,
+        } = extras;
+        if let Some(file) = select {
+            match self.addressed_tab(id) {
+                Ok(tab) if file.parent() == Some(folder) => {
+                    tracing::debug!(tab = id, file = %file.display(), "tab: open_tab reveals the file once listed");
+                    *tab.pending_reveal.borrow_mut() =
+                        Some((folder.to_path_buf(), file, tab.marks_gen.get()));
+                }
+                Ok(_) => {
+                    tracing::warn!(tab = id, file = %file.display(), folder = %folder.display(),
+                        "tab: open_tab's file to select is not in its folder; nothing selected");
+                }
+                Err(message) => {
+                    tracing::warn!(tab = id, %message, "tab: the tab open_tab just opened is not open");
+                }
+            }
+        }
+        if let Some(token) = activation_token {
+            tracing::debug!(
+                tab = id,
+                "tab: open_tab presents the window with the caller's activation token"
+            );
+            self.set_startup_id(&token);
+        } else {
+            tracing::debug!(
+                tab = id,
+                "tab: open_tab presents the window without an activation token"
+            );
+        }
+        self.present();
     }
 
     /// Opens `folder` in a new tab right of the active tab of the pane of

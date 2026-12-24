@@ -1,6 +1,6 @@
-pub const DAEMON_PROTOCOL: u32 = 6;
+pub const DAEMON_PROTOCOL: u32 = 7;
 
-pub const PROTOCOL_FINGERPRINT: u64 = 0x13ed_2352_6fe4_ca90;
+pub const PROTOCOL_FINGERPRINT: u64 = 0x1c80_e558_a82f_61c0;
 
 #[cfg(test)]
 mod tests {

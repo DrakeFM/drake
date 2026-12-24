@@ -15,6 +15,9 @@ pub struct WindowEntry {
     pub pid: u32,
     pub local_id: u32,
     pub sock: PathBuf,
+    /// When the window registered or last became the active toplevel, on
+    /// the daemon's focus clock: the highest is the most recently focused.
+    pub focused: u64,
 }
 
 fn fresh_window_id(live: &[WindowEntry]) -> u32 {
@@ -35,6 +38,7 @@ pub struct DaemonState {
     /// window that registers late or with a stray token leaves nothing behind.
     opened: Mutex<std::collections::HashMap<String, Option<u32>>>,
     window_registered: tokio::sync::Notify,
+    focus_clock: std::sync::atomic::AtomicU64,
 }
 
 impl Default for DaemonState {
@@ -58,7 +62,14 @@ impl DaemonState {
             windows: Mutex::new(vec![]),
             opened: Mutex::new(std::collections::HashMap::new()),
             window_registered: tokio::sync::Notify::new(),
+            focus_clock: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    fn focus_tick(&self) -> u64 {
+        self.focus_clock
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(1)
     }
 
     pub async fn register(
@@ -72,11 +83,14 @@ impl DaemonState {
             let mut wins = self.windows.lock().await;
             wins.retain(|w| w.sock != sock);
             let id = fresh_window_id(&wins);
+            let focused = self.focus_tick();
+            tracing::debug!(id, pid, local_id, sock = %sock.display(), focused, "window registered");
             wins.push(WindowEntry {
                 id,
                 pid,
                 local_id,
                 sock,
+                focused,
             });
             id
         };
@@ -91,6 +105,92 @@ impl DaemonState {
 
     pub async fn unregister(&self, sock: &std::path::Path) {
         self.windows.lock().await.retain(|w| w.sock != sock);
+    }
+
+    /// The window at `sock` became the active toplevel. False for a socket
+    /// that is not registered.
+    pub async fn focused(&self, sock: &std::path::Path) -> bool {
+        let mut wins = self.windows.lock().await;
+        let Some(window) = wins.iter_mut().find(|w| w.sock == sock) else {
+            tracing::debug!(sock = %sock.display(), "focus reported by a window that is not registered; ignored");
+            return false;
+        };
+        window.focused = self.focus_tick();
+        tracing::debug!(id = window.id, focused = window.focused, "window focused");
+        true
+    }
+
+    /// The registered windows, the most recently focused first.
+    pub async fn by_focus(&self) -> Vec<WindowEntry> {
+        let mut wins = self.windows.lock().await.clone();
+        wins.sort_by_key(|w| std::cmp::Reverse(w.focused));
+        wins
+    }
+
+    /// "Show in folder": `path` opens as a new tab of the most recently
+    /// focused window, selecting `select`, through the window's `open_tab`
+    /// (the window decides pane and fit). A window whose socket is gone is
+    /// dropped and the next one tried; a window that refuses ends the
+    /// attempt, so the caller opens a window of its own.
+    pub async fn show_in_folder(
+        &self,
+        path: PathBuf,
+        select: Option<PathBuf>,
+        activation_token: Option<String>,
+    ) -> DaemonReply {
+        use drake_core::command::{Command, CommandResult};
+        let candidates = self.by_focus().await;
+        if candidates.is_empty() {
+            tracing::info!(path = %path.display(), "show in folder: no window is open; the caller opens one");
+            return DaemonReply::err("no drake window is open");
+        }
+        for w in candidates {
+            tracing::info!(id = w.id, focused = w.focused, path = %path.display(), select = ?select,
+                token = activation_token.is_some(), "show in folder: routed to the most recently focused window");
+            let cmd = Command::OpenTab {
+                window_id: w.local_id,
+                path: path.clone(),
+                pane: None,
+                activate: true,
+                select: select.clone(),
+                activation_token: activation_token.clone(),
+            };
+            match send_window_cmd(&w.sock, &cmd).await {
+                Ok(CommandResult::TabId { id }) => {
+                    tracing::info!(
+                        id = w.id,
+                        tab = id,
+                        "show in folder: the window opened the tab"
+                    );
+                    return DaemonReply::Shown {
+                        window_id: w.id,
+                        tab: id,
+                    };
+                }
+                Ok(CommandResult::Error { message }) => {
+                    tracing::info!(id = w.id, %message, "show in folder: the window refused; the caller opens a window");
+                    return DaemonReply::err(format!("window {} refused: {message}", w.id));
+                }
+                Ok(other) => {
+                    tracing::warn!(
+                        id = w.id,
+                        ?other,
+                        "show in folder: open_tab answered something other than a tab id"
+                    );
+                    return DaemonReply::err(format!("window {} gave no tab", w.id));
+                }
+                Err(WindowSendError::Unreachable(e)) => {
+                    tracing::info!(id = w.id, error = %e, "show in folder: window unreachable; dropping its registration, trying the next");
+                    self.unregister(&w.sock).await;
+                }
+                Err(WindowSendError::NoReply) => {
+                    tracing::warn!(id = w.id, "show in folder: the window did not reply");
+                    return DaemonReply::err(format!("window {} did not reply", w.id));
+                }
+            }
+        }
+        tracing::info!(path = %path.display(), "show in folder: no window was reachable; the caller opens one");
+        DaemonReply::err("no drake window is reachable")
     }
 
     pub async fn list(&self) -> Vec<WindowInfo> {
@@ -486,6 +586,15 @@ async fn dispatch(
             state.unregister(&sock).await;
             DaemonReply::Ack
         }
+        WireCmd::WindowFocused { sock } => {
+            state.focused(&sock).await;
+            DaemonReply::Ack
+        }
+        WireCmd::ShowInFolder {
+            path,
+            select,
+            activation_token,
+        } => state.show_in_folder(path, select, activation_token).await,
 
         WireCmd::Mutating { .. } | WireCmd::Done { .. } => DaemonReply::Ack,
 
@@ -705,6 +814,7 @@ mod tests {
                 pid: 1,
                 local_id: i,
                 sock: format!("/s/{i}").into(),
+                focused: u64::from(i),
             })
             .collect();
         for _ in 0..1000 {
@@ -798,6 +908,7 @@ mod tests {
             let cmd: Command = serde_json::from_str(line.trim()).ok()?;
             let reply = match &cmd {
                 Command::Snapshot { .. } => CommandResult::State { snapshot },
+                Command::OpenTab { .. } => CommandResult::TabId { id: 5 },
                 other => CommandResult::Text {
                     text: format!("{:?}", other.window_id()),
                 },
@@ -960,10 +1071,77 @@ mod tests {
                     pane: Some(drake_core::state::PaneRole::Secondary),
                     activate: false,
                     path,
+                    select: None,
+                    activation_token: None,
                 } if path == std::path::Path::new("/x")
             ),
             "{got:?}"
         );
+    }
+
+    /// "Show in folder" goes to the most recently focused window as its
+    /// `open_tab`, carrying the file and the token; a window whose socket
+    /// is gone is dropped and the next one is tried.
+    #[test]
+    fn show_in_folder_goes_to_the_most_recently_focused_reachable_window() {
+        let dir = scratch("show-in-folder");
+        let state = DaemonState::new();
+        let sock = dir.join("w1.sock");
+        let server = fake_window(&sock, 7, dir.to_path_buf());
+        let used = block(state.register(10, 7, sock.clone(), None));
+        let idle = block(state.register(11, 1, dir.join("idle.sock"), None));
+        assert!(
+            block(state.focused(&sock)),
+            "a registered window takes focus"
+        );
+        let gone = block(state.register(12, 1, dir.join("gone.sock"), None));
+        let order: Vec<u32> = block(state.by_focus()).iter().map(|w| w.id).collect();
+        assert_eq!(
+            order,
+            vec![gone, used, idle],
+            "the newest registration counts as focused"
+        );
+        let line = format!(
+            r#"{{"protocol":{DAEMON_PROTOCOL},"cmd":"ShowInFolder","path":"/d","select":"/d/f","activation_token":"tok"}}"#
+        );
+        let reply = block(reply_for(&line, &state, Vec::new()));
+        let got = server.join().expect("fake window").expect("a command");
+        assert!(
+            matches!(
+                &got,
+                Command::OpenTab {
+                    window_id: 7,
+                    pane: None,
+                    activate: true,
+                    path,
+                    select: Some(select),
+                    activation_token: Some(token),
+                } if path == std::path::Path::new("/d")
+                    && select == std::path::Path::new("/d/f")
+                    && token == "tok"
+            ),
+            "{got:?}"
+        );
+        assert!(
+            matches!(reply, DaemonReply::Shown { window_id, tab: 5 } if window_id == used),
+            "{reply:?}"
+        );
+        let left: Vec<u32> = block(state.list()).into_iter().map(|w| w.id).collect();
+        assert_eq!(left, vec![used, idle], "the unreachable window was dropped");
+        assert!(
+            !block(state.focused(&dir.join("gone.sock"))),
+            "a dropped window's focus is ignored"
+        );
+    }
+
+    #[test]
+    fn show_in_folder_without_a_window_is_refused() {
+        let state = DaemonState::new();
+        let line = format!(r#"{{"protocol":{DAEMON_PROTOCOL},"cmd":"ShowInFolder","path":"/d"}}"#);
+        let DaemonReply::Error { message } = block(reply_for(&line, &state, Vec::new())) else {
+            panic!("routed without a window")
+        };
+        assert_eq!(message, "no drake window is open");
     }
 
     #[test]

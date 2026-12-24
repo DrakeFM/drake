@@ -102,6 +102,11 @@ pub enum DaemonReply {
     Windows {
         windows: Vec<WindowInfo>,
     },
+    /// `ShowInFolder` opened the folder as tab `tab` of window `window_id`.
+    Shown {
+        window_id: u32,
+        tab: u64,
+    },
     Cmd {
         result: crate::command::CommandResult,
     },
@@ -139,6 +144,25 @@ pub enum WireCmd {
     },
     UnregisterWindow {
         sock: PathBuf,
+    },
+    /// A registered window became the active toplevel; draked keeps the
+    /// order for [`WireCmd::ShowInFolder`].
+    WindowFocused {
+        sock: PathBuf,
+    },
+
+    // ── "Show in folder" from other programs (FileManager1) ─────────────────
+    /// Opens the folder `path` as a new tab of the most recently focused
+    /// window, selecting `select` once listed, through that window's
+    /// `open_tab`. Answers [`DaemonReply::Shown`], or an error when no
+    /// window is open or the window refused; the caller then opens a window
+    /// of its own.
+    ShowInFolder {
+        path: PathBuf,
+        #[serde(default)]
+        select: Option<PathBuf>,
+        #[serde(default)]
+        activation_token: Option<String>,
     },
 
     Mutating {

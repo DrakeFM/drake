@@ -4,7 +4,8 @@
 //!
 //! Each test starts `drake --file-manager1` on a private session bus and opens
 //! windows with `FileManager1.ShowFolders`, so every window lives in one
-//! process. The validation socket belongs to the first window (a later bind
+//! process; the test hook `DRAKE_TEST_FM1_NEW_WINDOWS` keeps `draked` from
+//! routing a call into an open window as a tab. The validation socket belongs to the first window (a later bind
 //! fails). The daemon scenarios also start `draked`. `--file-manager1` writes
 //! no tracing to stderr; the process's tracing log is
 //! `<root>/home/.local/state/drake/drake.log`.
@@ -65,6 +66,9 @@ impl FileManager {
             "DRAKE_LOG",
             Some(OsStr::new("debug,drake::core::scheduler=trace")),
         );
+        // Every ShowFolders opens a window of its own, also with draked,
+        // which would otherwise route it into the open window as a tab.
+        run.set_env("DRAKE_TEST_FM1_NEW_WINDOWS", Some(OsStr::new("1")));
         if run.daemon_binary.is_some() {
             run.start_daemon()?;
         }
