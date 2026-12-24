@@ -1753,6 +1753,82 @@ fn split_narrow_window_folds_the_secondary() {
     });
 }
 
+/// A secondary that comes back by itself leaves the focused pane and
+/// keyboard focus where they are: with focus in the primary it stays
+/// there, and with focus in the secondary when it folded, focus landed in
+/// the primary and stays there when the secondary returns. `Ctrl+P` still
+/// gives the secondary focus.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn split_unfolding_leaves_keyboard_focus_where_it_is() {
+    session("split_unfold_focus", "shallow", |b| {
+        let limit = wide_split(b)?;
+        let width = |px: i64| u64::try_from(px).unwrap_or(0);
+        let fold = |b: &mut Bindings| -> Result<()> {
+            b.run.set_window_size(width(limit - 40), 700)?;
+            b.settle_for(
+                "the secondary folds below the limit",
+                std::time::Duration::from_secs(8),
+                |b| {
+                    let (split, folded, ..) = fold_state(b)?;
+                    Ok(!split && folded)
+                },
+            )
+        };
+        let unfold = |b: &mut Bindings| -> Result<()> {
+            b.run.set_window_size(width(limit + 160), 700)?;
+            b.settle_for(
+                "a clearly wider window brings the secondary back",
+                std::time::Duration::from_secs(8),
+                |b| fold_state(b).map(|(split, ..)| split),
+            )?;
+            pause(1.0);
+            Ok(())
+        };
+        let in_primary = |b: &mut Bindings, what: &str| -> Result<()> {
+            let region = b.key("focus_region")?;
+            let pane = focused(b)?;
+            b.run
+                .record(what, json!({"focus_region": region, "focused": pane}))?;
+            require(
+                region == "file-view" && pane == "Primary",
+                format!("{what}: focus stays in the primary, not {region} / {pane}"),
+            )
+        };
+
+        chord(&["shift"], "F6")?;
+        b.settle("focus in the primary", |b| {
+            Ok(focused(b)? == "Primary" && b.key("focus_region")? == "file-view")
+        })?;
+        fold(b)?;
+        in_primary(b, "folded from the primary")?;
+        unfold(b)?;
+        in_primary(b, "back with focus in the primary")?;
+
+        tap("F6")?;
+        b.settle("focus in the secondary", |b| {
+            Ok(focused(b)? == "Secondary" && b.key("focus_region")? == "file-view-secondary")
+        })?;
+        fold(b)?;
+        b.settle("focus lands in the primary as the secondary folds", |b| {
+            Ok(focused(b)? == "Primary" && b.key("focus_region")? == "file-view")
+        })?;
+        unfold(b)?;
+        in_primary(b, "back after folding from the secondary")?;
+
+        chord(&["ctrl"], "p")?;
+        b.settle("Ctrl+P hides the secondary", |b| Ok(!split(b)?))?;
+        chord(&["ctrl"], "p")?;
+        b.settle("Ctrl+P shows it and gives it focus", |b| {
+            Ok(split(b)?
+                && focused(b)? == "Secondary"
+                && b.key("focus_region")? == "file-view-secondary")
+        })?;
+        let (_, _, steps, ..) = fold_state(b)?;
+        b.run.record("split-unfold-focus", json!({"folds": steps}))
+    });
+}
+
 /// A preview widened past what the panes leave wins: the secondary folds
 /// and the preview stays.
 #[test]

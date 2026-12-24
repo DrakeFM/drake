@@ -750,10 +750,10 @@ impl DrakeWindow {
                 self.toggle_preview();
                 self.imp().preview_folded.set(true);
                 self.note_fold("fold-preview");
-                self.split(true);
+                self.split(true, true);
             }
             Some(super::fold::SplitPlan::Show) | None => {
-                self.split(true);
+                self.split(true, true);
             }
         }
     }
@@ -793,13 +793,16 @@ impl DrakeWindow {
     /// Shows the secondary: its home tabs come back; without them, with
     /// `move_active` (`Ctrl+P`) and two tabs or more in the primary, the
     /// primary's active tab moves there; otherwise it opens with one tab on
-    /// the active tab's folder. It takes focus. A secondary coming back
-    /// after a fold passes `move_active` false: unfolding does not take a
-    /// tab away from the primary (and with no tab waiting it does not come
-    /// back at all, see `decide_folds`).
-    pub(crate) fn split(&self, move_active: bool) -> bool {
+    /// the active tab's folder. With `take_focus` it becomes the focused
+    /// pane and takes keyboard focus. A secondary coming back after a fold
+    /// passes both false: unfolding does not take a tab away from the
+    /// primary (and with no tab waiting it does not come back at all, see
+    /// `decide_folds`), and it leaves the focused pane and keyboard focus
+    /// where they are.
+    pub(crate) fn split(&self, move_active: bool, take_focus: bool) -> bool {
         tracing::debug!(
             move_active,
+            take_focus,
             returning = self.imp().panes.borrow().returning().len(),
             "pane: split requested"
         );
@@ -818,20 +821,36 @@ impl DrakeWindow {
             .borrow_mut()
             .open_tab(fresh.id.raw(), TabView::new(folder.clone()));
         let used = std::cell::Cell::new(false);
+        let focus = if take_focus {
+            FocusAfter::Pane(PaneRole::Secondary)
+        } else {
+            FocusAfter::Keep
+        };
         let shown = self.reshape(
             |p| {
-                p.show_secondary(None, || {
-                    used.set(true);
-                    Rc::clone(&fresh)
-                })
-                .is_some()
+                let focused = p.focused_role();
+                let shown = p
+                    .show_secondary(None, || {
+                        used.set(true);
+                        Rc::clone(&fresh)
+                    })
+                    .is_some();
+                if shown && !take_focus {
+                    p.set_focused(focused);
+                }
+                shown
             },
-            FocusAfter::Pane(PaneRole::Secondary),
+            focus,
         );
+        if shown && !take_focus {
+            self.keep_focus_out_of_the_secondary();
+        }
         if used.get() {
             tracing::debug!(tab = fresh.id.raw(), "pane: secondary opens with a new tab");
             self.start_tab(&fresh, folder, super::ViewKind::Detail, false);
-            self.focus_pane(PaneRole::Secondary);
+            if take_focus {
+                self.focus_pane(PaneRole::Secondary);
+            }
         } else {
             self.core().borrow_mut().close_tab(fresh.id.raw());
         }
@@ -839,6 +858,32 @@ impl DrakeWindow {
             tracing::debug!("pane: split refused, the primary would run empty");
         }
         shown
+    }
+
+    /// After the secondary came back without taking focus: keyboard focus
+    /// that a returning tab's widgets carried into the secondary goes back
+    /// to the focused pane's file list, so focus stays in the region it
+    /// was in. The focused pane is checked to have stayed.
+    fn keep_focus_out_of_the_secondary(&self) {
+        let focused = self.imp().panes.borrow().focused_role();
+        if focused != PaneRole::Primary {
+            tracing::warn!(
+                pane = ?focused,
+                "pane: the secondary came back without focus, yet it is the focused pane"
+            );
+        }
+        if self.focus_inside(self.imp().secondary_root.borrow().as_ref()) {
+            tracing::debug!(
+                pane = ?focused,
+                "pane: keyboard focus followed a returning tab into the secondary, it goes back"
+            );
+            self.focus_pane(focused);
+        } else {
+            tracing::debug!(
+                pane = ?focused,
+                "pane: the secondary came back, keyboard focus stays where it was"
+            );
+        }
     }
 
     /// Hides the secondary: its tabs move behind the primary's keeping
@@ -1445,7 +1490,7 @@ impl DrakeWindow {
                 self.decide_sidebar(true);
             }
             super::fold::Step::UnfoldSecondary => {
-                if self.split(false) {
+                if self.split(false, false) {
                     self.note_fold("unfold-secondary");
                 } else {
                     self.imp().secondary_folded.set(false);
