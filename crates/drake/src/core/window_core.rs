@@ -65,6 +65,8 @@ pub struct WindowCore {
     pending_reversal: Option<(crate::ops::history::Pin, Uuid)>,
     /// The running reversal's job and the target pinned when it started.
     reversal_pin: Option<(Uuid, crate::ops::history::Pin)>,
+    /// Information a finished reversal leaves for the status bar.
+    notice: Option<String>,
     pub trash_reports:
         std::collections::VecDeque<(Uuid, crate::ops::trash_batch::report::TrashReport)>,
     pub jobs: JobManager,
@@ -92,6 +94,7 @@ impl WindowCore {
             undo: crate::ops::history::History::new(),
             pending_reversal: None,
             reversal_pin: None,
+            notice: None,
             trash_reports: std::collections::VecDeque::new(),
             jobs: JobManager::new(),
             mode: start_mode(),
@@ -400,12 +403,24 @@ fn start_job(core: &Rc<RefCell<WindowCore>>, plan: JobPlan) -> CommandResult {
 
     let lock_paths = plan.lock_paths();
     let id = crate::core::window_core::next_job_id();
-    if !lock_paths.is_empty() && !crate::WRITE_LOCK.try_register_job(id, &lock_paths) {
+    let claims = plan.claims(id);
+    let label = crate::ops::jobs::label(kind, &sources, destination.as_deref());
+    let holder = crate::write_lock::Holder {
+        kind: format!("{kind:?}").to_lowercase(),
+        label: label.clone(),
+    };
+    if (!lock_paths.is_empty() || !claims.is_empty())
+        && !crate::WRITE_LOCK.try_register_claimed(id, &lock_paths, &claims, holder)
+    {
         tracing::warn!("write-lock: {:?} refused, scope busy", kind);
         return CommandResult::error(crate::strings::msg_scope_busy(&lock_paths));
     }
+    let entered = enters_history(&plan);
     let spawned = c.jobs.spawn_with_id(id, plan);
     debug_assert_eq!(spawned, id);
+    if entered {
+        c.undo.start_entry(id, label, std::time::Instant::now());
+    }
     tracing::info!("job {id}: {:?} {} item(s) started", kind, sources.len());
     c.emit(Event::JobStarted {
         window_id,
@@ -419,6 +434,33 @@ fn start_job(core: &Rc<RefCell<WindowCore>>, plan: JobPlan) -> CommandResult {
 
 pub(crate) fn next_job_id() -> uuid::Uuid {
     uuid::Uuid::new_v4()
+}
+
+/// Every job that can commit undoable work enters the history when it
+/// starts; a permanent delete never does.
+fn enters_history(plan: &JobPlan) -> bool {
+    plan.kind != CoreJobKind::Delete
+}
+
+/// Ends job `id`'s history entry; returns the seq of its `Done` entry. A job
+/// that never entered the history (a permanent delete) changes nothing here.
+fn fold_entry(
+    c: &mut WindowCore,
+    id: Uuid,
+    finish: crate::ops::history::Finish<FileEdit>,
+) -> Option<u64> {
+    use crate::ops::history::Finish;
+    if c.undo.running_seq(id).is_none() && !matches!(finish, Finish::Done(_)) {
+        return None;
+    }
+    let before = c.undo.len();
+    let seq = c.undo.finish_entry(id, finish);
+    let depth = c.undo.len();
+    if seq.is_none() && depth != before {
+        let window_id = c.window_id;
+        c.emit(Event::UndoMoved { window_id, depth });
+    }
+    seq
 }
 
 pub fn handle_job_finished(
@@ -445,12 +487,16 @@ pub fn handle_job_finished(
 
     match outcome {
         WorkerOutcome::WrittenBytes { path, data } => {
-            let seq = c.undo.record(FileEdit::PastedBytes {
-                path: path.clone(),
-                data,
-                created: std::cell::Cell::new(true),
-            });
-            let edit = edit_ref(&c, Some(seq));
+            let seq = fold_entry(
+                &mut c,
+                id,
+                crate::ops::history::Finish::Done(FileEdit::PastedBytes {
+                    path: path.clone(),
+                    data,
+                    created: std::cell::Cell::new(true),
+                }),
+            );
+            let edit = edit_ref(&c, seq);
             let changes = vec![PathChange::Created { path: path.clone() }];
             c.emit(Event::FileOpDone {
                 window_id,
@@ -516,18 +562,18 @@ pub fn handle_job_finished(
                 _ => {}
             }
             let changes = job_changes(handle.kind, &leaves, &committed);
-            let mut node = None;
-            if let Some(edit_kind) = undoable {
-                if !leaves.is_empty() {
-                    node = Some(
-                        c.undo
-                            .record(ops_edit::job_edit(edit_kind, leaves, staging, taken)),
-                    );
-                    let depth = c.undo.len();
-                    c.emit(Event::UndoMoved { window_id, depth });
-                }
+            let finish = match undoable {
+                Some(edit_kind) if !leaves.is_empty() => crate::ops::history::Finish::Done(
+                    ops_edit::job_edit(edit_kind, leaves, staging, taken),
+                ),
+                _ => crate::ops::history::Finish::Nothing,
+            };
+            let seq = fold_entry(&mut c, id, finish);
+            if seq.is_some() {
+                let depth = c.undo.len();
+                c.emit(Event::UndoMoved { window_id, depth });
             }
-            let edit = edit_ref(&c, node);
+            let edit = edit_ref(&c, seq);
             if let Some(ack) = ack {
                 ack.ack();
             }
@@ -565,8 +611,8 @@ pub fn handle_job_finished(
             let op = mutation_file_op(&commit);
             let edit = ops_edit::committed_mutation_edit(commit);
             shelf_follow_edit(&mut c, &edit, true);
-            let seq = c.undo.record(edit);
-            let edit = edit_ref(&c, Some(seq));
+            let seq = fold_entry(&mut c, id, crate::ops::history::Finish::Done(edit));
+            let edit = edit_ref(&c, seq);
             let depth = c.undo.len();
             tracing::info!("job {id}: {op:?} done, {n} path(s) → depth {depth}");
             c.emit(Event::FileOpDone {
@@ -597,6 +643,7 @@ pub fn handle_job_finished(
         }
         WorkerOutcome::Trashed { report } => Some(finish_trash(&mut c, window_id, id, report)),
         WorkerOutcome::Cancelled => {
+            fold_entry(&mut c, id, crate::ops::history::Finish::Nothing);
             tracing::info!("job {id}: cancelled");
             c.emit(Event::FileOpDone {
                 window_id,
@@ -613,8 +660,16 @@ pub fn handle_job_finished(
             Some(JobResult::Cancelled)
         }
         WorkerOutcome::Failed {
-            message, no_trash, ..
+            message,
+            no_trash,
+            known,
         } => {
+            let finish = if known {
+                crate::ops::history::Finish::Nothing
+            } else {
+                crate::ops::history::Finish::Unknown
+            };
+            fold_entry(&mut c, id, finish);
             tracing::warn!("{message}");
             let result = JobResult::Failed { message, no_trash };
             c.emit(Event::FileOpDone {
@@ -631,8 +686,12 @@ pub fn handle_job_finished(
             });
             Some(result)
         }
-        WorkerOutcome::HandedOver => Some(handed_over(&mut c, window_id, id)),
+        WorkerOutcome::HandedOver => {
+            fold_entry(&mut c, id, crate::ops::history::Finish::Unknown);
+            Some(handed_over(&mut c, window_id, id))
+        }
         WorkerOutcome::Reverted { .. } | WorkerOutcome::ReversalCancelled { .. } => {
+            fold_entry(&mut c, id, crate::ops::history::Finish::Unknown);
             tracing::error!("non-reversal job {id} produced a Reverted outcome");
             let result = JobResult::failed("internal: unexpected reversal outcome");
             c.emit(Event::JobFinished {
@@ -676,6 +735,7 @@ fn finish_trash(
     let trashed = report.trashed();
     let n = report.trashed_count();
     let (edit, changes) = if trashed.is_empty() {
+        fold_entry(c, id, crate::ops::history::Finish::Nothing);
         (None, Vec::new())
     } else {
         let commit = crate::core::effect::MutationCommit::Trash {
@@ -684,8 +744,8 @@ fn finish_trash(
         let changes = mutation_changes(&commit);
         let edit = ops_edit::committed_mutation_edit(commit);
         shelf_follow_edit(c, &edit, true);
-        let seq = c.undo.record(edit);
-        (edit_ref(c, Some(seq)), changes)
+        let seq = fold_entry(c, id, crate::ops::history::Finish::Done(edit));
+        (edit_ref(c, seq), changes)
     };
     let depth = c.undo.len();
     tracing::info!(
@@ -1034,6 +1094,10 @@ fn finalize_reversal(
             tracing::info!("job {id}: {direction:?} done → depth {depth}");
             if let Some(edit) = &edit {
                 shelf_after_reversal(c, edit, direction);
+                let skipped = pin.as_ref().map_or(0, |p| p.skipped.len());
+                if direction == Direction::Undo && skipped > 0 {
+                    c.notice = Some(crate::strings::msg_undid_skipping(edit, skipped));
+                }
             }
             c.emit(Event::UndoMoved { window_id, depth });
             c.emit(Event::JobFinished {
@@ -1449,28 +1513,110 @@ impl WindowCore {
             pending: self.pending_reversal.as_ref().map(|(pin, _)| pin.clone()),
         }
     }
+
+    /// The information a finished reversal leaves for the window's status
+    /// bar, taken once.
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
+    }
 }
 
-fn undo(core: &Rc<RefCell<WindowCore>>) -> CommandResult {
+/// What an undo request does now.
+#[derive(Debug)]
+pub enum UndoStep {
+    /// Decided: a reversal started, or the reason none did.
+    Done(CommandResult),
+    /// Job `job` (entry `seq`) started less than the job-row grace ago; ask
+    /// again once it finishes or at `until`, whichever comes first.
+    Wait {
+        job: Uuid,
+        seq: u64,
+        until: std::time::Instant,
+    },
+}
+
+fn job_grace() -> std::time::Duration {
+    std::time::Duration::from_millis(crate::config::get().jobs_bar.job_grace_ms)
+}
+
+fn conflict_of(edit: &FileEdit) -> Option<crate::write_lock::Conflict> {
+    crate::WRITE_LOCK.conflict(&edit.claims(), None)
+}
+
+/// Plans an undo at `now` and starts it, or says why not, or asks the caller
+/// to wait for a job younger than the job-row grace.
+pub fn request_undo(core: &Rc<RefCell<WindowCore>>, now: std::time::Instant) -> UndoStep {
+    let window_id = core.borrow().window_id;
+    let _span = tracing::info_span!("dispatch", window_id).entered();
     let plan = {
         let c = core.borrow();
-        crate::ops::history::plan_undo(
-            &c.undo,
-            &c.fence(),
-            &|_| None,
-            std::time::Instant::now(),
-            std::time::Duration::ZERO,
-        )
+        crate::ops::history::plan_undo(&c.undo, &c.fence(), &conflict_of, now, job_grace())
     };
-    reversal_from_plan(core, Direction::Undo, plan)
+    log_decision(Direction::Undo, &plan);
+    match plan {
+        crate::ops::history::Plan::Wait { job, seq, until } => UndoStep::Wait { job, seq, until },
+        other => UndoStep::Done(reversal_from_plan(core, Direction::Undo, other)),
+    }
+}
+
+/// Plans a redo and starts it, or says why not. A redo never waits.
+pub fn request_redo(core: &Rc<RefCell<WindowCore>>) -> CommandResult {
+    let window_id = core.borrow().window_id;
+    let _span = tracing::info_span!("dispatch", window_id).entered();
+    let plan = {
+        let c = core.borrow();
+        crate::ops::history::plan_redo(&c.undo, &c.fence(), &conflict_of)
+    };
+    log_decision(Direction::Redo, &plan);
+    reversal_from_plan(core, Direction::Redo, plan)
+}
+
+/// The core alone cannot wait: a young job reads as still running, so no
+/// older entry is undone in its place.
+fn undo(core: &Rc<RefCell<WindowCore>>) -> CommandResult {
+    match request_undo(core, std::time::Instant::now()) {
+        UndoStep::Done(result) => result,
+        UndoStep::Wait { seq, .. } => {
+            let label = core
+                .borrow()
+                .undo
+                .running_at(seq)
+                .map_or_default(|r| r.label.clone());
+            CommandResult::Text {
+                text: crate::strings::msg_nothing_to_undo_yet(&label),
+            }
+        }
+    }
 }
 
 fn redo(core: &Rc<RefCell<WindowCore>>) -> CommandResult {
-    let plan = {
-        let c = core.borrow();
-        crate::ops::history::plan_redo(&c.undo, &c.fence(), &|_| None)
-    };
-    reversal_from_plan(core, Direction::Redo, plan)
+    request_redo(core)
+}
+
+fn log_decision(direction: Direction, plan: &crate::ops::history::Plan) {
+    use crate::ops::history::Plan;
+    match plan {
+        Plan::Target { seq, skipped } => {
+            let decision = if skipped.is_empty() { "target" } else { "skip" };
+            tracing::info!(target: "drake::undo", decision, ?direction, target_seq = seq, ?skipped, "undo decision");
+        }
+        Plan::Wait { job, seq, until } => {
+            let ms = until
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis();
+            tracing::info!(target: "drake::undo", decision = "wait", ?direction, cause = %job, waiting_for_seq = seq, at_most_ms = ms, "undo decision");
+        }
+        Plan::Refuse { seq, conflict: c } => {
+            tracing::info!(target: "drake::undo", decision = "refuse", ?direction, target_seq = seq, cause = %c.job, kind = %c.kind,
+                path = %c.path.display(), claimed = %c.claimed.display(), claimed_access = ?c.claimed_access, "undo decision");
+        }
+        Plan::Nothing { running } => {
+            tracing::info!(target: "drake::undo", decision = "nothing", ?direction, running = ?running, "undo decision");
+        }
+        Plan::Fenced(reason) => {
+            tracing::info!(target: "drake::undo", decision = "fenced", ?direction, cause = ?reason, "undo decision");
+        }
+    }
 }
 
 fn reversal_from_plan(
@@ -1481,6 +1627,11 @@ fn reversal_from_plan(
     use crate::ops::history::{Fenced, Plan};
     match plan {
         Plan::Target { seq, skipped } => start_reversal(core, direction, seq, skipped),
+        Plan::Nothing {
+            running: Some(label),
+        } if direction == Direction::Undo => CommandResult::Text {
+            text: crate::strings::msg_nothing_to_undo_yet(&label),
+        },
         Plan::Nothing { .. } | Plan::Wait { .. } => CommandResult::Text {
             text: match direction {
                 Direction::Undo => crate::strings::MSG_NOTHING_LEFT_TO_UNDO,
@@ -1488,8 +1639,9 @@ fn reversal_from_plan(
             }
             .into(),
         },
-        Plan::Refuse { conflict, .. } => {
-            CommandResult::error(crate::strings::msg_scope_busy(&[conflict.claimed]))
+        Plan::Refuse { seq, conflict } => {
+            let edit = core.borrow().undo.edit_at(seq).cloned();
+            refusal(direction, edit.as_ref(), &conflict)
         }
         Plan::Fenced(Fenced::ReversalRunning) => {
             CommandResult::error(crate::strings::MSG_UNDO_REDO_IN_PROGRESS)
@@ -1500,17 +1652,28 @@ fn reversal_from_plan(
     }
 }
 
+/// The refusal of an undo or redo of `edit` whose paths a running job uses.
+fn refusal(
+    direction: Direction,
+    edit: Option<&FileEdit>,
+    conflict: &crate::write_lock::Conflict,
+) -> CommandResult {
+    let what = edit.map_or_default(ToString::to_string);
+    CommandResult::error(match direction {
+        Direction::Undo => crate::strings::msg_cant_undo(&what, &conflict.label, &conflict.claimed),
+        Direction::Redo => crate::strings::msg_cant_redo(&what, &conflict.label, &conflict.claimed),
+    })
+}
+
 fn start_reversal(
     core: &Rc<RefCell<WindowCore>>,
     direction: Direction,
     target: u64,
     skipped: Vec<u64>,
 ) -> CommandResult {
-    if !core.borrow().jobs.is_empty() {
-        return CommandResult::error(crate::strings::MSG_OP_STILL_RUNNING);
-    }
     let retry = core.borrow().pending_reversal.as_ref().map(|(_, id)| *id);
     let Some(edit) = core.borrow().undo.edit_at(target).cloned() else {
+        tracing::warn!(target: "drake::undo", target_seq = target, ?direction, "the planned target is not a finished entry");
         return CommandResult::error(match direction {
             Direction::Undo => crate::strings::MSG_NOTHING_LEFT_TO_UNDO,
             Direction::Redo => crate::strings::MSG_NOTHING_LEFT_TO_REDO,
@@ -1518,8 +1681,19 @@ fn start_reversal(
     };
     let paths = edit.lock_paths();
     let id = next_job_id();
-    if !crate::WRITE_LOCK.try_register_job(id, &paths) {
-        return CommandResult::error(crate::strings::msg_scope_busy(&paths));
+    let verb = match direction {
+        Direction::Undo => "undo",
+        Direction::Redo => "redo",
+    };
+    let holder = crate::write_lock::Holder {
+        kind: verb.into(),
+        label: format!("{verb} of {edit}"),
+    };
+    if let Err(conflict) = crate::WRITE_LOCK.try_register_reversal(id, &edit.claims(), holder) {
+        tracing::info!(target: "drake::undo", decision = "refuse", ?direction, target_seq = target,
+            cause = %conflict.job, kind = %conflict.kind, path = %conflict.path.display(),
+            claimed = %conflict.claimed.display(), "undo decision at registration");
+        return refusal(direction, Some(&edit), &conflict);
     }
     let kind = match &edit {
         FileEdit::Job {
@@ -2050,6 +2224,183 @@ mod tests {
             out.push(ev.event);
         }
         out
+    }
+
+    /// A job of kind `kind` running for a while, with `claims`, as `start_job`
+    /// registers it, without a worker.
+    fn running_job(
+        core: &Rc<RefCell<WindowCore>>,
+        kind: CoreJobKind,
+        label: &str,
+        claims: &[crate::write_lock::Claim],
+    ) -> Uuid {
+        let id = Uuid::new_v4();
+        let holder = crate::write_lock::Holder {
+            kind: "copy".into(),
+            label: label.into(),
+        };
+        assert!(crate::WRITE_LOCK.try_register_claimed(id, &[], claims, holder));
+        let mut c = core.borrow_mut();
+        c.jobs.track_synthetic(id, kind);
+        let started = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(5))
+            .unwrap_or_else(std::time::Instant::now);
+        c.undo.start_entry(id, label.into(), started);
+        id
+    }
+
+    #[test]
+    fn undo_skips_a_running_copy_and_its_finish_stays_undoable_in_place() {
+        use crate::ops::history::Breakage;
+        use crate::write_lock::Claim;
+        let base = crate::scratch::Scratch::new("drake-undo-skip");
+        crate::ops::recovery::set_jobs_base_for_test(base.join("data"));
+        let made = base.join("made");
+        std::fs::create_dir_all(&made).unwrap();
+        let core = WindowCore::new(0, base.to_path_buf());
+        core.borrow_mut().undo.record(FileEdit::MkDir {
+            path: made.clone(),
+            created: std::cell::Cell::new(true),
+        });
+        let (src, dst) = (base.join("src"), base.join("dst/src"));
+        let copy = running_job(
+            &core,
+            CoreJobKind::Copy,
+            "Copy src to dst",
+            &[Claim::read(&src), Claim::write(&dst)],
+        );
+
+        let CommandResult::JobStarted { id } = undo(&core) else {
+            panic!("the undo starts beside the running copy");
+        };
+        assert!(crate::WRITE_LOCK.is_blocked(std::slice::from_ref(&made)));
+        let leaf = ops_edit::Leaf::created(src.clone(), dst.clone());
+        handle_job_finished(
+            &core,
+            copy,
+            WorkerOutcome::Ok {
+                committed: vec![dst.clone()],
+                leaves: vec![leaf],
+                staging: base.join("staging"),
+                ack: None,
+            },
+        );
+        assert_eq!(
+            core.borrow().undo.len(),
+            2,
+            "the copy finished during the undo"
+        );
+        handle_job_finished(
+            &core,
+            id,
+            WorkerOutcome::Reverted {
+                breakage: Breakage::None,
+                message: None,
+                edit: None,
+                retry: None,
+                ack: None,
+            },
+        );
+        assert_eq!(core.borrow().undo.len(), 1, "only the copy is left to undo");
+        let notice = core.borrow_mut().take_notice().expect("a notice");
+        assert!(notice.starts_with("Undid mkdir"), "{notice}");
+        assert!(notice.ends_with("1 running operation skipped"), "{notice}");
+        let history = core.borrow().undo.display().to_string();
+        assert!(
+            history.lines().nth(1).is_some_and(|l| l.contains("copy")),
+            "{history}"
+        );
+        drop(base);
+    }
+
+    #[test]
+    fn undo_is_refused_while_a_running_job_reads_its_paths() {
+        use crate::write_lock::Claim;
+        let base = crate::scratch::Scratch::new("drake-undo-refused");
+        let core = WindowCore::new(0, base.to_path_buf());
+        core.borrow_mut().undo.record(FileEdit::Rename {
+            dir: base.to_path_buf(),
+            old: "A".into(),
+            new: "B".into(),
+        });
+        let b = base.join("B");
+        let copy = running_job(
+            &core,
+            CoreJobKind::Copy,
+            "Copy B to dst",
+            &[Claim::read(&b), Claim::write(base.join("dst/B"))],
+        );
+        let CommandResult::Error { message } = undo(&core) else {
+            panic!("the undo is refused");
+        };
+        assert!(message.starts_with("Can't undo rename"), "{message}");
+        assert!(
+            message.ends_with(&format!("Copy B to dst is using {}", b.display())),
+            "{message}"
+        );
+        assert!(
+            !crate::WRITE_LOCK.is_blocked(&[base.join("A")]),
+            "nothing registered"
+        );
+        assert_eq!(core.borrow().undo.len(), 1, "nothing changed");
+        crate::WRITE_LOCK.release_job(copy);
+        drop(base);
+    }
+
+    #[test]
+    fn an_unknown_outcome_becomes_a_barrier_and_a_cancel_leaves_no_entry() {
+        let core = WindowCore::new(0, PathBuf::from("/tmp"));
+        core.borrow_mut().undo.record(FileEdit::MkDir {
+            path: PathBuf::from("/tmp/drake-test-never-made"),
+            created: std::cell::Cell::new(true),
+        });
+        let cancelled = running_job(&core, CoreJobKind::Copy, "Copy a", &[]);
+        handle_job_finished(&core, cancelled, WorkerOutcome::Cancelled);
+        assert_eq!(core.borrow().undo.len(), 1);
+        assert!(!core.borrow().undo.display().to_string().contains("Copy a"));
+
+        let unknown = running_job(&core, CoreJobKind::Mutate, "Change x", &[]);
+        handle_job_finished(
+            &core,
+            unknown,
+            WorkerOutcome::Failed {
+                message: "rename timed out; outcome unknown".into(),
+                no_trash: false,
+                known: false,
+            },
+        );
+        assert_eq!(core.borrow().undo.len(), 0, "the barrier stops undo");
+        assert!(core
+            .borrow()
+            .undo
+            .display()
+            .to_string()
+            .contains("Change x (outcome unknown)"));
+        assert!(matches!(undo(&core), CommandResult::Text { .. }));
+    }
+
+    #[test]
+    fn a_young_running_job_reads_as_still_running_without_the_window() {
+        let core = WindowCore::new(0, PathBuf::from("/tmp"));
+        core.borrow_mut().undo.record(FileEdit::MkDir {
+            path: PathBuf::from("/tmp/drake-test-never-made-2"),
+            created: std::cell::Cell::new(true),
+        });
+        let id = Uuid::new_v4();
+        core.borrow_mut()
+            .jobs
+            .track_synthetic(id, CoreJobKind::Mutate);
+        core.borrow_mut()
+            .undo
+            .start_entry(id, "Change y".into(), std::time::Instant::now());
+        match request_undo(&core, std::time::Instant::now()) {
+            UndoStep::Wait { job, .. } => assert_eq!(job, id),
+            UndoStep::Done(other) => panic!("expected a wait, got {other:?}"),
+        }
+        let CommandResult::Text { text } = undo(&core) else {
+            panic!("a text");
+        };
+        assert_eq!(text, "Nothing to undo yet: Change y is still running");
     }
 
     #[test]

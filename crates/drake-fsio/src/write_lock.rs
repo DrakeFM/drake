@@ -9,14 +9,14 @@ fn overlaps(a: &Path, b: &Path) -> bool {
 }
 
 /// How an operation uses a path it claims.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Access {
     Read,
     Write,
 }
 
 /// An absolute path an operation reads or writes, captured when it starts.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Claim {
     pub path: PathBuf,
     pub access: Access,
@@ -118,12 +118,15 @@ impl WriteLock {
             locked.insert(p.clone());
         }
         self.by_job.lock().unwrap().insert(id, lock.to_vec());
-        let mut all: Vec<Claim> = lock.iter().cloned().map(Claim::write).collect();
-        for claim in claims {
-            if !all.contains(claim) {
-                all.push(claim.clone());
-            }
-        }
+        // A set, not a scan: a transfer of thousands of sources claims each.
+        let mut seen = HashSet::new();
+        let all: Vec<Claim> = lock
+            .iter()
+            .cloned()
+            .map(Claim::write)
+            .chain(claims.iter().cloned())
+            .filter(|c| seen.insert(c.clone()))
+            .collect();
         self.store_claims(id, holder, all);
         true
     }

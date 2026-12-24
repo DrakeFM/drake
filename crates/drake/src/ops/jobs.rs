@@ -553,7 +553,11 @@ impl HandOverSlot {
 }
 
 /// A job's display label in draked's list.
-fn label(kind: JobKind, sources: &[PathBuf], destination: Option<&std::path::Path>) -> String {
+pub(crate) fn label(
+    kind: JobKind,
+    sources: &[PathBuf],
+    destination: Option<&std::path::Path>,
+) -> String {
     let verb = match kind {
         JobKind::Copy => "Copy",
         JobKind::Move => "Move",

@@ -959,8 +959,12 @@ impl DrakeWindow {
                         };
                         let folded = wcore::handle_job_finished(&core, id, outcome);
                         unpark_core_if_idle(&core);
+                        let notice = core.borrow_mut().take_notice();
                         if let Some(result) = folded {
                             if let Some(win) = win_weak.upgrade() {
+                                if let Some(notice) = notice {
+                                    win.show_status_message(&notice, tracing::Level::INFO);
+                                }
                                 if let Some(path) = created {
                                     if let Some((pending, _, _)) =
                                         win.imp().new_item_jobs.borrow_mut().get_mut(&id)

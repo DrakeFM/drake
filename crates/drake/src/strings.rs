@@ -705,7 +705,23 @@ pub const MSG_NOTHING_LEFT_TO_REDO: &str = "nothing left to redo";
 pub const MSG_UNDONE: &str = "undone";
 pub const MSG_REDONE: &str = "redone";
 pub const MSG_UNDO_REDO_IN_PROGRESS: &str = "an undo/redo is in progress — please wait";
-pub const MSG_OP_STILL_RUNNING: &str = "a file operation is still running — wait for it to finish";
+
+pub fn msg_cant_undo(edit: &str, job: &str, path: &std::path::Path) -> String {
+    format!("Can't undo {edit}: {job} is using {}", path.display())
+}
+
+pub fn msg_cant_redo(edit: &str, job: &str, path: &std::path::Path) -> String {
+    format!("Can't redo {edit}: {job} is using {}", path.display())
+}
+
+pub fn msg_nothing_to_undo_yet(job: &str) -> String {
+    format!("Nothing to undo yet: {job} is still running")
+}
+
+pub fn msg_undid_skipping(edit: impl std::fmt::Display, skipped: usize) -> String {
+    let s = if skipped == 1 { "" } else { "s" };
+    format!("Undid {edit}; {skipped} running operation{s} skipped")
+}
 
 pub fn msg_undo_broken_step(err: impl std::fmt::Display) -> String {
     format!("can't undo past a broken step: {err}")
