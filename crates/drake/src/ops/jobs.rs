@@ -803,6 +803,7 @@ impl JobManager {
                 phase: phase.clone(),
                 slot: slot.clone(),
                 label: label(plan.kind, &plan.sources, None),
+                claims: crate::ops::handover::display_claims(&plan.claims(id)),
             };
             self.spawn_trash_job(task, operands, cancel_rx, detach_rx, cohort);
             handover = Some((HeldKind::Trash, slot));
@@ -816,6 +817,7 @@ impl JobManager {
                 phase: phase.clone(),
                 slot: slot.clone(),
                 label: label(plan.kind, &plan.sources, plan.destination.as_deref()),
+                claims: crate::ops::handover::display_claims(&plan.claims(id)),
             };
             self.spawn_transfer_child(task, &plan, cancel_rx, detach_rx, cohort);
             handover = Some((HeldKind::Transfer, slot));
@@ -957,6 +959,7 @@ impl JobManager {
                                 state: serde_json::to_value(&detached.parts.state)
                                     .unwrap_or(serde_json::Value::Null),
                                 tail: &detached.parts.tail,
+                                claims: task.claims.clone(),
                             };
                             if task.send(offer, &detached.parts).await {
                                 detached.release();
@@ -1052,6 +1055,7 @@ impl JobManager {
             phase: phase.clone(),
             slot: slot.clone(),
             label: format!("{verb}: {}", label(label_kind, &sources, None)),
+            claims: crate::ops::handover::display_claims(&edit.claims()),
         };
         let paths = crate::ops::handover::display_paths(&sources);
         self.jobs.insert(
@@ -1096,6 +1100,7 @@ impl JobManager {
                                 state: serde_json::to_value(&detached.parts.state)
                                     .unwrap_or(serde_json::Value::Null),
                                 tail: &detached.parts.tail,
+                                claims: task.claims.clone(),
                             };
                             if task.send(offer, &detached.parts).await {
                                 detached.release();
@@ -1198,6 +1203,8 @@ impl JobManager {
 
 /// What a capable job's task keeps for a hand-over.
 struct Task {
+    /// The job's claims, for `draked`'s display.
+    claims: serde_json::Value,
     id: Uuid,
     progress: Arc<Progress>,
     phase: Phase,
@@ -1236,6 +1243,7 @@ async fn transfer_outcome(
                 state: serde_json::to_value(&detached.parts.state)
                     .unwrap_or(serde_json::Value::Null),
                 tail: &detached.parts.tail,
+                claims: task.claims.clone(),
             };
             if task.send(offer, &detached.parts).await {
                 detached.release();

@@ -154,6 +154,8 @@ pub struct Offer<'a> {
     pub journal: Option<String>,
     pub state: serde_json::Value,
     pub tail: &'a [u8],
+    /// The job's claims, display only.
+    pub claims: serde_json::Value,
 }
 
 /// Sends a detached job's helper to `draked`. `Ok` means the point of no
@@ -188,7 +190,7 @@ pub async fn hand_over<S>(
         stderr: fds.stderr.is_some(),
         state: offer.state,
         tail: offer.tail.to_vec(),
-        claims: None,
+        claims: Some(offer.claims),
         origin: JobOrigin {
             pid: std::process::id(),
             window: ctx.window_id,
@@ -261,9 +263,41 @@ pub fn display_paths(paths: &[std::path::PathBuf]) -> Vec<String> {
     paths.iter().map(|p| p.display().to_string()).collect()
 }
 
+/// A job's claims for `draked`'s display: `[{"path", "access"}]`, paths
+/// lossily as text.
+pub fn display_claims(claims: &[crate::write_lock::Claim]) -> serde_json::Value {
+    use crate::write_lock::Access;
+    claims
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "path": c.path.display().to_string(),
+                "access": match c.access {
+                    Access::Read => "read",
+                    Access::Write => "write",
+                },
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claims_travel_as_display_text() {
+        use crate::write_lock::Claim;
+        use std::os::unix::ffi::OsStrExt;
+        let raw = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/a/\xff"));
+        let shown = display_claims(&[Claim::read("/s/a"), Claim::write(raw)]);
+        assert_eq!(
+            shown[0],
+            serde_json::json!({"path": "/s/a", "access": "read"})
+        );
+        assert_eq!(shown[1]["access"], "write");
+        assert_eq!(shown[1]["path"], "/a/\u{fffd}");
+    }
 
     const ABI: &str = "abi-1";
 

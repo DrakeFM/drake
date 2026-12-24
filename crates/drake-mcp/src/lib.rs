@@ -394,6 +394,9 @@ impl DrakeServer {
         }
     }
 
+    /// The window's undo history, newest first from the cursor: finished
+    /// operations, running ones in place marked `(running)`, and operations
+    /// whose outcome is unknown marked `(outcome unknown)`, where undo stops.
     #[tool]
     async fn undo_history(&self, params: Parameters<OptWindowIdParam>) -> String {
         let window_id = match self.manager.window(params.0.window_id).await {
@@ -478,6 +481,10 @@ impl DrakeServer {
         }
     }
 
+    /// Undoes the window's newest finished operation; running operations are
+    /// skipped, and one that started less than the job-row grace ago is
+    /// waited for. Refused (error) while an undo or redo runs in the window,
+    /// or when the undo would touch a running operation's paths.
     #[tool]
     async fn undo(&self, params: Parameters<OptWindowIdParam>) -> String {
         let window_id = match self.manager.window(params.0.window_id).await {
@@ -490,6 +497,9 @@ impl DrakeServer {
         }
     }
 
+    /// Redoes the operation the last undo reverted. Refused (error) while an
+    /// undo or redo runs in the window, or when the redo would touch a
+    /// running operation's paths.
     #[tool]
     async fn redo(&self, params: Parameters<OptWindowIdParam>) -> String {
         let window_id = match self.manager.window(params.0.window_id).await {
