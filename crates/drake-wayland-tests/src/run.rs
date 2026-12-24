@@ -239,12 +239,17 @@ impl Run {
     /// Starts `drake --debug <A>` as the app under test, logging to
     /// `<name>.log`, and waits for its validation and window sockets.
     pub fn start_gui(&mut self, name: &str) -> Result<()> {
-        let binary = self.binary.clone();
         let a = self.a.clone();
-        let index = self.spawn(
-            [binary.as_os_str(), OsStr::new("--debug"), a.as_os_str()],
-            name,
-        )?;
+        self.start_gui_with(name, &[a.as_os_str()])
+    }
+
+    /// Starts `drake --debug <args>` as the app under test, logging to
+    /// `<name>.log`, and waits for its validation and window sockets.
+    pub fn start_gui_with(&mut self, name: &str, args: &[&OsStr]) -> Result<()> {
+        let binary = self.binary.clone();
+        let mut argv = vec![binary.as_os_str(), OsStr::new("--debug")];
+        argv.extend_from_slice(args);
+        let index = self.spawn(argv, name)?;
         self.app = Some(index);
         let pid = self.app_pid()?;
         let (root, validation) = (self.root.clone(), self.validation.clone());

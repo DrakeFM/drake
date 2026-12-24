@@ -188,10 +188,22 @@ impl Default for ZoxideSection {
     }
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize)]
 #[serde(default)]
 pub struct TabsSection {
     pub always_show_strip: bool,
+    /// `drake` without a path brings back the panes and tabs of the last
+    /// window closed.
+    pub restore: bool,
+}
+
+impl Default for TabsSection {
+    fn default() -> Self {
+        Self {
+            always_show_strip: false,
+            restore: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]

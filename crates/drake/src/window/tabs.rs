@@ -1476,9 +1476,12 @@ impl DrakeWindow {
     /// settings.
     pub(super) fn start_tab(&self, tab: &Rc<Tab>, folder: PathBuf, view: ViewKind, flat: bool) {
         let replace = !tab.nav_history.borrow().is_empty();
+        let restoring = tab.restoring.replace(false);
         self.with_tab(tab, || {
             if replace {
                 self.navigate_intent(&folder, NavIntent::ReplacePos(tab.nav_pos.get()));
+            } else if restoring {
+                self.navigate_intent(&folder, NavIntent::Restore);
             } else {
                 self.navigate(folder);
             }

@@ -49,6 +49,12 @@ pub struct Tab {
     /// False from the moment the tab is closed until it is reopened: a late
     /// result bound to a closed tab changes nothing.
     pub open: Cell<bool>,
+    /// The tab comes back from a stored layout: its first navigation opens
+    /// the nearest existing parent of a folder that is gone.
+    pub restoring: Cell<bool>,
+    /// The restored tab was in flat view: it comes back once its first
+    /// folder is listed, as a navigation ends flat view.
+    pub restore_flat: Cell<bool>,
     /// The notebook page that shows this tab, and its label in the strip.
     pub page: RefCell<Option<gtk4::Widget>>,
     pub strip_label: RefCell<Option<gtk4::Label>>,
@@ -145,6 +151,8 @@ impl Tab {
             id,
             home: Cell::new(PaneRole::Primary),
             open: Cell::new(true),
+            restoring: Cell::new(false),
+            restore_flat: Cell::new(false),
             page: RefCell::new(None),
             strip_label: RefCell::new(None),
             strip_entry: RefCell::new(None),

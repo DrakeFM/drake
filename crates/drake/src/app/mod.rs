@@ -1,5 +1,6 @@
 mod file_manager1;
 mod imp;
+pub mod presence;
 
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -56,29 +57,105 @@ impl DrakeApp {
             .build()
     }
 
-    pub fn dispatch_open(&self, path: Option<PathBuf>) -> Option<u32> {
-        let candidate = match path {
-            Some(raw) => crate::core::path::absolutize(&raw),
-            None => crate::navigation::home_candidate(),
-        };
-        self.open_window(candidate, None, None, true)
+    /// `drake [PATH]`: a path opens it in a fresh window. Without one, the
+    /// window brings back the last window's panes and tabs when tab restore
+    /// is on, no other Drake window is open and a layout is stored; otherwise
+    /// it opens the last folder, or home. A launch by draked (`open_token`)
+    /// always opens fresh. Every window gets the remembered size.
+    pub fn dispatch_open(&self, path: Option<PathBuf>, by_daemon: bool, extra: Vec<PathBuf>) {
+        let hold = self.hold();
+        let app = self.clone();
+        glib::spawn_future_local(async move {
+            let _hold = hold;
+            let may_restore = path.is_none() && !by_daemon;
+            let stored = load_stored(may_restore).await;
+            let (candidate, layout) = match path {
+                Some(raw) => {
+                    tracing::info!(path = %raw.display(), "startup: a path opens a fresh window");
+                    (crate::core::path::absolutize(&raw), None)
+                }
+                None if by_daemon => {
+                    tracing::info!("startup: draked opens a fresh window on home");
+                    (crate::navigation::home_candidate(), None)
+                }
+                None => {
+                    let restore_on = crate::config::get().tabs.restore;
+                    if let Some(Err(why)) = &stored.layout {
+                        tracing::warn!("startup: the stored tab layout is not used: {why}");
+                    }
+                    let (start, why) = crate::session::decide(
+                        restore_on,
+                        stored.other_window_open,
+                        stored.layout,
+                        stored.last_folder,
+                        crate::navigation::home_candidate(),
+                    );
+                    match start {
+                        crate::session::Start::Restore(layout) => {
+                            tracing::info!(
+                                ?why,
+                                tabs = layout.tabs().count(),
+                                secondary = layout.wants_secondary(),
+                                "startup: the last window's tabs come back"
+                            );
+                            (
+                                layout
+                                    .primary
+                                    .tabs
+                                    .first()
+                                    .map_or_else(crate::navigation::home_candidate, |t| {
+                                        t.folder.path()
+                                    }),
+                                Some(layout),
+                            )
+                        }
+                        crate::session::Start::Fresh(folder) => {
+                            tracing::info!(?why, folder = %folder.display(), "startup: a fresh window opens");
+                            (folder, None)
+                        }
+                    }
+                }
+            };
+            let opening = if layout.is_some() {
+                crate::window::Opening::Restore
+            } else {
+                crate::window::Opening::ColdOpen
+            };
+            let id = app.open_window(candidate, opening, None, stored.size, layout.as_ref());
+            if !extra.is_empty() {
+                let ignored = extra
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                tracing::warn!(window_id = ?id, "ignored extra arguments: {ignored}");
+            }
+        });
     }
 
-    pub fn open_window_with(
+    /// Opens a fresh window on `path`, revealing `reveal`, with the
+    /// remembered size; for "Show in folder" from other programs.
+    pub async fn open_window_with(
         &self,
         path: PathBuf,
         reveal: Option<PathBuf>,
         startup_id: Option<&str>,
     ) -> Option<u32> {
-        self.open_window(path, reveal, startup_id, false)
+        let size = load_stored(false).await.size;
+        let opening = match reveal {
+            Some(file) => crate::window::Opening::Reveal(file),
+            None => crate::window::Opening::Navigate,
+        };
+        self.open_window(path, opening, startup_id, size, None)
     }
 
     fn open_window(
         &self,
         path: PathBuf,
-        reveal: Option<PathBuf>,
+        opening: crate::window::Opening,
         startup_id: Option<&str>,
-        cold_open: bool,
+        size: Option<crate::session::WindowSize>,
+        layout: Option<&crate::session::Layout>,
     ) -> Option<u32> {
         if crate::core::stop::stopping() {
             tracing::info!(path = %path.display(), "app: stopping; window not opened");
@@ -87,8 +164,21 @@ impl DrakeApp {
         let id = crate::NEXT_WINDOW_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let win = {
             let _s = crate::perf::span("window-new");
-            crate::window::DrakeWindow::new(&self.clone().upcast(), id, path, reveal, cold_open)
+            crate::window::DrakeWindow::new(&self.clone().upcast(), id, path, opening, layout)
         };
+        if let Some(size) = size {
+            tracing::debug!(
+                window_id = id,
+                width = size.width,
+                height = size.height,
+                maximized = size.maximized,
+                "window: the remembered size applies"
+            );
+            win.set_default_size(size.width, size.height);
+            if size.maximized {
+                win.maximize();
+            }
+        }
         crate::perf::mark_once("window-built");
         if let Some(token) = startup_id {
             win.set_startup_id(token);
@@ -240,6 +330,97 @@ impl DrakeApp {
             }
         });
         true
+    }
+}
+
+/// What a window start reads from the UI database and the window lock.
+struct Stored {
+    size: Option<crate::session::WindowSize>,
+    layout: Option<Result<crate::session::Layout, crate::session::Unusable>>,
+    last_folder: Option<PathBuf>,
+    other_window_open: bool,
+}
+
+/// The window size as this process knows it.
+#[derive(Clone, Copy)]
+enum KnownSize {
+    /// Not read from the UI database yet.
+    Unread,
+    /// Read or saved: the size, or none stored.
+    Known(Option<crate::session::WindowSize>),
+}
+
+thread_local! {
+    static WINDOW_SIZE: std::cell::Cell<KnownSize> = const { std::cell::Cell::new(KnownSize::Unread) };
+}
+
+/// The size a closing window saves, for the next window of this process.
+pub fn remember_window_size(size: crate::session::WindowSize) {
+    WINDOW_SIZE.with(|s| s.set(KnownSize::Known(Some(size))));
+}
+
+/// Reads the window size, and with `layout` the stored layout, the last
+/// folder and whether another Drake window is open, off the main loop. A
+/// window size this process already knows is not read again.
+async fn load_stored(layout: bool) -> Stored {
+    use crate::session::{self, Layout, WindowSize};
+    let known_size = WINDOW_SIZE.with(std::cell::Cell::get);
+    if !layout {
+        if let KnownSize::Known(size) = known_size {
+            return Stored {
+                size,
+                layout: None,
+                last_folder: None,
+                other_window_open: false,
+            };
+        }
+    }
+    let read = crate::TOKIO.spawn(async move {
+        let other_window_open = if layout {
+            presence::other_window_open().await
+        } else {
+            false
+        };
+        let values = tokio::task::spawn_blocking(move || {
+            let conn = match crate::db::open() {
+                Ok(conn) => conn,
+                Err(e) => {
+                    tracing::warn!("startup: the UI database cannot be opened ({e}); nothing remembered applies");
+                    return (None, None, None);
+                }
+            };
+            let size = crate::db::ui_state_load(&conn, session::WINDOW_SIZE_KEY);
+            if !layout {
+                return (size, None, None);
+            }
+            (
+                size,
+                crate::db::ui_state_load(&conn, session::LAYOUT_KEY),
+                crate::db::ui_state_load(&conn, session::LAST_FOLDER_KEY),
+            )
+        })
+        .await
+        .unwrap_or((None, None, None));
+        (values, other_window_open)
+    });
+    let ((size, stored_layout, last_folder), other_window_open) =
+        read.await.unwrap_or(((None, None, None), false));
+    let size = size.and_then(|text| {
+        let decoded = WindowSize::decode(&text);
+        if decoded.is_none() {
+            tracing::warn!(stored = %text, "startup: the stored window size is not used");
+        }
+        decoded
+    });
+    WINDOW_SIZE.with(|s| s.set(KnownSize::Known(size)));
+    let last_folder = last_folder.and_then(|text| session::decode_folder(&text));
+    tracing::debug!(size = ?size, layout_stored = stored_layout.is_some(), last_folder = ?last_folder,
+        other_window_open, "startup: remembered state read");
+    Stored {
+        size,
+        layout: stored_layout.map(|text| Layout::decode(&text)),
+        last_folder,
+        other_window_open,
     }
 }
 

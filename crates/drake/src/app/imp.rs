@@ -34,18 +34,11 @@ impl ApplicationImpl for DrakeApp {
                 open_token,
                 ..
             } => {
+                let by_daemon = open_token.is_some();
                 if let Some(token) = open_token {
                     crate::app::set_open_token(token);
                 }
-                let id = app.dispatch_open(path);
-                if !extra.is_empty() {
-                    let ignored = extra
-                        .iter()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    tracing::warn!(window_id = ?id, "ignored extra arguments: {ignored}");
-                }
+                app.dispatch_open(path, by_daemon, extra);
                 glib::ExitCode::SUCCESS
             }
             CliAction::FileManager1 => {

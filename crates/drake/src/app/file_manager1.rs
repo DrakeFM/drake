@@ -61,7 +61,9 @@ impl DrakeApp {
                 }
             }
             tracing::info!(dir = %path.display(), select = ?select, ?probe, "file-manager1: open");
-            let id = app.open_window_with(path, select, startup_id.as_deref());
+            let id = app
+                .open_window_with(path, select, startup_id.as_deref())
+                .await;
             if let Some(msg) = warning {
                 tracing::warn!(window_id = ?id, "{msg}");
             }

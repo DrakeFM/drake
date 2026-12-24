@@ -157,6 +157,11 @@
 # Show the tab strip of a pane with one tab too; otherwise it appears with the
 # second tab.
 # always_show_strip = false
+# `drake` started without a path brings back the panes and tabs of the last
+# window closed (folders, order, split, divider and view settings). Off: it
+# opens one tab on the last folder. A path, "Show in folder" from another
+# program and a second window while one is open always open fresh.
+# restore = true
 
 [thumbnails]
 # Starting cell size of the thumbnail view, in px (Ctrl+wheel zooms).

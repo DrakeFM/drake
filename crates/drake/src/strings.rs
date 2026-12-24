@@ -786,6 +786,27 @@ pub fn msg_open_fallback_timed_out(p: &std::path::Path) -> String {
     )
 }
 
+/// A restored tab whose folder `p` probed as `probe` opened at `parent`.
+pub fn msg_restore_at_parent(
+    p: &std::path::Path,
+    parent: &std::path::Path,
+    probe: crate::core::path::Probe,
+) -> String {
+    use crate::core::path::Probe;
+    let what = match probe {
+        Probe::NotFound => "is gone",
+        Probe::Timeout => "did not answer (unreachable mount?)",
+        Probe::File | Probe::Special => "is no folder any more",
+        Probe::DirNoPerm | Probe::NoPerm => "cannot be read",
+        Probe::DirOk | Probe::OtherError | Probe::HelperGone => "could not be opened",
+    };
+    format!(
+        "Restored tab: {} {what}; opened {} instead",
+        p.display(),
+        parent.display()
+    )
+}
+
 pub fn msg_open_fallback_no_answer(p: &std::path::Path) -> String {
     format!(
         "{} did not answer (timed out or cancelled); opened ~ instead",

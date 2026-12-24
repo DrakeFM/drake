@@ -24,6 +24,7 @@ pub mod preview;
 mod preview_width;
 mod recursive;
 mod region_actions;
+mod restore;
 mod search;
 pub mod shelf;
 mod shelf_height;
@@ -87,6 +88,7 @@ thread_local! {
 
 fn register_window(win: &DrakeWindow) {
     let id = win.window_id();
+    crate::app::presence::window_opened();
     WINDOWS.with(|m| {
         let previous = m.borrow_mut().insert(id, win.downgrade());
         if let Some(other) = previous.and_then(|w| w.upgrade()) {
@@ -102,6 +104,7 @@ fn register_window(win: &DrakeWindow) {
 
 fn unregister_window(win: &DrakeWindow) {
     let id = win.window_id();
+    crate::app::presence::window_closed();
     WINDOWS.with(|m| {
         let mut m = m.borrow_mut();
         let owned = m
@@ -709,7 +712,26 @@ glib::wrapper! {
 enum NavIntent {
     Push,
     ReplacePos(usize),
-    Open { retry: bool },
+    Open {
+        retry: bool,
+    },
+    /// A restored tab: a folder that is gone opens at its nearest existing
+    /// parent, with a status message.
+    Restore,
+}
+
+/// How a new window's first tab starts.
+#[derive(Debug)]
+pub enum Opening {
+    /// Navigates to the path.
+    Navigate,
+    /// Opens the path as `drake PATH` does: a file reveals itself in its
+    /// folder, a path that cannot be opened falls back to home.
+    ColdOpen,
+    /// Opens the file's folder with the file selected.
+    Reveal(PathBuf),
+    /// The first tab of a restored layout.
+    Restore,
 }
 
 impl DrakeWindow {
@@ -721,8 +743,8 @@ impl DrakeWindow {
         app: &gtk4::Application,
         window_id: u32,
         start_path: PathBuf,
-        reveal: Option<PathBuf>,
-        cold_open: bool,
+        opening: Opening,
+        layout: Option<&crate::session::Layout>,
     ) -> Self {
         let win: Self = {
             let _s = crate::perf::span("window-object");
@@ -762,13 +784,24 @@ impl DrakeWindow {
         win.start_shelf();
         win.request_bookmark_edit(sidebar::BookmarkEdit::Load);
         win.subscribe_status_router();
-        match reveal {
-            Some(file) => {
+        match opening {
+            Opening::Reveal(file) => {
                 tracing::debug!(?file, "launch: reveal file");
                 win.navigate(file);
             }
-            None if cold_open => win.navigate_intent(&start_path, NavIntent::Open { retry: false }),
-            None => win.navigate(start_path),
+            Opening::ColdOpen => {
+                win.navigate_intent(&start_path, NavIntent::Open { retry: false });
+            }
+            Opening::Navigate => win.navigate(start_path),
+            Opening::Restore => {
+                if let Some(first) = layout.and_then(|l| l.primary.tabs.first()) {
+                    win.restore_first_tab_settings(first);
+                }
+                win.navigate_intent(&start_path, NavIntent::Restore);
+            }
+        }
+        if let Some(layout) = layout {
+            win.restore_layout(layout);
         }
         win.start_daemon_integration();
 
@@ -5752,13 +5785,17 @@ impl DrakeWindow {
         let (tx, rx) = async_channel::bounded::<Resolved>(1);
         let candidate = crate::core::path::absolutize(path);
         let collapse_loops = crate::config::get().view.collapse_link_loops;
+        let deadline = match intent {
+            NavIntent::Restore => restore::walk_deadline(&candidate),
+            _ => crate::model::stat_helper::probe_deadline(),
+        };
         let id = {
             let candidate = candidate.clone();
             let tx = tx.clone();
             self.submit_effect(
                 crate::core::effect::Priority::Nav,
                 crate::core::effect::EffectKind::Navigating,
-                Some(crate::model::stat_helper::probe_deadline()),
+                Some(deadline),
                 strings::msg_loading_path(&candidate),
                 async move {
                     let (probe, real) = crate::model::stat_helper::probe_resolved_via_helper(&candidate).await;
@@ -5771,6 +5808,7 @@ impl DrakeWindow {
                     };
                     let res = match intent {
                         NavIntent::Open { .. } => Ok(crate::navigation::classify_open(&target, probe)),
+                        NavIntent::Restore => Ok(restore::resolve(&target, probe).await),
                         _ => crate::navigation::classify_reveal(&target, probe).map(|(dir, file)| (dir, file, None)),
                     };
                     let _ = tx.send(res).await;
@@ -5821,7 +5859,7 @@ impl DrakeWindow {
                         tracing::warn!(window_id = win.window_id(), "{msg}");
                     }
                     match intent {
-                        NavIntent::Push | NavIntent::Open { .. } => {
+                        NavIntent::Push | NavIntent::Open { .. } | NavIntent::Restore => {
                             let tab = imp.tab();
                             let mut history = tab.nav_history.borrow_mut();
                             let pos = imp.tab().nav_pos.get();
@@ -5887,7 +5925,10 @@ impl DrakeWindow {
                         let _ =
                             reply.send(CommandResult::error("navigation cancelled or timed out"));
                     }
-                    if let NavIntent::Open { retry: false } = intent {
+                    if matches!(
+                        intent,
+                        NavIntent::Open { retry: false } | NavIntent::Restore
+                    ) {
                         tracing::warn!(
                             window_id = win.window_id(),
                             "{}",
@@ -6033,6 +6074,10 @@ impl DrakeWindow {
 
         if self.imp().acting_drives_window() {
             self.show_tab_location(path);
+        }
+        if self.imp().tab().restore_flat.replace(false) {
+            tracing::debug!(path = %path.display(), "flat: the restored tab's flat view comes back");
+            self.set_flat_view(true, "restore");
         }
     }
 
@@ -8375,6 +8420,7 @@ impl DrakeWindow {
             return;
         }
         tracing::debug!(window_id = self.window_id(), "window: teardown");
+        self.save_on_close();
         self.answer_close_replies();
         self.drop_undo_wait();
         self.key_interrupt(crate::core::binding::Interrupt::WindowDestroyed);
@@ -8488,16 +8534,31 @@ fn track_cleanup(cleanups: &Cleanups, task: tokio::task::JoinHandle<()>) {
     }
 }
 
+/// The UI database writes of closing windows (layout, size, last folder).
+static SESSION_SAVES: Cleanups = std::sync::Mutex::new(Vec::new());
+
+/// Waits, after the main loop has ended, for the closing windows' writes
+/// of what Drake remembers: each is a few rows in the local UI database,
+/// bounded by its busy timeout.
+pub fn finish_session_saves() {
+    finish_cleanups(
+        &SESSION_SAVES,
+        std::time::Duration::from_secs(3),
+        "saving the window's layout",
+    );
+}
+
 /// Waits, after the main loop has ended, for the window sockets' cleanups:
 /// each is one bounded draked exchange (`daemon.ipc`) after a file removal.
 pub fn finish_socket_cleanups() {
     finish_cleanups(
         &SOCKET_CLEANUPS,
         crate::tuning::daemon::IPC.saturating_add(std::time::Duration::from_secs(1)),
+        "window socket cleanup",
     );
 }
 
-fn finish_cleanups(cleanups: &Cleanups, deadline: std::time::Duration) {
+fn finish_cleanups(cleanups: &Cleanups, deadline: std::time::Duration, what: &str) {
     let pending = match cleanups.lock() {
         Ok(mut c) => std::mem::take(&mut *c),
         Err(_) => return,
@@ -8514,7 +8575,7 @@ fn finish_cleanups(cleanups: &Cleanups, deadline: std::time::Duration) {
         .block_on(async { tokio::time::timeout(deadline, all).await })
         .is_err()
     {
-        tracing::warn!("window socket cleanup did not finish before the exit");
+        tracing::warn!("{what} did not finish before the exit");
     }
 }
 
@@ -8905,7 +8966,7 @@ mod socket_tests {
                 flag.store(true, SeqCst);
             }),
         );
-        super::finish_cleanups(&CLEANUPS, Duration::from_secs(5));
+        super::finish_cleanups(&CLEANUPS, Duration::from_secs(5), "test cleanup");
         assert!(done.load(SeqCst), "the exit did not wait for the cleanup");
     }
 
@@ -8917,7 +8978,7 @@ mod socket_tests {
             crate::TOKIO.spawn(async { tokio::time::sleep(Duration::from_secs(30)).await }),
         );
         let started = std::time::Instant::now();
-        super::finish_cleanups(&CLEANUPS, Duration::from_millis(100));
+        super::finish_cleanups(&CLEANUPS, Duration::from_millis(100), "test cleanup");
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 

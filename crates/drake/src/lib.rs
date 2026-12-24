@@ -7,6 +7,7 @@ pub mod navigation;
 pub mod ops;
 #[cfg(test)]
 mod scratch;
+pub mod session;
 pub mod strings;
 
 pub use drake_core::{log, perf, SCHEDULER, TOKIO};
