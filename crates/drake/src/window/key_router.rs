@@ -2,6 +2,7 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 
+use crate::core::binding::reach;
 use crate::core::binding::{
     Availability, Catalogue, ConsumedBy, Context, Effect, FieldFacts, Hit, Interrupt, Kind,
     NameError, Outcome, ReleaseOutcome, RequestId, ScopeId, WidgetClass, DRAKE,
@@ -293,6 +294,21 @@ impl DrakeWindow {
         use Availability::{Available, Unavailable};
         let yes = |b: bool| if b { Available } else { Unavailable };
         let not_text = !self.focused_is_text_editable();
+        // An action on a pane's marks or cursor row runs from that pane's file
+        // list only, or where the focused region gives it its own meaning;
+        // a sidebar-scope hit is the sidebar's own action, not the pane's.
+        let scope = DRAKE.scope_def(hit.scope).name;
+        if hit.scope == Catalogue::ROOT || scope == "file-view" {
+            let spot = self.focus_spot();
+            if reach::pane_item_rule(name(hit), spot) == Some(false) {
+                tracing::debug!(
+                    action = name(hit),
+                    ?spot,
+                    "bindings: pane-item action unavailable outside a file list"
+                );
+                return Unavailable;
+            }
+        }
         match name(hit) {
             #[cfg(feature = "preview-rich")]
             "copy.selection" => yes(not_text
@@ -320,9 +336,6 @@ impl DrakeWindow {
                         _ => true,
                     })
             }
-            // Delete on a shelf item never reaches the files behind the shelf,
-            // also with `shelf.remove` unbound.
-            "file.trash" if self.focused_shelf_item().is_some() => Unavailable,
             "media.play-pause" => yes(not_text && super::preview::media_toggle_registered()),
             "select.grow.left"
             | "select.grow.right"
@@ -390,7 +403,6 @@ impl DrakeWindow {
                     .is_some_and(|p| p.widget().is_visible() && p.can_find())),
             #[cfg(not(feature = "preview-rich"))]
             "find" | "preview.theater" => Unavailable,
-            "copy" | "cut" | "paste" => yes(not_text && self.clipboard_key_applies(name(hit))),
             "search.next" | "search.previous" => {
                 yes(DRAKE.scope_def(hit.scope).name == "search-line" || self.search_term_active())
             }

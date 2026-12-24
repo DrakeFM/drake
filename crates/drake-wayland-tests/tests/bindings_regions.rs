@@ -1044,6 +1044,226 @@ fn region_clipboard_preview_document() {
     });
 }
 
+/// The actions that act on a pane's marks or cursor row and have a default
+/// key outside the clipboard: what each region's keys could reach.
+const PANE_FILE_ACTIONS: [&str; 5] = [
+    "file.trash",
+    "file.delete",
+    "file.rename",
+    "link.edit",
+    "menu.context",
+];
+
+/// What a file operation on the pane's marks or cursor would change: folder
+/// `A` on disk, the trash, the undo history, the marks, the action counts,
+/// an open rename or confirmation.
+struct PaneFiles {
+    names: Vec<String>,
+    trash: Vec<String>,
+    depth: Value,
+    marks: Vec<String>,
+    acted: Vec<i64>,
+}
+
+impl PaneFiles {
+    fn read(b: &mut Bindings) -> Result<Self> {
+        let trash_dir = b.run.root.join("data/Trash/files");
+        let trash = if trash_dir.exists() {
+            dir_names(&trash_dir)?
+        } else {
+            Vec::new()
+        };
+        let mut acted = Vec::new();
+        for action in PANE_FILE_ACTIONS {
+            acted.push(b.acted(action)?);
+        }
+        Ok(PaneFiles {
+            names: dir_names(&b.run.a)?,
+            trash,
+            depth: b.run.inspect()?["history_depth"].clone(),
+            marks: selected(&mut b.run)?,
+            acted,
+        })
+    }
+
+    /// Fails when a file operation started from `place` since `self` was read.
+    fn unchanged(&self, b: &mut Bindings, place: &str) -> Result<()> {
+        let now = PaneFiles::read(b)?;
+        for ((action, then), was) in PANE_FILE_ACTIONS.iter().zip(&now.acted).zip(&self.acted) {
+            require(then == was, format!("{action} ran from {place}"))?;
+        }
+        require(
+            now.trash == self.trash,
+            format!("{place}: files went to the trash: {:?}", now.trash),
+        )?;
+        require(
+            now.names == self.names,
+            format!("{place}: folder A changed on disk: {:?}", now.names),
+        )?;
+        require(
+            now.depth == self.depth,
+            format!("{place}: a file operation entered the undo history"),
+        )?;
+        require(
+            now.marks == self.marks,
+            format!("{place}: the marks changed"),
+        )?;
+        let s = b.state()?;
+        require(
+            !truthy(&s["popup_open"]),
+            format!("{place}: a confirmation or menu opened"),
+        )?;
+        require(
+            s["renaming"].is_null(),
+            format!("{place}: a rename started"),
+        )
+    }
+}
+
+/// Back into the pane's file list from any region with real keys.
+fn back_to_list(b: &mut Bindings) -> Result<()> {
+    let scope = b.key("scope")?;
+    if scope == "tab-strip" || scope == "file-view.headers" {
+        tap("Tab")?;
+        b.settle("back in the file list", |b| {
+            Ok(b.key("scope")? == "file-view")
+        })?;
+    }
+    b.focus_file_view()
+}
+
+/// Keys go only to the region that has focus: with marks and a cursor in
+/// the pane, Delete, Ctrl+Delete and F2 (and Shift+F10 on a header button)
+/// pressed on a sidebar place, in the header, the tab strip, the column
+/// headers and the preview neither trash, delete, rename nor open anything
+/// for the pane's files; the by-name route refuses `file.trash` there too.
+/// The file list keeps the keys.
+#[test]
+#[ignore = "needs the private compositor of cargo xtask test-wayland"]
+fn region_pane_file_keys() {
+    session("region_pane_file_keys", MODE, |b| {
+        b.focus_window()?;
+        b.focus_file_view()?;
+        ensure_in_a(b)?;
+        // A second tab, so the strip shows and takes focus.
+        let tabs0 = b.acted("tab.new")?;
+        chord(&["ctrl"], "t")?;
+        b.settle("a second tab", |b| Ok(b.acted("tab.new")? == tabs0 + 1))?;
+        b.settle("the strip shows", |b| {
+            Ok(truthy(&b.run.inspect()?["tabs"]["strip_shown"]))
+        })?;
+        pane_with_marks(b)?;
+        let before = PaneFiles::read(b)?;
+        require(before.marks.len() > 1, "the pane has no marks to protect")?;
+        let keys_tried = |b: &mut Bindings, place: &str, menu_key: bool| -> Result<()> {
+            tap("Delete")?;
+            chord(&["ctrl"], "Delete")?;
+            tap("F2")?;
+            if menu_key {
+                chord(&["shift"], "F10")?;
+            }
+            pause(0.6);
+            before.unchanged(b, place)
+        };
+        let mut visited = Vec::new();
+
+        // A sidebar place (not a shelf item).
+        chord(&["ctrl"], "Left")?;
+        b.settle("a sidebar place focused", |b| {
+            let s = b.state()?;
+            Ok(s["scope"] == "sidebar" && s["widget"] == "ListBoxRow")
+        })?;
+        require(
+            shelf_item(b)?.is_empty(),
+            "focus landed on a shelf item, not a place",
+        )?;
+        keys_tried(b, "a sidebar place", false)?;
+        let window = b.window_id()?;
+        let reply = b.act(&window, "file.trash", Value::Null)?;
+        require(
+            !no_error(&reply),
+            format!("file.trash by name from a sidebar place ran: {reply}"),
+        )?;
+        before.unchanged(b, "a sidebar place, by name")?;
+        visited.push("sidebar place");
+        back_to_list(b)?;
+
+        // A header button.
+        chord(&["ctrl"], "Up")?;
+        b.settle("a header button focused", |b| {
+            let s = b.state()?;
+            Ok(s["focus_region"] == "header" && s["widget"] == "Button")
+        })?;
+        keys_tried(b, "the header", true)?;
+        visited.push("header");
+        back_to_list(b)?;
+
+        // The tab strip.
+        chord(&["alt"], "k")?;
+        b.settle("the tab strip focused", |b| {
+            Ok(b.key("scope")? == "tab-strip")
+        })?;
+        keys_tried(b, "the tab strip", false)?;
+        visited.push("tab strip");
+        back_to_list(b)?;
+
+        // The column headers.
+        require(
+            b.key("view")? == "Detail",
+            "the column headers need the detail view",
+        )?;
+        tap("Tab")?;
+        b.settle("a column header focused", |b| {
+            Ok(b.key("scope")? == "file-view.headers")
+        })?;
+        keys_tried(b, "the column headers", false)?;
+        visited.push("column headers");
+        back_to_list(b)?;
+
+        // The preview: a toolbar control, then the document.
+        if preview_rich(b, "region_pane_file_keys: the preview")? {
+            ensure_preview(b)?;
+            pause(1.5); // the Markdown renders into its WebView
+            chord(&["ctrl"], "Right")?;
+            b.settle("a preview toolbar control focused", |b| {
+                let s = b.state()?;
+                Ok(s["scope"] == "preview" && s["widget"] == "Button")
+            })?;
+            keys_tried(b, "a preview toolbar control", true)?;
+            visited.push("preview toolbar");
+            back_to_list(b)?;
+            into_document(b)?;
+            keys_tried(b, "the preview document", false)?;
+            visited.push("preview document");
+            back_to_list(b)?;
+        }
+
+        // The file list keeps the keys: F2 renames the cursor's file.
+        b.settle("the cursor is back on notes.md", |b| {
+            b.cursor_on("notes.md")
+        })?;
+        let renames0 = b.acted("file.rename")?;
+        tap("F2")?;
+        b.settle("F2 in the file list renames", |b| {
+            Ok(b.acted("file.rename")? == renames0 + 1 && !b.key("renaming")?.is_null())
+        })?;
+        tap("Escape")?;
+        b.settle("the rename is cancelled", |b| {
+            Ok(b.key("renaming")?.is_null())
+        })?;
+        // And Delete trashes the marks.
+        let trash_dir = b.run.root.join("data/Trash/files");
+        tap("Delete")?;
+        b.settle_for(
+            "Delete in the file list trashes the marks",
+            Duration::from_secs(10),
+            |_| Ok(trash_dir.exists() && dir_names(&trash_dir)?.len() == before.marks.len()),
+        )?;
+        b.run
+            .record("region-pane-file-keys", json!({"regions": visited}))
+    });
+}
+
 fn sidebar_row(b: &mut Bindings) -> Result<i64> {
     Ok(b.key("sidebar_row")?.as_i64().unwrap_or(-1))
 }

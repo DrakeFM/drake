@@ -3,6 +3,7 @@ mod chord;
 mod continuation;
 mod gesture;
 mod lookup;
+pub mod reach;
 mod resolve;
 mod settings;
 

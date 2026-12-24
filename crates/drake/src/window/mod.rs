@@ -7358,20 +7358,30 @@ impl DrakeWindow {
         });
     }
 
-    /// Whether Ctrl+C, Ctrl+X or Ctrl+V (`action`) means something where
-    /// focus is. Three places own something for these keys: a pane's file
-    /// list (its marks or cursor row, its folder), a sidebar folder place
-    /// (that folder, which takes no cut) and a shelf item (its path, copied
-    /// only). Every other region owns nothing
-    /// for them, so the keys never reach the pane behind it.
-    pub(crate) fn clipboard_key_applies(&self, action: &str) -> bool {
-        if self.focused_shelf_item().is_some() {
-            return action == "copy";
+    /// Where focus is for the pane-item rule
+    /// ([`crate::core::binding::reach::pane_item_rule`]): a text field before
+    /// the region around it, the strip and the column headers before the
+    /// pane they sit in.
+    pub(crate) fn focus_spot(&self) -> crate::core::binding::reach::Spot {
+        use crate::core::binding::reach::Spot;
+        if self.focused_is_text_editable() {
+            Spot::TextField
+        } else if self.focused_shelf_item().is_some() {
+            Spot::ShelfItem
+        } else if let Some(place) = self.focused_sidebar_place() {
+            match place {
+                tabs::SidebarPlace::Folder(_) => Spot::SidebarFolder,
+                tabs::SidebarPlace::Other => Spot::SidebarOther,
+            }
+        } else if self.focus_in_strip() {
+            Spot::TabStrip
+        } else if self.focus_is_in_headers() {
+            Spot::ColumnHeaders
+        } else if self.focus_is_in_file_view() {
+            Spot::FileList
+        } else {
+            Spot::Elsewhere
         }
-        if let Some(place) = self.focused_sidebar_place() {
-            return matches!(place, tabs::SidebarPlace::Folder(_)) && action != "cut";
-        }
-        self.focus_is_in_file_view() && !self.focus_is_in_headers()
     }
 
     fn write_system_clipboard(&self, kind: crate::core::ClipKind, paths: Vec<std::path::PathBuf>) {
