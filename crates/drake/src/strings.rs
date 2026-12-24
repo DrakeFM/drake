@@ -285,6 +285,19 @@ pub const TTL_EDIT_LINK: &str = "Edit Link";
 pub const MSG_LINK_UNREADABLE: &str = "The link could not be read";
 
 pub const LBL_TARGET_PATH: &str = "Target path";
+/// `n` followed by `one` for exactly one, `many` otherwise ("1 line", "2 lines").
+fn count<N: Copy + PartialEq + From<u8> + std::fmt::Display>(
+    n: N,
+    one: &str,
+    many: &str,
+) -> String {
+    if n == N::from(1) {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
 pub fn msg_menu_items(n: usize) -> String {
     format!("{n} items")
 }
@@ -308,7 +321,7 @@ pub fn lbl_extension_hint(ext: &str) -> String {
 }
 
 pub fn lbl_image_paste_hint(mime: &str, bytes: usize) -> String {
-    format!("{mime} · {bytes} bytes")
+    format!("{mime} · {}", count(bytes, "byte", "bytes"))
 }
 
 pub fn msg_items_total(
@@ -320,11 +333,12 @@ pub fn msg_items_total(
 ) -> String {
     let glyphs = visible_label.chars().count() == 1 && hidden_label.chars().count() == 1;
     let sep = if glyphs { "" } else { "," };
-    format!("{total} items ({visible} {visible_label}{sep} {hidden} {hidden_label})")
+    let total = count(total, "item", "items");
+    format!("{total} ({visible} {visible_label}{sep} {hidden} {hidden_label})")
 }
 
 pub fn msg_flat_scanning(entries: u32) -> String {
-    format!("{entries} entries…")
+    format!("{}…", count(entries, "entry", "entries"))
 }
 
 pub fn msg_flat_total(files: u32, folders: u32) -> String {
@@ -346,7 +360,11 @@ pub fn msg_flat_total_incomplete(files: u32, folders: u32) -> String {
 }
 
 pub fn msg_flat_capped(limit: usize) -> String {
-    format!("Flat view shows the first {limit} entries")
+    if limit == 1 {
+        "Flat view shows the first entry".to_string()
+    } else {
+        format!("Flat view shows the first {limit} entries")
+    }
 }
 
 pub fn msg_flat_capped_queue(reason: &str) -> String {
@@ -562,7 +580,8 @@ pub const MSG_TRASH_DISK_STOPPED: &str = "The disk stopped responding";
 pub const MSG_TRASH_HELPER_FAILED: &str = "The trash helper failed";
 
 pub fn msg_trash_stall_counts(trashed: usize, not_trashed: usize) -> String {
-    format!("{trashed} moved to the trash (Ctrl+Z restores them). {not_trashed} not moved.")
+    let them = if trashed == 1 { "it" } else { "them" };
+    format!("{trashed} moved to the trash (Ctrl+Z restores {them}). {not_trashed} not moved.")
 }
 
 pub fn msg_trash_unknown(p: &std::path::Path) -> String {
@@ -1387,9 +1406,9 @@ pub fn msg_preview_text(lines: usize, truncated: bool, valid_utf8: bool) -> Stri
         "unknown encoding · replacement characters"
     };
     if truncated {
-        format!("{lines} lines shown · {encoding}")
+        format!("{} shown · {encoding}", count(lines, "line", "lines"))
     } else {
-        format!("{lines} lines · {encoding}")
+        format!("{} · {encoding}", count(lines, "line", "lines"))
     }
 }
 
@@ -1452,7 +1471,10 @@ pub fn msg_recursive_searching(hits: usize, candidates: usize) -> String {
     } else {
         format!("{hits} hits")
     };
-    format!("{h} in {candidates} entries, searching…")
+    format!(
+        "{h} in {}, searching…",
+        count(candidates, "entry", "entries")
+    )
 }
 pub fn msg_recursive_hits(hits: usize, candidates: usize) -> String {
     let h = if hits == 1 {
@@ -1460,7 +1482,7 @@ pub fn msg_recursive_hits(hits: usize, candidates: usize) -> String {
     } else {
         format!("{hits} hits")
     };
-    format!("{h} in {candidates} entries")
+    format!("{h} in {}", count(candidates, "entry", "entries"))
 }
 pub fn msg_recursive_capped(hits: usize, candidates: usize) -> String {
     format!(
@@ -1491,6 +1513,40 @@ pub const MSG_RECURSIVE_NO_REFRESH: &str =
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_count_of_one_takes_the_singular() {
+        assert_eq!(super::msg_preview_text(1, false, true), "1 line · UTF-8");
+        assert_eq!(super::msg_preview_text(2, false, true), "2 lines · UTF-8");
+        assert_eq!(
+            super::msg_preview_text(1, true, true),
+            "1 line shown · UTF-8 preview"
+        );
+        assert_eq!(
+            super::msg_items_total(1, 1, 0, "visible", "hidden"),
+            "1 item (1 visible, 0 hidden)"
+        );
+        assert_eq!(
+            super::msg_items_total(0, 0, 0, "visible", "hidden"),
+            "0 items (0 visible, 0 hidden)"
+        );
+        assert_eq!(super::msg_flat_scanning(1), "1 entry…");
+        assert_eq!(super::msg_flat_scanning(5), "5 entries…");
+        assert_eq!(super::msg_flat_capped(1), "Flat view shows the first entry");
+        assert_eq!(super::msg_recursive_hits(1, 1), "1 hit in 1 entry");
+        assert_eq!(
+            super::msg_recursive_searching(2, 3),
+            "2 hits in 3 entries, searching…"
+        );
+        assert_eq!(
+            super::msg_trash_stall_counts(1, 2),
+            "1 moved to the trash (Ctrl+Z restores it). 2 not moved."
+        );
+        assert_eq!(
+            super::lbl_image_paste_hint("image/png", 1),
+            "image/png · 1 byte"
+        );
+    }
+
     #[test]
     fn marked_status_names_the_target_rule_and_a_cursor_outside() {
         assert_eq!(
